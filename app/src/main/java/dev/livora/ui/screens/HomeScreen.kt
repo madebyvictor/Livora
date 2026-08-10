@@ -55,7 +55,7 @@ import dev.livora.ui.theme.TextSecondary
  * No hardcoded capability values — everything displayed is pulled from [DeviceProfile].
  */
 @Composable
-fun HomeScreen(deviceProfile: DeviceProfile) {
+fun HomeScreen(deviceProfile: DeviceProfile, onGoLive: () -> Unit = {}) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -87,7 +87,7 @@ fun HomeScreen(deviceProfile: DeviceProfile) {
 
         // Go Live button
         Button(
-            onClick = { /* TODO Phase 1: launch stream config screen */ },
+            onClick = onGoLive,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(56.dp),

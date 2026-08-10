@@ -4,55 +4,62 @@ Native Android vertical streaming platform. Built for creators who stream mobile
 
 ## Current Status
 
-**Phase 0 + Phase 1 foundation — in active development.**
+**Phases 0-3 implemented — core pipeline complete.**
 
 | Phase | Status | Description |
 |---|---|---|
-| Phase 0 | In Progress | Device capability probe — hardware encoder benchmark, thermal headroom, device tier assignment |
-| Phase 1 | Scaffolded | Core pipeline interfaces — MediaProjection, GPU compositor, MediaCodec encoder, RTMP muxer |
-| Phase 2 | Planned | Reliability — state machine, ConnectivityManager reconnect, thermal governance |
-| Phase 3 | Planned | Creator features — overlays, scenes, Game Mode controller |
-| Phase 4 | Planned | Recording and clips |
-| Phase 5 | Planned | Advanced platform — multistreaming, backend, analytics |
+| Phase 0 | Done | Device capability probe — hardware encoder benchmark, thermal headroom, device tier |
+| Phase 1 | Done | Core pipeline — MediaProjection, OpenGL ES compositor, MediaCodec, RTMP muxer |
+| Phase 2 | Done | Reliability — state machine, ConnectivityManager reconnect, thermal degradation ladder |
+| Phase 3 | Done | Creator features — stream config, stream key storage, live screen, local recording |
+| Phase 4 | In Progress | Recording & clip replay buffer (buffer implemented, UI pending) |
+| Phase 5 | Planned | Multistreaming, backend, analytics |
 
 ## Architecture
 
 Native Kotlin + Jetpack Compose. No cross-platform runtime.
 
 ```
-Screen/Game Surface (MediaProjection)
+Screen/Game Surface (MediaProjection VirtualDisplay)
         |
         v
-GPU Compositor (OpenGL ES) -- merges screen + facecam + overlays
+OpenGL ES Compositor
+  - Screen frame (OES external texture blit)
+  - Facecam PiP (Phase 3 spike)
+  - Overlay layers: text, alerts, counters (Phase 3)
         |
         v
-MediaCodec (hardware H.264/HEVC encoder, device-profile-tuned)
+MediaCodec (hardware H.264/HEVC, CBR, device-profile-tuned)
         |
-        v
-RTMP Muxer --> YouTube Live
+        +-> RTMP Muxer (pedroSG94 RootEncoder transport) --> YouTube Live
         |
-        +-> Local MP4 (recording / replay buffer)
+        +-> Local MP4 Muxer (MediaMuxer, zero extra encode cost)
 ```
 
 Key architectural decisions:
 
-- **Phase 0 first.** Hardware encoder capability is probed on first launch before any UI shows resolution choices. Advertised MediaCodecInfo values lie on Mediatek mid-range SoCs. We benchmark.
-- **GPU compositing.** Overlays are blended via an OpenGL ES render pass writing directly into the encoder input surface. No Compose canvas in the video path.
-- **Formal state machine.** IDLE -> CONNECTING -> LIVE -> DEGRADED -> RECONNECTING -> RESUMED/ENDED. Application-layer rejections (invalid stream key, quota) never trigger the network reconnect loop.
-- **Active thermal governance.** A degradation ladder (overlays off -> bitrate reduced -> 30fps cap -> user prompt) runs continuously during sessions. Never silently drops the stream.
+- **Phase 0 first.** Hardware encoder is benchmarked on first launch. Only presets the device can actually sustain are shown in the UI.
+- **GPU compositing.** Overlays are blended via an OpenGL ES render pass writing directly into the encoder input surface. The EGL context is bound to the encoder surface so `eglSwapBuffers()` = frame delivery. No CPU copy.
+- **Async MediaCodec.** Callback API, not `dequeueOutputBuffer()` polling. Frames are pushed on the codec's callback thread.
+- **Dual muxer fan-out.** Same encoded bytes go to RTMP and (if enabled) local MP4. No second encode pass.
+- **Formal state machine.** IDLE -> CONNECTING -> LIVE -> DEGRADED -> RECONNECTING -> RESUMED/ENDED. Application-layer rejections never trigger the network reconnect loop.
+- **Active thermal governance.** Degradation ladder walks down as thermal headroom drops. Never silently drops the stream.
+- **Event-driven reconnect.** `ConnectivityManager.NetworkCallback` triggers immediate retry — no backoff wait when network returns.
 
 ## Requirements
 
-- **Android SDK 26+** (minSdk)
-- **Target SDK 35**
+- Android SDK 26+ (minSdk)
+- Target SDK 35
 - Java 21 / Kotlin 2.0
+- Physical device for testing (encoder benchmark requires real hardware)
 
 ## Build
 
-1. Open in Android Studio (Hedgehog or newer).
-2. Android SDK 35 + build tools 35.x required.
-3. Run on a physical device — the encoder benchmark requires real hardware.
-4. `./gradlew assembleDebug`
+Open the `repo/` directory in Android Studio (Hedgehog or newer). SDK 35 required.
+
+```bash
+./gradlew assembleDebug
+```
 
 ## Project Structure
 
@@ -60,19 +67,28 @@ Key architectural decisions:
 app/src/main/java/dev/livora/
   core/
     probe/        -- Phase 0: DeviceCapabilityProbe, DeviceProfile, DeviceProfileStore
-    pipeline/     -- Phase 1: VideoEncoder, StreamMuxer, GpuCompositor interfaces
-    reliability/  -- StreamState sealed class, StreamSessionStateMachine
+    pipeline/     -- Interfaces + implementations
+      impl/       -- MediaCodecVideoEncoder, OpenGLCompositorImpl, RtmpStreamMuxer, LocalMp4Muxer
+                  -- EglCore, GlShader, ScreenTextureRenderer
+    reliability/  -- StreamState, StreamSessionStateMachine
     service/      -- StreamingForegroundService, OverlayControllerService
-    thermal/      -- ThermalGovernor, DegradationStep
+    session/      -- StreamSession, ScreenCaptureManager, StreamSessionConfig
+    network/      -- ConnectivityMonitor
+    thermal/      -- ThermalGovernor
+  data/
+    prefs/        -- StreamKeyStore (EncryptedSharedPreferences)
   ui/
-    screens/      -- HomeScreen, ProbeScreen
-    viewmodel/    -- MainViewModel
+    screens/      -- HomeScreen, ProbeScreen, StreamConfigScreen, StreamingScreen
+    viewmodel/    -- MainViewModel, StreamViewModel
     theme/        -- Color, Typography, Theme
 ```
 
 ## Docs
 
 Development blog: [`docs/`](docs/)
+
+- [Chapter 01 — Foundation](docs/chapter-01-foundation.md)
+- [Chapter 02 — Full Pipeline](docs/chapter-02-pipeline.md)
 
 ## License
 
