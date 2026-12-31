@@ -88,7 +88,7 @@ class DeviceCapabilityProbe(private val powerManager: PowerManager?) {
                 continue
             }
             if (!videoCapabilities.areSizeAndRateSupported(
-                    candidate.width.toDouble(), candidate.height.toDouble(), candidate.fps.toDouble()
+                    candidate.width, candidate.height, candidate.fps.toDouble()
                 )
             ) {
                 Log.i(TAG, "Skipping ${candidate.label}: fps not advertised as supported")
@@ -250,7 +250,7 @@ class DeviceCapabilityProbe(private val powerManager: PowerManager?) {
     @Suppress("NewApi")  // Guarded by version check
     private fun readThermalHeadroom(): Float {
         if (Build.VERSION.SDK_INT < 30 || powerManager == null) return -1f
-        return runCatching { powerManager.getThermalHeadroom(5) }.getOrElse { -1f }
+        return runCatching { powerManager?.getThermalHeadroom(5) ?: -1f }.getOrElse { -1f }
     }
 
     // -------------------------------------------------------------------------

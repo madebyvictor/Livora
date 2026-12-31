@@ -74,8 +74,10 @@ fun StreamingScreen(
     streamState: StreamState,
     sessionStartMs: Long,
     measuredBitrateKbps: Long,
+    rttMs: Long = 0L,
     thermalWarning: String?,
     onStop: () -> Unit,
+    onClipCapture: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var uptimeSeconds by remember { mutableLongStateOf(0L) }
@@ -121,36 +123,58 @@ fun StreamingScreen(
             }
         }
 
-        // Bottom — stats + stop button
+        // Bottom — stats + action buttons
         Column {
             if (measuredBitrateKbps > 0) {
                 StatRow(label = "Bitrate", value = "${measuredBitrateKbps} kbps")
+            }
+            if (rttMs > 0) {
+                StatRow(label = "PC Link RTT", value = "${rttMs} ms")
             }
             StatRow(label = "Uptime", value = formatUptime(uptimeSeconds))
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Stop button — only if session is active
+            // Active session buttons (Clip + Stop)
             if (streamState !is StreamState.Ended && streamState !is StreamState.Idle) {
-                Button(
-                    onClick = onStop,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = BackgroundCard)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Stop,
-                        contentDescription = "Stop stream",
-                        tint = LiveRed,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = "End Stream",
-                        style = MaterialTheme.typography.titleMedium.copy(color = LiveRed)
-                    )
+                    Button(
+                        onClick = onClipCapture,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(52.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
+                    ) {
+                        Text(
+                            text = "[CLIP] Replay",
+                            style = MaterialTheme.typography.titleMedium.copy(color = TextPrimary)
+                        )
+                    }
+
+                    Button(
+                        onClick = onStop,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(52.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = BackgroundCard)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Stop,
+                            contentDescription = "Stop stream",
+                            tint = LiveRed,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "End Stream",
+                            style = MaterialTheme.typography.titleMedium.copy(color = LiveRed)
+                        )
+                    }
                 }
             }
         }

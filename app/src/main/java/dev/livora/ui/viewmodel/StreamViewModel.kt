@@ -1,6 +1,5 @@
 package dev.livora.ui.viewmodel
 
-import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -13,9 +12,12 @@ import dev.livora.LivoraApp
 import dev.livora.core.pipeline.StreamDestination
 import dev.livora.core.probe.DeviceProfile
 import dev.livora.core.reliability.StreamState
+import dev.livora.core.service.StreamingForegroundService
+import dev.livora.core.session.CaptureMode
 import dev.livora.core.session.StreamPreset
 import dev.livora.core.session.StreamSession
 import dev.livora.core.session.StreamSessionConfig
+import dev.livora.core.session.StreamTargetMode
 import dev.livora.data.prefs.StreamKeyStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,17 +27,28 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 
 private const val TAG = "[LivoraStreamVM]"
+private const val PREFS_PC_LINK = "livora_pc_link"
+private const val KEY_PC_HOST = "pc_host"
+private const val KEY_PC_PORT = "pc_port"
+private const val DEFAULT_PC_PORT = 19870
 
 data class StreamUiState(
     val availablePresets: List<StreamPreset> = emptyList(),
     val selectedPreset: StreamPreset? = null,
+    val targetMode: StreamTargetMode = StreamTargetMode.PC_USB,
+    val captureMode: CaptureMode = CaptureMode.SCREEN,
+    val pcHost: String = "",
+    val pcPort: Int = DEFAULT_PC_PORT,
+    val enableGameAudio: Boolean = true,
+    val enableMicAudio: Boolean = true,
     val hasStreamKey: Boolean = false,
     val rtmpUrl: String = "rtmp://a.rtmp.youtube.com/live2",
 
-    // Live session stats (real values only — no mocks)
+    // Live session stats (real values only -- no mocks)
     val streamState: StreamState = StreamState.Idle,
-    val uptimeSeconds: Long = 0L,
+    val sessionStartMs: Long = 0L,
     val measuredBitrateKbps: Long = 0L,
+    val rttMs: Long = 0L,
     val thermalWarning: String? = null,
 
     val enableLocalRecording: Boolean = false,
@@ -46,18 +59,24 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
 
     private val app = application as LivoraApp
     private val streamKeyStore = StreamKeyStore(application)
+    private val pcPrefs = application.getSharedPreferences(PREFS_PC_LINK, Context.MODE_PRIVATE)
 
-    private val _uiState = MutableStateFlow(StreamUiState())
+    private val _uiState = MutableStateFlow(
+        StreamUiState(
+            pcHost = pcPrefs.getString(KEY_PC_HOST, "") ?: "",
+            pcPort = pcPrefs.getInt(KEY_PC_PORT, DEFAULT_PC_PORT)
+        )
+    )
     val uiState: StateFlow<StreamUiState> = _uiState.asStateFlow()
 
     private var activeSession: StreamSession? = null
-    private var sessionStartMs = 0L
+    private var latestProfile: DeviceProfile? = null
 
     init {
-        // Observe device profile and populate presets
         app.deviceProfileStore.profile.onEach { profile ->
             if (profile != null) {
-                val presets = StreamSessionConfig.availablePresets(profile)
+                latestProfile = profile
+                val presets = StreamSessionConfig.presetsForMode(profile, _uiState.value.targetMode)
                 _uiState.update {
                     it.copy(
                         availablePresets = presets,
@@ -71,6 +90,73 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectPreset(preset: StreamPreset) {
         _uiState.update { it.copy(selectedPreset = preset) }
+    }
+
+    fun setTargetMode(mode: StreamTargetMode) {
+        val profile = latestProfile
+        _uiState.update { current ->
+            val presets = if (profile != null) {
+                StreamSessionConfig.presetsForMode(profile, mode)
+            } else {
+                current.availablePresets
+            }
+            current.copy(
+                targetMode = mode,
+                availablePresets = presets,
+                selectedPreset = presets.firstOrNull() ?: current.selectedPreset,
+                error = null
+            )
+        }
+    }
+
+    /**
+     * Prepare UI state for automatic USB plug-and-play launch triggered by `livora-pc`
+     * via `dev.livora.ACTION_USB_CAPTURE`. Picks the highest sustained USB Capture Card preset.
+     */
+    fun prepareUsbAutoLaunch(port: Int, profile: DeviceProfile) {
+        latestProfile = profile
+        val validPort = port.takeIf { it in 1..65535 } ?: DEFAULT_PC_PORT
+        pcPrefs.edit().putInt(KEY_PC_PORT, validPort).apply()
+        val usbPresets = StreamSessionConfig.availableUsbPresets(profile)
+        _uiState.update {
+            it.copy(
+                targetMode = StreamTargetMode.PC_USB,
+                captureMode = CaptureMode.SCREEN,
+                pcPort = validPort,
+                availablePresets = usbPresets,
+                selectedPreset = usbPresets.firstOrNull(),
+                enableGameAudio = true,
+                enableMicAudio = true,
+                error = null
+            )
+        }
+    }
+
+    fun setCaptureMode(mode: CaptureMode) {
+        _uiState.update { it.copy(captureMode = mode, error = null) }
+    }
+
+    /** Start a Camera2 facecam session directly (no MediaProjection dialog required). */
+    fun startCameraSession(profile: DeviceProfile, context: Context) {
+        startSession(projection = null, profile = profile, context = context)
+    }
+
+    fun setPcEndpoint(host: String, portText: String) {
+        val trimmedHost = host.trim()
+        val parsedPort = portText.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: DEFAULT_PC_PORT
+        pcPrefs.edit()
+            .putString(KEY_PC_HOST, trimmedHost)
+            .putInt(KEY_PC_PORT, parsedPort)
+            .apply()
+        _uiState.update { it.copy(pcHost = trimmedHost, pcPort = parsedPort, error = null) }
+    }
+
+    fun setGameAudio(enabled: Boolean) {
+        _uiState.update { it.copy(enableGameAudio = enabled) }
+    }
+
+    fun setMicAudio(enabled: Boolean) {
+        _uiState.update { it.copy(enableMicAudio = enabled) }
     }
 
     fun setLocalRecording(enabled: Boolean) {
@@ -87,18 +173,11 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /**
-     * Returns the [Intent] to request MediaProjection permission.
-     * The caller (Activity) must pass the result to [onProjectionGranted].
-     */
     fun buildProjectionIntent(context: Context): Intent {
         val pm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         return pm.createScreenCaptureIntent()
     }
 
-    /**
-     * Called from the Activity's onActivityResult after MediaProjection permission is granted.
-     */
     fun onProjectionGranted(
         resultCode: Int,
         data: Intent,
@@ -111,57 +190,114 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun startSession(
-        projection: MediaProjection,
+        projection: MediaProjection?,
         profile: DeviceProfile,
         context: Context
     ) {
-        val preset = _uiState.value.selectedPreset ?: run {
+        val ui = _uiState.value
+        val preset = ui.selectedPreset ?: run {
             _uiState.update { it.copy(error = "No preset selected") }
             return
         }
-        val rtmpUrl = streamKeyStore.rtmpUrl() ?: run {
-            _uiState.update { it.copy(error = "Stream destination not configured") }
-            return
-        }
-        val streamKey = streamKeyStore.streamKey() ?: run {
-            _uiState.update { it.copy(error = "Stream key not set") }
-            return
+
+        val destination: StreamDestination = when (ui.targetMode) {
+            StreamTargetMode.PC_USB -> StreamDestination.TcpLanEndpoint(
+                host = "127.0.0.1",
+                port = ui.pcPort,
+                isUsbTunnel = true
+            )
+            StreamTargetMode.PC_LAN -> {
+                if (ui.pcHost.isBlank()) {
+                    _uiState.update { it.copy(error = "Enter your Windows PC LAN IP address") }
+                    return
+                }
+                StreamDestination.TcpLanEndpoint(
+                    host = ui.pcHost,
+                    port = ui.pcPort,
+                    isUsbTunnel = false
+                )
+            }
+            StreamTargetMode.RTMP_ONLY -> {
+                val rtmpUrl = streamKeyStore.rtmpUrl() ?: run {
+                    _uiState.update { it.copy(error = "Stream destination not configured") }
+                    return
+                }
+                val streamKey = streamKeyStore.streamKey() ?: run {
+                    _uiState.update { it.copy(error = "Stream key not set") }
+                    return
+                }
+                StreamDestination.RtmpEndpoint(url = rtmpUrl, streamKey = streamKey)
+            }
         }
 
         val sessionConfig = StreamSessionConfig.fromPreset(
             preset = preset,
             profile = profile,
-            enableLocalRecording = _uiState.value.enableLocalRecording,
-            localRecordingPath = if (_uiState.value.enableLocalRecording) {
-                buildRecordingPath(context)
-            } else null
-        )
-
-        val destination = StreamDestination.RtmpEndpoint(
-            url = rtmpUrl,
-            streamKey = streamKey
+            enableLocalRecording = ui.enableLocalRecording,
+            localRecordingPath = if (ui.enableLocalRecording) buildRecordingPath(context) else null,
+            targetMode = ui.targetMode,
+            captureMode = ui.captureMode,
+            enableGameAudio = ui.enableGameAudio,
+            enableMicAudio = ui.enableMicAudio
         )
 
         val session = StreamSession(context, sessionConfig, destination)
         activeSession = session
 
-        // Observe state changes
         session.state.onEach { state ->
             _uiState.update { it.copy(streamState = state) }
+            forwardStateToService(state, context)
             if (state is StreamState.Ended) {
                 activeSession = null
-                // Clear stream key from memory — it was used
+                context.startService(StreamingForegroundService.stopIntent(context))
             }
         }.launchIn(viewModelScope)
 
-        sessionStartMs = System.currentTimeMillis()
+        session.measuredBitrateBps.onEach { bps ->
+            _uiState.update { it.copy(measuredBitrateKbps = bps / 1000) }
+        }.launchIn(viewModelScope)
+
+        session.rttMs.onEach { ms ->
+            _uiState.update { it.copy(rttMs = ms) }
+        }.launchIn(viewModelScope)
+
+        val startMs = System.currentTimeMillis()
+        _uiState.update { it.copy(sessionStartMs = startMs, rttMs = 0L, measuredBitrateKbps = 0L) }
         session.start(projection)
-        Log.i(TAG, "[INFO] Stream session started")
+        Log.i(TAG, "[INFO] Stream session started (mode=${ui.targetMode})")
     }
 
-    fun stopStream() {
+    fun triggerInstantClip(onResult: (String) -> Unit) {
+        val session = activeSession
+        if (session == null) {
+            onResult("[WARN] No active stream session to clip")
+            return
+        }
+        session.saveInstantClip { result ->
+            result.onSuccess { clipFile ->
+                onResult("[PASS] Instant clip saved: ${clipFile.name}")
+            }.onFailure { cause ->
+                onResult("[FAIL] Clip export failed: ${cause.message}")
+            }
+        }
+    }
+
+    fun stopStream(context: Context) {
         activeSession?.stop()
         activeSession = null
+        context.startService(StreamingForegroundService.stopIntent(context))
+    }
+
+    private fun forwardStateToService(state: StreamState, context: Context) {
+        val statusText = when (state) {
+            is StreamState.Connecting -> "Connecting..."
+            is StreamState.Live -> "Live"
+            is StreamState.Degraded -> "Live (${state.reason})"
+            is StreamState.Reconnecting -> "Reconnecting (attempt ${state.attempt})..."
+            is StreamState.Resumed -> "Reconnected"
+            is StreamState.Ended, is StreamState.Idle -> return
+        }
+        context.startService(StreamingForegroundService.updateStatusIntent(context, statusText))
     }
 
     fun clearError() {
@@ -169,11 +305,9 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun buildRecordingPath(context: Context): String {
-        val dir = context.getExternalFilesDir("recordings")
-            ?: context.filesDir
+        val dir = context.getExternalFilesDir("recordings") ?: context.filesDir
         dir.mkdirs()
-        val timestamp = System.currentTimeMillis()
-        return "${dir.absolutePath}/livora_$timestamp.mp4"
+        return "${dir.absolutePath}/livora_${System.currentTimeMillis()}.mp4"
     }
 
     override fun onCleared() {

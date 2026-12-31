@@ -1,0 +1,18 @@
+[package]
+name = "livora-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+livora-audio = { path = "../livora-audio" }
+livora-net = { path = "../livora-net" }
+livora-protocol = { path = "../livora-protocol" }
+livora-record = { path = "../livora-record" }
+livora-spout = { path = "../livora-spout" }
+livora-vcam = { path = "../livora-vcam" }
+livora-video = { path = "../livora-video" }
+parking_lot.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

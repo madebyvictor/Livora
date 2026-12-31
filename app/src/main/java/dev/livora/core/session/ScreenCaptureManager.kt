@@ -64,9 +64,9 @@ class ScreenCaptureManager(private val context: Context) {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             outputSurface,
             object : VirtualDisplay.Callback() {
-                override fun onPaused() = Log.i(TAG, "[INFO] VirtualDisplay paused")
-                override fun onResumed() = Log.i(TAG, "[INFO] VirtualDisplay resumed")
-                override fun onStopped() = Log.i(TAG, "[INFO] VirtualDisplay stopped")
+                override fun onPaused() { Log.i(TAG, "[INFO] VirtualDisplay paused") }
+                override fun onResumed() { Log.i(TAG, "[INFO] VirtualDisplay resumed") }
+                override fun onStopped() { Log.i(TAG, "[INFO] VirtualDisplay stopped") }
             },
             null
         )

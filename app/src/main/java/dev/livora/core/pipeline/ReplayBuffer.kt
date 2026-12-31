@@ -90,6 +90,15 @@ class ReplayBuffer(
         currentSizeBytes = 0L
     }
 
+    /**
+     * Returns a snapshot copy of all current buffered frames ordered oldest-first
+     * without clearing the buffer. Used for saving instant clips.
+     */
+    @Synchronized
+    fun snapshot(): List<EncodedFrame> {
+        return frames.toList()
+    }
+
     val size: Int @Synchronized get() = frames.size
     val sizeBytes: Long @Synchronized get() = currentSizeBytes
 }

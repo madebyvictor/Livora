@@ -1,0 +1,807 @@
+//! Livora 2.0 Windows desktop receiver (M1-M4).
+//!
+//! Includes:
+//! - M1: `wgpu` BT.709 NV12 -> RGB preview, live FPS/RTT/decode/bitrate HUD, USB/LAN helpers
+//! - M2: Spout2 OBS bridge toggle, Camera2 facecam controls, real Game/Mic peak level meters
+//! - M3: 0% CPU MP4 recording, 60s instant replay buffer + global `Ctrl+Shift+F9` hotkey,
+//!       and zero-reencode RTMP/RTMPS/SRT multistream fan-out
+//! - M4: Windows 11 Virtual Camera shared-memory bridge + real OS/COM status probe
+
+mod nv12_renderer;
+
+use eframe::egui;
+use livora_audio::AudioTrack;
+use livora_core::{ConnectionState, ReceiverEngine, UsbDeviceState};
+use livora_protocol::{ControlMessage, DEFAULT_PORT};
+use livora_record::StreamTarget;
+use nv12_renderer::livora_video_types::{parse_color_params, Nv12Upload};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[cfg(windows)]
+fn spawn_replay_hotkey_listener(flag: Arc<AtomicBool>) {
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const VK_F9: u32 = 0x78;
+    const WM_HOTKEY: u32 = 0x0312;
+    const HOTKEY_ID: i32 = 1;
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: *mut core::ffi::c_void,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterHotKey(hwnd: *mut core::ffi::c_void, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: *mut core::ffi::c_void, id: i32) -> i32;
+        fn GetMessageW(msg: *mut Msg, hwnd: *mut core::ffi::c_void, min: u32, max: u32) -> i32;
+    }
+
+    std::thread::Builder::new()
+        .name("livora-hotkey".to_string())
+        .spawn(move || unsafe {
+            if RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, MOD_CONTROL | MOD_SHIFT, VK_F9) == 0
+            {
+                tracing::warn!("[WARN] Could not register global hotkey Ctrl+Shift+F9");
+                return;
+            }
+            tracing::info!("[INFO] Global replay hotkey registered: Ctrl+Shift+F9");
+            let mut msg: Msg = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == WM_HOTKEY && msg.wparam == HOTKEY_ID as usize {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+        })
+        .ok();
+}
+
+struct LivoraDesktopApp {
+    engine: ReceiverEngine,
+    port_text: String,
+    prefer_hw_decode: bool,
+    auto_usb_enabled: bool,
+    show_controls: bool,
+    show_hud: bool,
+    spout_enabled: bool,
+    vcam_enabled: bool,
+    cam_zoom: f32,
+    cam_ev: i32,
+    cam_torch: bool,
+    cam_facing: String,
+    targets: Vec<StreamTarget>,
+    new_target_name: String,
+    new_target_url: String,
+    new_target_key: String,
+    next_target_id: u64,
+    replay_hotkey_triggered: Arc<AtomicBool>,
+    last_generation: u64,
+    last_frame_dims: (u32, u32),
+    cached_upload: Option<Nv12Upload>,
+    render_frames: u64,
+    render_fps: f32,
+    render_fps_tick: Instant,
+    local_ips: Vec<(String, String)>,
+}
+
+impl LivoraDesktopApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        nv12_renderer::init_gpu_state(cc);
+
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = egui::Color32::from_rgb(13, 15, 20);
+        visuals.window_fill = egui::Color32::from_rgb(18, 21, 28);
+        visuals.extreme_bg_color = egui::Color32::from_rgb(9, 10, 14);
+        cc.egui_ctx.set_visuals(visuals);
+
+        let mut engine = ReceiverEngine::new();
+        let local_ips = engine
+            .local_ips()
+            .into_iter()
+            .map(|i| (i.name, i.ip))
+            .collect();
+        engine.start(DEFAULT_PORT, true);
+
+        let replay_hotkey_triggered = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        spawn_replay_hotkey_listener(Arc::clone(&replay_hotkey_triggered));
+
+        Self {
+            engine,
+            port_text: DEFAULT_PORT.to_string(),
+            prefer_hw_decode: true,
+            auto_usb_enabled: true,
+            show_controls: false, // Clean Capture Card view by default
+            show_hud: false,
+            spout_enabled: false,
+            vcam_enabled: false,
+            cam_zoom: 1.0,
+            cam_ev: 0,
+            cam_torch: false,
+            cam_facing: "front".to_string(),
+            targets: Vec::new(),
+            new_target_name: String::new(),
+            new_target_url: String::new(),
+            new_target_key: String::new(),
+            next_target_id: 1,
+            replay_hotkey_triggered,
+            last_generation: 0,
+            last_frame_dims: (0, 0),
+            cached_upload: None,
+            render_frames: 0,
+            render_fps: 0.0,
+            render_fps_tick: Instant::now(),
+            local_ips,
+        }
+    }
+
+    fn pull_latest_frame(&mut self) -> Option<Nv12Upload> {
+        let slot_arc = self.engine.frame_slot();
+        let mut slot = slot_arc.lock();
+        if slot.generation != self.last_generation {
+            if let Some(frame) = slot.frame.take() {
+                self.last_generation = slot.generation;
+                self.last_frame_dims = (frame.width, frame.height);
+                let (matrix_mode, full_range) =
+                    parse_color_params(&slot.color_standard, &slot.color_range);
+                let upload = nv12_renderer::arc_upload(
+                    frame.width,
+                    frame.height,
+                    frame.y,
+                    frame.uv,
+                    slot.generation,
+                    matrix_mode,
+                    full_range,
+                );
+                self.cached_upload = Some(upload.clone());
+                return Some(upload);
+            }
+        }
+        self.cached_upload.clone()
+    }
+}
+
+impl eframe::App for LivoraDesktopApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.replay_hotkey_triggered.swap(false, Ordering::AcqRel) {
+            self.engine.save_replay_clip();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::H)) && !ctx.wants_keyboard_input() {
+            self.show_hud = !self.show_hud;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.wants_keyboard_input() {
+            self.show_controls = !self.show_controls;
+        }
+
+        self.render_frames += 1;
+        let dt = self.render_fps_tick.elapsed().as_secs_f32();
+        if dt >= 0.5 {
+            self.render_fps = self.render_frames as f32 / dt;
+            self.render_frames = 0;
+            self.render_fps_tick = Instant::now();
+        }
+
+        let snap = self.engine.telemetry();
+        let audio = self.engine.audio_controls();
+
+        if self.show_controls {
+        egui::SidePanel::left("livora_controls")
+            .resizable(false)
+            .exact_width(292.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(4.0);
+                    ui.heading(
+                        egui::RichText::new("LIVORA 2.0")
+                            .color(egui::Color32::from_rgb(235, 240, 250))
+                            .strong(),
+                    );
+                    ui.label(
+                        egui::RichText::new("Windows Receiver (Zero Capture Card)")
+                            .small()
+                            .color(egui::Color32::from_rgb(138, 148, 168)),
+                    );
+                    ui.separator();
+
+                    // ---- Connection (M1) ----
+                    let (state_label, state_color) = match &snap.state {
+                        ConnectionState::Stopped => ("STOPPED".to_string(), egui::Color32::GRAY),
+                        ConnectionState::Listening(a) => {
+                            (format!("LISTENING {a}"), egui::Color32::from_rgb(245, 178, 66))
+                        }
+                        ConnectionState::Connected(p) => {
+                            (format!("CONNECTED {p}"), egui::Color32::from_rgb(76, 175, 245))
+                        }
+                        ConnectionState::Streaming => {
+                            ("LIVE STREAM".to_string(), egui::Color32::from_rgb(72, 212, 130))
+                        }
+                        ConnectionState::Error(e) => {
+                            (format!("ERROR: {e}"), egui::Color32::from_rgb(240, 82, 82))
+                        }
+                    };
+                    ui.label(egui::RichText::new(state_label).color(state_color).strong());
+
+                    ui.horizontal(|ui| {
+                        ui.label("Port:");
+                        ui.add(egui::TextEdit::singleline(&mut self.port_text).desired_width(64.0));
+                        if self.engine.is_running() {
+                            if ui.button("Restart").clicked() {
+                                if let Ok(p) = self.port_text.trim().parse::<u16>() {
+                                    self.engine.start(p, self.prefer_hw_decode);
+                                }
+                            }
+                            if ui.button("Stop").clicked() {
+                                self.engine.stop();
+                            }
+                        } else if ui.button("Listen").clicked() {
+                            if let Ok(p) = self.port_text.trim().parse::<u16>() {
+                                self.engine.start(p, self.prefer_hw_decode);
+                            }
+                        }
+                    });
+                    ui.checkbox(&mut self.prefer_hw_decode, "Prefer D3D11VA HW Decode");
+                    ui.checkbox(&mut self.show_hud, "Show Latency / FPS HUD (H)");
+                    if ui
+                        .checkbox(&mut self.auto_usb_enabled, "Auto Plug-and-Play USB")
+                        .changed()
+                    {
+                        self.engine.set_auto_usb_enabled(self.auto_usb_enabled);
+                    }
+
+                    if ui.button("Re-run adb reverse (USB)").clicked() {
+                        self.engine.trigger_adb_reverse();
+                    }
+                    if !snap.adb_status.is_empty() {
+                        ui.label(egui::RichText::new(&snap.adb_status).small());
+                    }
+
+                    ui.collapsing("Local LAN IPs", |ui| {
+                        if self.local_ips.is_empty() {
+                            ui.label(egui::RichText::new("No LAN IPv4 detected").small());
+                        } else {
+                            for (name, ip) in &self.local_ips {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{ip}:{}", self.engine.port()))
+                                            .monospace()
+                                            .small(),
+                                    );
+                                    if ui.small_button("Copy").clicked() {
+                                        ui.ctx().copy_text(format!("{ip}:{}", self.engine.port()));
+                                    }
+                                });
+                                ui.label(egui::RichText::new(name).small());
+                            }
+                        }
+                        if ui.small_button("Refresh").clicked() {
+                            self.local_ips = self
+                                .engine
+                                .local_ips()
+                                .into_iter()
+                                .map(|i| (i.name, i.ip))
+                                .collect();
+                        }
+                    });
+
+                    ui.separator();
+
+                    // ---- Audio Mixer + Real Peak Meters (M1/M2) ----
+                    ui.label(egui::RichText::new("AUDIO MIXER").small().strong());
+                    if !snap.audio_status.is_empty() {
+                        ui.label(egui::RichText::new(&snap.audio_status).small());
+                    }
+
+                    let mut game_gain = audio.gain(AudioTrack::Game);
+                    let mut game_muted = audio.is_muted(AudioTrack::Game);
+                    ui.horizontal(|ui| {
+                        ui.label("Game");
+                        if ui.checkbox(&mut game_muted, "Mute").changed() {
+                            audio.set_muted(AudioTrack::Game, game_muted);
+                        }
+                    });
+                    if ui.add(egui::Slider::new(&mut game_gain, 0.0..=2.0).text("x")).changed() {
+                        audio.set_gain(AudioTrack::Game, game_gain);
+                    }
+                    ui.add(
+                        egui::ProgressBar::new(snap.audio_game_peak)
+                            .desired_height(6.0)
+                            .fill(egui::Color32::from_rgb(72, 212, 130)),
+                    );
+
+                    let mut mic_gain = audio.gain(AudioTrack::Mic);
+                    let mut mic_muted = audio.is_muted(AudioTrack::Mic);
+                    ui.horizontal(|ui| {
+                        ui.label("Mic");
+                        if ui.checkbox(&mut mic_muted, "Mute").changed() {
+                            audio.set_muted(AudioTrack::Mic, mic_muted);
+                        }
+                    });
+                    if ui.add(egui::Slider::new(&mut mic_gain, 0.0..=2.0).text("x")).changed() {
+                        audio.set_gain(AudioTrack::Mic, mic_gain);
+                    }
+                    ui.add(
+                        egui::ProgressBar::new(snap.audio_mic_peak)
+                            .desired_height(6.0)
+                            .fill(egui::Color32::from_rgb(76, 175, 245)),
+                    );
+
+                    ui.separator();
+
+                    // ---- Spout2 & Camera2 Controls (M2) ----
+                    ui.collapsing("OBS Spout2 Bridge (M2)", |ui| {
+                        if ui.checkbox(&mut self.spout_enabled, "Publish 'Livora 2.0'").changed() {
+                            self.engine.set_spout_enabled(self.spout_enabled);
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} | frames: {}",
+                                snap.spout.mode, snap.spout.frames_published
+                            ))
+                            .small(),
+                        );
+                    });
+
+                    ui.collapsing("Camera2 Controls (M2)", |ui| {
+                        let max_zoom = snap.camera_caps.as_ref().map(|c| c.max_zoom).unwrap_or(4.0).max(1.0);
+                        let ev_min = snap.camera_caps.as_ref().map(|c| c.ev_min).unwrap_or(-6);
+                        let ev_max = snap.camera_caps.as_ref().map(|c| c.ev_max).unwrap_or(6);
+
+                        ui.horizontal(|ui| {
+                            if ui.button("Flip Cam").clicked() {
+                                self.cam_facing = if self.cam_facing == "front" {
+                                    "back".to_string()
+                                } else {
+                                    "front".to_string()
+                                };
+                                self.engine.send_control(ControlMessage::SetCameraFacing {
+                                    facing: self.cam_facing.clone(),
+                                });
+                            }
+                            if ui.button("Autofocus").clicked() {
+                                self.engine.send_control(ControlMessage::TriggerAutofocus);
+                            }
+                        });
+                        if ui.add(egui::Slider::new(&mut self.cam_zoom, 1.0..=max_zoom).text("Zoom")).changed() {
+                            self.engine.send_control(ControlMessage::SetCameraZoom {
+                                zoom_ratio: self.cam_zoom,
+                            });
+                        }
+                        if ui.add(egui::Slider::new(&mut self.cam_ev, ev_min..=ev_max).text("EV")).changed() {
+                            self.engine.send_control(ControlMessage::SetExposureComp {
+                                ev_steps: self.cam_ev,
+                            });
+                        }
+                        if ui.checkbox(&mut self.cam_torch, "Torch / Light").changed() {
+                            self.engine.send_control(ControlMessage::SetTorch {
+                                enabled: self.cam_torch,
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Screen Mode").clicked() {
+                                self.engine.send_control(ControlMessage::SetCaptureMode {
+                                    mode: "screen".to_string(),
+                                });
+                            }
+                            if ui.small_button("Camera Mode").clicked() {
+                                self.engine.send_control(ControlMessage::SetCaptureMode {
+                                    mode: "camera".to_string(),
+                                });
+                            }
+                        });
+                    });
+
+                    ui.separator();
+
+                    // ---- Record / 60s Instant Replay / Multistream (M3) ----
+                    ui.collapsing("Record & Replay (M3)", |ui| {
+                        let rec_label = if snap.is_recording {
+                            "Stop Recording"
+                        } else {
+                            "Record MP4 (0% CPU)"
+                        };
+                        if ui.button(rec_label).clicked() {
+                            self.engine.toggle_recording();
+                        }
+                        if !snap.recording_status.is_empty() {
+                            ui.label(egui::RichText::new(&snap.recording_status).small());
+                        }
+                        ui.add_space(4.0);
+                        if ui.button("Save 60s Clip (Ctrl+Shift+F9)").clicked() {
+                            self.engine.save_replay_clip();
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Buffer: {:.1}s | Clips: {}",
+                                snap.replay_buffered_secs, snap.replay_clips_saved
+                            ))
+                            .small(),
+                        );
+                        if !snap.replay_status.is_empty() {
+                            ui.label(egui::RichText::new(&snap.replay_status).small());
+                        }
+                    });
+
+                    ui.collapsing("Multistream Fan-Out (M3)", |ui| {
+                        ui.text_edit_singleline(&mut self.new_target_name)
+                            .on_hover_text("Target name (e.g. YouTube)");
+                        ui.label(egui::RichText::new("RTMP/RTMPS/SRT URL:").small());
+                        ui.text_edit_singleline(&mut self.new_target_url);
+                        ui.label(egui::RichText::new("Stream Key (masked):").small());
+                        ui.add(egui::TextEdit::singleline(&mut self.new_target_key).password(true));
+
+                        if ui.button("Add Target").clicked() && !self.new_target_url.trim().is_empty() {
+                            self.targets.push(StreamTarget {
+                                id: self.next_target_id,
+                                name: if self.new_target_name.trim().is_empty() {
+                                    format!("Target {}", self.next_target_id)
+                                } else {
+                                    self.new_target_name.trim().to_string()
+                                },
+                                url: self.new_target_url.trim().to_string(),
+                                stream_key: self.new_target_key.trim().to_string(),
+                                enabled: true,
+                            });
+                            self.next_target_id += 1;
+                            self.new_target_name.clear();
+                            self.new_target_url.clear();
+                            self.new_target_key.clear();
+                        }
+
+                        let mut remove_idx: Option<usize> = None;
+                        for (idx, t) in self.targets.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut t.enabled, &t.name);
+                                if ui.small_button("X").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                        }
+                        if let Some(i) = remove_idx {
+                            self.targets.remove(i);
+                        }
+
+                        ui.horizontal(|ui| {
+                            if ui.button("Go Live").clicked() {
+                                self.engine.start_multistream(self.targets.clone());
+                            }
+                            if ui.button("Stop All").clicked() {
+                                self.engine.stop_multistream();
+                            }
+                        });
+                        for st in &snap.multistream_targets {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}: {} ({} KB)",
+                                    st.name,
+                                    st.message,
+                                    st.bytes_sent / 1024
+                                ))
+                                .small(),
+                            );
+                        }
+                    });
+
+                    ui.separator();
+
+                    // ---- Win11 Virtual Camera (M4) ----
+                    ui.collapsing("Win11 Virtual Camera (M4)", |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "OS Build: {} (Win11: {})",
+                                snap.vcam.windows_build,
+                                if snap.vcam.win11_supported { "YES" } else { "NO" }
+                            ))
+                            .small(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "COM DLL: {}",
+                                if snap.vcam.com_dll_registered {
+                                    "Registered"
+                                } else {
+                                    "Not registered (build native/vcam-source)"
+                                }
+                            ))
+                            .small(),
+                        );
+                        if ui.checkbox(&mut self.vcam_enabled, "Enable SHM Frame Bridge").changed() {
+                            self.engine.set_vcam_enabled(self.vcam_enabled);
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("Published frames: {}", snap.vcam.frames_published))
+                                .small(),
+                        );
+                    });
+
+                    ui.add_space(6.0);
+                    if ui.button("Request IDR Keyframe").clicked() {
+                        self.engine.request_keyframe();
+                    }
+                    if !snap.ffmpeg_ready {
+                        ui.label(
+                            egui::RichText::new("[WARN] ffmpeg not found on PATH")
+                                .color(egui::Color32::from_rgb(240, 82, 82))
+                                .small(),
+                        );
+                    }
+                });
+            });
+        }
+
+        // Main GPU preview surface
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(egui::Color32::BLACK))
+            .show(ctx, |ui| {
+                let avail = ui.available_rect_before_wrap();
+                let upload = self.pull_latest_frame();
+
+                if upload.is_some() && self.last_frame_dims.0 > 0 && self.last_frame_dims.1 > 0 {
+                    let src_aspect = self.last_frame_dims.0 as f32 / self.last_frame_dims.1 as f32;
+                    let dst_aspect = avail.width() / avail.height().max(1.0);
+                    let target_rect = if dst_aspect > src_aspect {
+                        let w = avail.height() * src_aspect;
+                        let x = avail.center().x - w * 0.5;
+                        egui::Rect::from_min_size(
+                            egui::pos2(x, avail.top()),
+                            egui::vec2(w, avail.height()),
+                        )
+                    } else {
+                        let h = avail.width() / src_aspect;
+                        let y = avail.center().y - h * 0.5;
+                        egui::Rect::from_min_size(
+                            egui::pos2(avail.left(), y),
+                            egui::vec2(avail.width(), h),
+                        )
+                    };
+
+                    ui.painter()
+                        .add(nv12_renderer::make_paint_callback(target_rect, upload));
+                } else {
+                    let (headline, detail, accent) = match &snap.usb_state {
+                        UsbDeviceState::WaitingForPhone => (
+                            "Plug in your phone".to_string(),
+                            "Connect via USB data cable (USB-C to C or rear USB-A 3.x). Livora will detect and connect automatically.".to_string(),
+                            egui::Color32::from_rgb(130, 148, 178),
+                        ),
+                        UsbDeviceState::Unauthorized { serial } => (
+                            "Allow USB debugging".to_string(),
+                            format!("Device {serial} detected. Tap 'Always allow' -> 'OK' on your phone screen."),
+                            egui::Color32::from_rgb(245, 178, 66),
+                        ),
+                        UsbDeviceState::Offline { serial } => (
+                            "Phone offline".to_string(),
+                            format!("Device {serial} reported offline. Unplug and replug the USB cable."),
+                            egui::Color32::from_rgb(245, 178, 66),
+                        ),
+                        UsbDeviceState::InstallingApk { serial } => (
+                            "Installing Livora...".to_string(),
+                            format!("Installing bundled Livora APK onto {serial}."),
+                            egui::Color32::from_rgb(76, 175, 245),
+                        ),
+                        UsbDeviceState::Tunneling { serial } => (
+                            "Setting up USB tunnel...".to_string(),
+                            format!("Creating low-latency adb tunnel on {serial} (port {}).", self.engine.port()),
+                            egui::Color32::from_rgb(76, 175, 245),
+                        ),
+                        UsbDeviceState::LaunchingApp { serial } => (
+                            "Opening Livora on phone...".to_string(),
+                            format!("Launching USB Capture Card mode on {serial}."),
+                            egui::Color32::from_rgb(72, 212, 130),
+                        ),
+                        UsbDeviceState::Ready { serial, package } => (
+                            "Waiting for capture start".to_string(),
+                            format!("USB tunnel ready on {serial} ({package}). Tap 'Start now' on your phone."),
+                            egui::Color32::from_rgb(72, 212, 130),
+                        ),
+                        UsbDeviceState::AdbMissing => (
+                            "USB helper (adb) missing".to_string(),
+                            "Place adb.exe beside livora-desktop.exe or install Android platform-tools. You can also connect via Wi-Fi LAN in Controls.".to_string(),
+                            egui::Color32::from_rgb(240, 120, 82),
+                        ),
+                        UsbDeviceState::Disabled => (
+                            "Waiting for stream".to_string(),
+                            "Auto-USB is disabled. Open Controls to enable USB plug-and-play or connect via Wi-Fi LAN.".to_string(),
+                            egui::Color32::from_rgb(130, 140, 158),
+                        ),
+                        UsbDeviceState::Error { message } => (
+                            "USB setup issue".to_string(),
+                            message.clone(),
+                            egui::Color32::from_rgb(240, 82, 82),
+                        ),
+                    };
+
+                    let card_pos = avail.center() - egui::vec2(230.0, 72.0);
+                    egui::Area::new(egui::Id::new("livora_capture_card_prompt"))
+                        .fixed_pos(card_pos)
+                        .show(ctx, |ui| {
+                            egui::Frame::none()
+                                .fill(egui::Color32::from_rgba_unmultiplied(15, 18, 24, 235))
+                                .stroke(egui::Stroke::new(1.0_f32, accent))
+                                .rounding(12.0)
+                                .inner_margin(24.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(412.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("LIVORA 2.0 CAPTURE CARD")
+                                                .small()
+                                                .color(egui::Color32::from_rgb(120, 135, 160)),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new(headline)
+                                                .size(22.0)
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(238, 242, 250)),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            egui::RichText::new(detail)
+                                                .color(egui::Color32::from_rgb(172, 182, 200)),
+                                        );
+                                        if !snap.ffmpeg_ready {
+                                            ui.add_space(10.0);
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "[WARN] ffmpeg not found on PATH -- install ffmpeg to decode video until native D3D11 decoder lands.",
+                                                )
+                                                .small()
+                                                .color(egui::Color32::from_rgb(240, 120, 82)),
+                                            );
+                                        }
+                                    });
+                                });
+                        });
+                }
+
+                // Minimal floating top-right quick bar (always accessible in Capture Card Mode)
+                let bar_pos = egui::pos2(avail.right() - 252.0, avail.top() + 12.0);
+                egui::Area::new(egui::Id::new("livora_quick_bar"))
+                    .fixed_pos(bar_pos)
+                    .show(ctx, |ui| {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgba_unmultiplied(12, 15, 20, 200))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgba_unmultiplied(80, 96, 122, 110),
+                            ))
+                            .rounding(8.0)
+                            .inner_margin(6.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let ctrl_label = if self.show_controls {
+                                        "Hide Panel"
+                                    } else {
+                                        "Controls"
+                                    };
+                                    if ui.small_button(ctrl_label).clicked() {
+                                        self.show_controls = !self.show_controls;
+                                    }
+                                    if ui
+                                        .small_button(if self.show_hud { "HUD ON" } else { "HUD" })
+                                        .clicked()
+                                    {
+                                        self.show_hud = !self.show_hud;
+                                    }
+                                    let g_muted = audio.is_muted(AudioTrack::Game);
+                                    if ui
+                                        .small_button(if g_muted { "Game OFF" } else { "Game" })
+                                        .clicked()
+                                    {
+                                        audio.set_muted(AudioTrack::Game, !g_muted);
+                                    }
+                                    let m_muted = audio.is_muted(AudioTrack::Mic);
+                                    if ui
+                                        .small_button(if m_muted { "Mic OFF" } else { "Mic" })
+                                        .clicked()
+                                    {
+                                        audio.set_muted(AudioTrack::Mic, !m_muted);
+                                    }
+                                });
+                            });
+                    });
+
+                if self.show_hud {
+                    let hud_pos = avail.left_top() + egui::vec2(12.0, 12.0);
+                    egui::Area::new(egui::Id::new("livora_hud"))
+                        .fixed_pos(hud_pos)
+                        .show(ctx, |ui| {
+                            egui::Frame::none()
+                                .fill(egui::Color32::from_rgba_unmultiplied(10, 12, 16, 200))
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    egui::Color32::from_rgba_unmultiplied(90, 110, 140, 110),
+                                ))
+                                .rounding(8.0)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.style_mut().override_text_style =
+                                        Some(egui::TextStyle::Monospace);
+                                    let res = if snap.width > 0 && snap.height > 0 {
+                                        format!("{}x{} @ {}Hz", snap.width, snap.height, snap.target_fps)
+                                    } else {
+                                        "--".to_string()
+                                    };
+                                    let codec = if snap.codec.is_empty() { "--" } else { &snap.codec };
+                                    let mode = if snap.transport_mode.is_empty() {
+                                        "--"
+                                    } else {
+                                        &snap.transport_mode
+                                    };
+                                    let device = if snap.device_model.is_empty() {
+                                        "--"
+                                    } else {
+                                        &snap.device_model
+                                    };
+                                    let rtt = if snap.rtt_ms > 0.0 {
+                                        format!("{:.2} ms", snap.rtt_ms)
+                                    } else {
+                                        "--".to_string()
+                                    };
+                                    let dec_ms = if snap.decode_ms > 0.0 {
+                                        format!("{:.2} ms", snap.decode_ms)
+                                    } else {
+                                        "--".to_string()
+                                    };
+
+                                    ui.label(format!("DEV   : {device} ({mode})"));
+                                    ui.label(format!("RES   : {res} | {codec} | {}", snap.decoder_backend));
+                                    ui.label(format!(
+                                        "FPS   : rx {:.1} | dec {:.1} | ui {:.1}",
+                                        snap.rx_fps, snap.decode_fps, self.render_fps
+                                    ));
+                                    ui.label(format!("RTT   : {rtt} | DEC: {dec_ms}"));
+                                    ui.label(format!(
+                                        "RATE  : {} kbps | DROP: {}",
+                                        snap.bitrate_kbps, snap.dropped_frames
+                                    ));
+                                    ui.label(format!(
+                                        "AUDIO : game {:.1}ms | mic {:.1}ms",
+                                        snap.audio_game_buf_ms, snap.audio_mic_buf_ms
+                                    ));
+                                    ui.label(format!(
+                                        "REC   : {} | RPLY: {:.1}s",
+                                        if snap.is_recording { "ON" } else { "OFF" },
+                                        snap.replay_buffered_secs
+                                    ));
+                                });
+                        });
+                }
+            });
+
+        ctx.request_repaint_after(std::time::Duration::from_millis(8));
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Livora 2.0 Receiver")
+            .with_inner_size([1360.0, 800.0])
+            .with_min_inner_size([960.0, 600.0]),
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Livora 2.0 Receiver",
+        native_options,
+        Box::new(|cc| Ok(Box::new(LivoraDesktopApp::new(cc)))),
+    )
+}

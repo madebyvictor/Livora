@@ -6,17 +6,27 @@ import android.util.Log
 import dev.livora.core.network.ConnectivityMonitor
 import dev.livora.core.network.NetworkEventListener
 import dev.livora.core.network.NetworkType
-import dev.livora.core.pipeline.AudioCapture
-import dev.livora.core.pipeline.AudioOutputListener
+import dev.livora.core.pipeline.AudioMixer
+import dev.livora.core.pipeline.AudioTrackCodec
+import dev.livora.core.pipeline.AudioTrackId
+import dev.livora.core.pipeline.ClipExporter
+import dev.livora.core.pipeline.DualAudioTrackListener
 import dev.livora.core.pipeline.EncoderConfig
 import dev.livora.core.pipeline.EncoderOutputListener
+import dev.livora.core.pipeline.GameAudioCapture
+import dev.livora.core.pipeline.MicAudioCapture
 import dev.livora.core.pipeline.ReplayBuffer
+import dev.livora.core.pipeline.StreamDestination
+import dev.livora.core.pipeline.impl.AudioEncoderOutputListener
+import dev.livora.core.pipeline.impl.LanHelloParams
 import dev.livora.core.pipeline.impl.LocalMp4Muxer
+import dev.livora.core.pipeline.impl.MediaCodecAudioEncoder
 import dev.livora.core.pipeline.impl.MediaCodecVideoEncoder
 import dev.livora.core.pipeline.impl.OpenGLCompositorImpl
 import dev.livora.core.pipeline.impl.RtmpConnectionEvent
 import dev.livora.core.pipeline.impl.RtmpStreamMuxer
-import dev.livora.core.pipeline.StreamDestination
+import dev.livora.core.pipeline.impl.TcpLanControlListener
+import dev.livora.core.pipeline.impl.TcpLanMuxer
 import dev.livora.core.reliability.EndCause
 import dev.livora.core.reliability.StreamSessionStateMachine
 import dev.livora.core.reliability.StreamState
@@ -25,9 +35,10 @@ import dev.livora.core.thermal.DegradationStep
 import dev.livora.core.thermal.ThermalGovernor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -36,46 +47,80 @@ private const val TAG = "[LivoraSession]"
 /**
  * Orchestrates the full streaming pipeline for one session.
  *
- * Wires together:
- *   Screen capture -> GPU compositor -> MediaCodec encoder
- *       -> RTMP muxer (live stream) + Local MP4 muxer (recording, optional)
- *
- * Also wires:
- *   - [StreamSessionStateMachine] for lifecycle state
- *   - [ThermalGovernor] for degradation enforcement
- *   - [ConnectivityMonitor] for event-driven reconnect
- *   - [ReplayBuffer] for buffering during reconnect windows
- *
- * One [StreamSession] instance = one live stream session.
- * Create a new instance for each new stream.
+ * Livora 2.0 supports:
+ *   - RTMP ingest (`StreamDestination.RtmpEndpoint`) via mixed AAC-LC + H.264
+ *   - Windows PC receiver (`StreamDestination.TcpLanEndpoint`) via `LVR1` framed TCP
+ *     with separate unmixed Game (Android 10+ AudioPlaybackCapture) and Mic PCM-16LE tracks
+ *   - Optional parallel local MP4 recording and 0% CPU instant replay clips
  */
 class StreamSession(
     private val context: Context,
     private val config: StreamSessionConfig,
-    private val rtmpDestination: StreamDestination.RtmpEndpoint
+    private val destination: StreamDestination
 ) : DegradationListener, NetworkEventListener {
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
-    // Pipeline components
     private val compositor = OpenGLCompositorImpl()
     private val encoder = MediaCodecVideoEncoder()
-    private val rtmpMuxer = RtmpStreamMuxer(::onRtmpEvent)
     private val mp4Muxer: LocalMp4Muxer? =
         if (config.enableLocalRecording) LocalMp4Muxer() else null
+    private val audioEncoder = MediaCodecAudioEncoder()
+    private val audioMixer = AudioMixer()
 
-    private val audioCapture = AudioCapture(object : AudioOutputListener {
-        override fun onAudioFrame(pcmData: ByteArray) {
-            // Phase 3: AAC encode + write to muxers
+    private val isLanMode: Boolean = destination is StreamDestination.TcpLanEndpoint
+    private val rtmpMuxer: RtmpStreamMuxer? =
+        if (destination is StreamDestination.RtmpEndpoint) RtmpStreamMuxer(::onRtmpEvent) else null
+    private var tcpLanMuxer: TcpLanMuxer? = null
+
+    private val dualAudioListener = object : DualAudioTrackListener {
+        override fun onTrackPcmFrame(
+            trackId: AudioTrackId,
+            pcmData: ByteArray,
+            sampleRate: Int,
+            channels: Int,
+            ptsUs: Long
+        ) {
+            val activeState = stateMachine.state.value
+            val canSend = activeState is StreamState.Live || activeState is StreamState.Degraded
+
+            if (isLanMode && canSend) {
+                scope.launch {
+                    runCatching {
+                        tcpLanMuxer?.writeAudioTrack(trackId, pcmData, ptsUs, AudioTrackCodec.PCM_S16LE)
+                    }
+                }
+            }
+
+            // Also mix into AAC encoder for RTMP and/or local MP4 recording.
+            if (!isLanMode || mp4Muxer != null) {
+                when (trackId) {
+                    AudioTrackId.GAME -> audioMixer.submitGameStereoPcm(pcmData)
+                    AudioTrackId.MIC -> {
+                        val mixed = audioMixer.mixWithMic(pcmData, channels)
+                        if (mixed.isNotEmpty()) {
+                            audioEncoder.encodePcm(mixed)
+                        }
+                    }
+                }
+            }
         }
-        override fun onAudioError(cause: Throwable) {
-            Log.w(TAG, "[WARN] Audio capture error: ${cause.message}")
+
+        override fun onTrackError(trackId: AudioTrackId, cause: Throwable) {
+            Log.w(TAG, "[WARN] Audio track $trackId error: ${cause.message}")
         }
-    })
+    }
+
+    private val gameAudioCapture = GameAudioCapture(dualAudioListener)
+    private val micAudioCapture = MicAudioCapture(context, dualAudioListener)
 
     private val replayBuffer = ReplayBuffer()
     private val screenCaptureManager = ScreenCaptureManager(context)
+    private val cameraCaptureManager = CameraCaptureManager(context)
     private val connectivityMonitor = ConnectivityMonitor(context)
+    private val clipExporter = ClipExporter(context)
+    private var activeProjection: MediaProjection? = null
+    private var activeCaptureMode: CaptureMode = config.captureMode
 
     private val powerManager =
         context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
@@ -86,22 +131,19 @@ class StreamSession(
     )
     val state: StateFlow<StreamState> = stateMachine.state
 
-    // Tracks current configured bitrate so thermal degradation can scale it
+    private val _measuredBitrateBps = MutableStateFlow(0L)
+    val measuredBitrateBps: StateFlow<Long> = _measuredBitrateBps.asStateFlow()
+
+    private val _rttMs = MutableStateFlow(0L)
+    val rttMs: StateFlow<Long> = _rttMs.asStateFlow()
+
     private var currentBitrateBps = config.bitrateBps
 
-    // -------------------------------------------------------------------------
-    // Session start
-    // -------------------------------------------------------------------------
+    fun start(projection: MediaProjection? = null) {
+        activeProjection = projection
+        Log.i(TAG, "[INFO] Stream session starting (target=${config.targetMode}, capture=${config.captureMode})")
 
-    /**
-     * Start the session. Initializes the pipeline and begins the RTMP handshake.
-     *
-     * @param projection Granted [MediaProjection] from the permission result.
-     */
-    fun start(projection: MediaProjection) {
-        Log.i(TAG, "[INFO] Stream session starting")
-
-        // 1. Configure encoder (uses profile-validated codec and size)
+        // 1. Configure hardware video encoder
         encoder.configure(
             EncoderConfig(
                 codecMime = config.codecMime,
@@ -109,41 +151,64 @@ class StreamSession(
                 width = config.width,
                 height = config.height,
                 fps = config.fps,
-                bitrateBps = config.bitrateBps
+                bitrateBps = config.bitrateBps,
+                iFrameIntervalSeconds = if (isLanMode) 1 else 2,
+                lowLatency = config.lowLatency,
+                useHighQualityVbr = config.useHighQualityVbr,
+                maxBFrames = 0,
+                preferHighProfile = true
             )
         )
 
-        // 2. Initialize compositor, bind to encoder input surface
+        // 2. Initialize GPU compositor bound to encoder input surface (zero CPU copy)
         compositor.initialize(encoder.inputSurface())
         compositor.setOutputSize(config.width, config.height)
 
-        // 3. Start screen capture → compositor
-        screenCaptureManager.start(
-            projection = projection,
-            outputSurface = compositor.screenInputSurface(),
-            width = config.width,
-            height = config.height
-        )
+        // 3. Start Screen (MediaProjection) or Camera2 facecam capture -> compositor
+        if (config.captureMode == CaptureMode.CAMERA || projection == null) {
+            activeCaptureMode = CaptureMode.CAMERA
+            cameraCaptureManager.start(compositor.screenInputSurface(), preferFront = true)
+        } else {
+            activeCaptureMode = CaptureMode.SCREEN
+            screenCaptureManager.start(
+                projection = projection,
+                outputSurface = compositor.screenInputSurface(),
+                width = config.width,
+                height = config.height
+            )
+        }
 
         // 4. Wire encoder output to muxers + replay buffer
         encoder.setOutputListener(object : EncoderOutputListener {
+            override fun onCodecConfig(data: ByteArray, presentationTimeUs: Long) {
+                scope.launch {
+                    runCatching { tcpLanMuxer?.writeVideoConfig(data, presentationTimeUs) }
+                }
+            }
+
             override fun onEncodedFrame(data: ByteArray, presentationTimeUs: Long, isKeyFrame: Boolean) {
                 val frame = ReplayBuffer.EncodedFrame(data, presentationTimeUs, isKeyFrame)
 
-                when (val s = stateMachine.state.value) {
+                when (stateMachine.state.value) {
                     is StreamState.Live, is StreamState.Degraded -> {
-                        // Deliver to RTMP live
                         scope.launch {
-                            runCatching {
-                                rtmpMuxer.writeVideo(data, presentationTimeUs, isKeyFrame)
-                            }.onFailure { e ->
-                                Log.w(TAG, "[WARN] RTMP write failed: ${e.message}")
-                                stateMachine.onNetworkLost()
+                            if (isLanMode) {
+                                runCatching {
+                                    tcpLanMuxer?.writeVideo(data, presentationTimeUs, isKeyFrame)
+                                }.onFailure { e ->
+                                    Log.w(TAG, "[WARN] LVR1 write failed: ${e.message}")
+                                    stateMachine.onNetworkLost()
+                                }
+                            } else {
+                                runCatching {
+                                    rtmpMuxer?.writeVideo(data, presentationTimeUs, isKeyFrame)
+                                }.onFailure { e ->
+                                    Log.w(TAG, "[WARN] RTMP write failed: ${e.message}")
+                                    stateMachine.onNetworkLost()
+                                }
                             }
                         }
-                        // Always push to replay buffer (dual output)
                         replayBuffer.push(frame)
-                        // Local recording
                         if (mp4Muxer != null) {
                             scope.launch {
                                 runCatching { mp4Muxer.writeVideo(data, presentationTimeUs, isKeyFrame) }
@@ -151,10 +216,9 @@ class StreamSession(
                         }
                     }
                     is StreamState.Reconnecting -> {
-                        // Buffer frames while reconnecting
                         replayBuffer.push(frame)
                     }
-                    else -> { /* Idle/Ended: discard */ }
+                    else -> {}
                 }
             }
 
@@ -172,49 +236,187 @@ class StreamSession(
         // 5. Start encoder
         encoder.start()
 
-        // 6. Start audio capture
-        audioCapture.start()
+        // 6. Start AAC encoder (for RTMP / local MP4) and dual-track PCM capture
+        if (!isLanMode || mp4Muxer != null) {
+            audioEncoder.configure(
+                sampleRate = 48_000,
+                channelCount = 2,
+                bitrateBps = 128_000,
+                listener = object : AudioEncoderOutputListener {
+                    override fun onAudioEncodedFrame(data: ByteArray, presentationTimeUs: Long) {
+                        when (stateMachine.state.value) {
+                            is StreamState.Live, is StreamState.Degraded -> {
+                                scope.launch {
+                                    runCatching { rtmpMuxer?.writeAudio(data, presentationTimeUs) }
+                                    runCatching { mp4Muxer?.writeAudio(data, presentationTimeUs) }
+                                }
+                            }
+                            else -> {}
+                        }
+                    }
+                    override fun onAudioEncoderError(cause: Throwable) {
+                        Log.w(TAG, "[WARN] Audio encoder error: ${cause.message}")
+                    }
+                }
+            )
+            audioEncoder.start()
+        }
 
-        // 7. Connect RTMP
+        val gameStarted = if (config.enableGameAudio && projection != null) {
+            gameAudioCapture.start(projection) == dev.livora.core.pipeline.GameAudioStatus.ACTIVE
+        } else {
+            false
+        }
+        val micStarted = if (config.enableMicAudio) {
+            micAudioCapture.start()
+        } else {
+            false
+        }
+
+        // 7. Build TCP LAN muxer with real captured audio & camera descriptors
+        if (destination is StreamDestination.TcpLanEndpoint) {
+            val camCaps = if (activeCaptureMode == CaptureMode.CAMERA || cameraCaptureManager.hasPermission()) {
+                runCatching { cameraCaptureManager.probeCapabilities() }.getOrNull()
+            } else null
+
+            val lanMuxer = TcpLanMuxer(
+                helloParams = LanHelloParams(
+                    transportMode = if (destination.isUsbTunnel) "usb" else "lan",
+                    captureMode = if (activeCaptureMode == CaptureMode.CAMERA) "camera" else "screen",
+                    videoMime = config.codecMime,
+                    width = config.width,
+                    height = config.height,
+                    fps = config.fps,
+                    gameAudioEnabled = gameStarted,
+                    gameSampleRate = gameAudioCapture.sampleRate,
+                    gameChannels = gameAudioCapture.channelCount,
+                    micAudioEnabled = micStarted,
+                    micSampleRate = micAudioCapture.sampleRate,
+                    micChannels = micAudioCapture.channelCount,
+                    cameraCapabilities = camCaps,
+                    colorStandard = encoder.colorStandardName(),
+                    colorRange = encoder.colorRangeName()
+                ),
+                controlListener = object : TcpLanControlListener {
+                    override fun onConnected() {
+                        stateMachine.onConnected()
+                        encoder.requestKeyFrame()
+                    }
+                    override fun onDisconnected(reason: String) {
+                        Log.w(TAG, "[WARN] LVR1 disconnected: $reason")
+                        stateMachine.onNetworkLost()
+                    }
+                    override fun onRequestKeyFrame() {
+                        encoder.requestKeyFrame()
+                    }
+                    override fun onSetBitrate(bps: Int) {
+                        currentBitrateBps = bps
+                        encoder.requestBitrateChange(bps)
+                    }
+                    override fun onSetCameraFacing(facing: String) {
+                        cameraCaptureManager.setFacing(facing)
+                    }
+                    override fun onSetCameraZoom(zoomRatio: Float) {
+                        cameraCaptureManager.setZoom(zoomRatio)
+                    }
+                    override fun onSetExposureComp(evSteps: Int) {
+                        cameraCaptureManager.setExposureComp(evSteps)
+                    }
+                    override fun onSetTorch(enabled: Boolean) {
+                        cameraCaptureManager.setTorch(enabled)
+                    }
+                    override fun onTriggerAutofocus() {
+                        cameraCaptureManager.triggerAutofocus()
+                    }
+                    override fun onSetCaptureMode(mode: String) {
+                        val target = if (mode.equals("camera", ignoreCase = true)) {
+                            CaptureMode.CAMERA
+                        } else {
+                            CaptureMode.SCREEN
+                        }
+                        if (target == activeCaptureMode) return
+                        if (target == CaptureMode.CAMERA) {
+                            screenCaptureManager.stop()
+                            if (cameraCaptureManager.start(compositor.screenInputSurface(), preferFront = true)) {
+                                activeCaptureMode = CaptureMode.CAMERA
+                            }
+                        } else {
+                            val proj = activeProjection ?: return
+                            cameraCaptureManager.stop()
+                            screenCaptureManager.start(proj, compositor.screenInputSurface(), config.width, config.height)
+                            activeCaptureMode = CaptureMode.SCREEN
+                        }
+                        encoder.requestKeyFrame()
+                    }
+                }
+            )
+            tcpLanMuxer = lanMuxer
+
+            scope.launch {
+                lanMuxer.measuredBitrateBps.collect { _measuredBitrateBps.value = it }
+            }
+            scope.launch {
+                lanMuxer.rttMs.collect { _rttMs.value = it }
+            }
+        }
+
+        // 8. Start optional local recording muxer
+        val recPath = config.localRecordingPath
+        if (mp4Muxer != null && recPath != null) {
+            scope.launch {
+                runCatching { mp4Muxer.connect(StreamDestination.LocalFile(recPath)) }
+            }
+        }
+
+        // 9. Connect transport
         stateMachine.startConnecting()
-        connectToRtmp()
+        connectTransport()
 
-        // 8. Start thermal governance
+        // 10. Start thermal governance & connectivity monitor
         thermalGovernor.start()
-
-        // 9. Start connectivity monitoring
         connectivityMonitor.start(this)
     }
 
-    // -------------------------------------------------------------------------
-    // RTMP connection
-    // -------------------------------------------------------------------------
-
-    private fun connectToRtmp() {
+    private fun connectTransport() {
         scope.launch {
             try {
-                rtmpMuxer.connect(rtmpDestination)
+                when (destination) {
+                    is StreamDestination.TcpLanEndpoint -> tcpLanMuxer?.connect(destination)
+                    is StreamDestination.RtmpEndpoint -> rtmpMuxer?.connect(destination)
+                    is StreamDestination.LocalFile -> stateMachine.onConnected()
+                }
             } catch (e: Exception) {
-                Log.e(TAG, "[FAIL] RTMP initial connect failed: ${e.message}")
+                Log.e(TAG, "[FAIL] Initial connect failed: ${e.message}")
                 stateMachine.onConnectionTimeout()
             }
         }
     }
 
-    private fun reconnectRtmp() {
+    private fun reconnectTransport() {
         scope.launch {
             try {
-                rtmpMuxer.disconnect()
-                rtmpMuxer.connect(rtmpDestination)
-                // On success, flush buffer
-                val buffered = replayBuffer.drainForFlush()
-                for (frame in buffered) {
-                    rtmpMuxer.writeVideo(frame.data, frame.presentationTimeUs, frame.isKeyFrame)
+                when (destination) {
+                    is StreamDestination.TcpLanEndpoint -> {
+                        val m = tcpLanMuxer ?: return@launch
+                        m.disconnect()
+                        m.connect(destination)
+                        encoder.requestKeyFrame()
+                        stateMachine.onResumed()
+                    }
+                    is StreamDestination.RtmpEndpoint -> {
+                        val m = rtmpMuxer ?: return@launch
+                        m.disconnect()
+                        m.connect(destination)
+                        val buffered = replayBuffer.drainForFlush()
+                        for (frame in buffered) {
+                            m.writeVideo(frame.data, frame.presentationTimeUs, frame.isKeyFrame)
+                        }
+                        stateMachine.onResumed()
+                    }
+                    is StreamDestination.LocalFile -> {}
                 }
-                stateMachine.onResumed()
             } catch (e: Exception) {
                 Log.w(TAG, "[WARN] Reconnect attempt failed: ${e.message}")
-                // State machine will schedule next attempt via backoff
             }
         }
     }
@@ -226,72 +428,56 @@ class StreamSession(
             is RtmpConnectionEvent.Failed -> stateMachine.onNetworkLost()
             is RtmpConnectionEvent.AuthRejected -> stateMachine.endWithApplicationRejection(EndCause.AUTH_REJECTED)
             is RtmpConnectionEvent.BitrateUpdate -> {
-                // RTMP is reporting measured downstream bitrate — could update UI
+                _measuredBitrateBps.value = event.bitrateBps
                 Log.i(TAG, "[INFO] RTMP measured bitrate: ${event.bitrateBps / 1000}kbps")
             }
         }
     }
 
-    // -------------------------------------------------------------------------
-    // State machine callbacks
-    // -------------------------------------------------------------------------
-
     private fun onStateChanged(state: StreamState) {
         Log.i(TAG, "[INFO] Session state -> ${state::class.simpleName}")
         when (state) {
             is StreamState.Reconnecting -> {
-                // The state machine has scheduled a reconnect — attempt it
                 scope.launch {
                     kotlinx.coroutines.delay(state.nextAttemptInMs)
-                    reconnectRtmp()
+                    reconnectTransport()
                 }
             }
-            is StreamState.Ended -> {
-                teardown()
-            }
+            is StreamState.Ended -> teardown()
             else -> {}
         }
     }
 
-    // -------------------------------------------------------------------------
-    // User-initiated stop
-    // -------------------------------------------------------------------------
+    fun saveInstantClip(onComplete: (Result<java.io.File>) -> Unit) {
+        val snapshot = replayBuffer.snapshot()
+        scope.launch {
+            val result = clipExporter.exportClip(snapshot, encoder.outputFormat)
+            onComplete(result)
+        }
+    }
 
     fun stop() {
         stateMachine.stopByUser()
     }
 
-    // -------------------------------------------------------------------------
-    // Thermal degradation
-    // -------------------------------------------------------------------------
-
     override fun onDegradationStepChanged(step: DegradationStep, headroom: Float) {
         Log.w(TAG, "[WARN] Thermal degradation applied: $step")
         when (step) {
-            DegradationStep.OVERLAYS_REDUCED -> {
-                // Phase 3: disable animated overlay effects in compositor
-            }
+            DegradationStep.OVERLAYS_REDUCED -> {}
             DegradationStep.BITRATE_REDUCED -> {
                 val reduced = (currentBitrateBps * ThermalGovernor.BITRATE_REDUCTION_FACTOR).roundToInt()
                 encoder.requestBitrateChange(reduced)
                 stateMachine.onDegraded("bitrate reduced to ${reduced / 1000}kbps")
             }
             DegradationStep.FPS_CAPPED_30 -> {
-                // Phase 3: signal compositor to drop frame rate
-                // MediaCodec does not support dynamic fps change — need to throttle render loop
                 stateMachine.onDegraded("fps capped at 30")
             }
             DegradationStep.USER_ACTION_REQUIRED -> {
-                stateMachine.onDegraded("thermal critical — user action required")
-                // UI layer observes state.value = Degraded and shows warning dialog
+                stateMachine.onDegraded("thermal critical -- user action required")
             }
             DegradationStep.NONE -> {}
         }
     }
-
-    // -------------------------------------------------------------------------
-    // Network events
-    // -------------------------------------------------------------------------
 
     override fun onNetworkAvailable(type: NetworkType) {
         Log.i(TAG, "[INFO] Network restored: $type")
@@ -306,19 +492,20 @@ class StreamSession(
         stateMachine.onDegraded("network degraded")
     }
 
-    // -------------------------------------------------------------------------
-    // Teardown
-    // -------------------------------------------------------------------------
-
     private fun teardown() {
         Log.i(TAG, "[INFO] Session teardown")
         thermalGovernor.stop()
         connectivityMonitor.stop()
-        audioCapture.stop()
+        gameAudioCapture.stop()
+        micAudioCapture.stop()
+        audioEncoder.release()
         encoder.signalEndOfInput()
+        cameraCaptureManager.stop()
         screenCaptureManager.stop()
+        activeProjection = null
         scope.launch {
-            runCatching { rtmpMuxer.disconnect() }
+            runCatching { tcpLanMuxer?.disconnect() }
+            runCatching { rtmpMuxer?.disconnect() }
             runCatching { mp4Muxer?.disconnect() }
             replayBuffer.clear()
             compositor.release()

@@ -21,15 +21,21 @@ app/release/
 
 ### Kotlin / JVM ###
 *.class
-*.jar
 *.aar
 out/
+# All JARs excluded EXCEPT the Gradle wrapper (needed to bootstrap the build)
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
 
 ### Planning files (local only) ###
 implementation_plan.md
 walkthrough.md
 roadmap.md
 task.md
+
+### Rust / Windows Receiver ###
+livora-pc/target/
+*.pdb
 
 ### Misc ###
 *.orig

@@ -1,12 +1,8 @@
 package dev.livora.ui
 
 import android.app.Activity
-import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
-import android.content.ServiceConnection
 import android.os.Bundle
-import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -17,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -25,7 +22,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.livora.LivoraApp
-import dev.livora.core.reliability.StreamState
 import dev.livora.core.service.StreamingForegroundService
 import dev.livora.ui.screens.HomeScreen
 import dev.livora.ui.screens.ProbeScreen
@@ -36,8 +32,6 @@ import dev.livora.ui.theme.LivoraTheme
 import dev.livora.ui.viewmodel.MainViewModel
 import dev.livora.ui.viewmodel.MainViewModelFactory
 import dev.livora.ui.viewmodel.StreamViewModel
-
-private const val REQUEST_CODE_SCREEN_CAPTURE = 1001
 
 /**
  * Single activity. Hosts all screens via state-driven Compose navigation.
@@ -50,9 +44,31 @@ private const val REQUEST_CODE_SCREEN_CAPTURE = 1001
  */
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        const val ACTION_USB_CAPTURE = "dev.livora.ACTION_USB_CAPTURE"
+        const val EXTRA_PORT = "livora_port"
+        const val EXTRA_AUTO_USB = "livora_auto_usb"
+        const val DEFAULT_PORT = 19870
+    }
+
+    private var pendingUsbAutoLaunch by mutableStateOf<Int?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureUsbLaunchIntent(intent)
+    }
+
+    private fun captureUsbLaunchIntent(intent: Intent?) {
+        if (intent?.action == ACTION_USB_CAPTURE || intent?.getBooleanExtra(EXTRA_AUTO_USB, false) == true) {
+            pendingUsbAutoLaunch = intent.getIntExtra(EXTRA_PORT, DEFAULT_PORT)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        captureUsbLaunchIntent(intent)
 
         val app = application as LivoraApp
 
@@ -67,7 +83,6 @@ class MainActivity : ComponentActivity() {
 
                 var showConfig by remember { mutableStateOf(false) }
                 var showStreaming by remember { mutableStateOf(false) }
-                var sessionStartMs by remember { mutableStateOf(0L) }
 
                 // MediaProjection permission launcher
                 val projectionLauncher = rememberLauncherForActivityResult(
@@ -83,9 +98,20 @@ class MainActivity : ComponentActivity() {
                             profile = profile,
                             context = this
                         )
-                        sessionStartMs = System.currentTimeMillis()
                         showConfig = false
                         showStreaming = true
+                    }
+                }
+
+                // Auto plug-and-play: PC launched us via `adb shell am start -a dev.livora.ACTION_USB_CAPTURE`.
+                val autoPort = pendingUsbAutoLaunch
+                val readyProfile = mainUiState.deviceProfile
+                LaunchedEffect(autoPort, readyProfile, showStreaming) {
+                    if (autoPort != null && readyProfile != null && !showStreaming) {
+                        pendingUsbAutoLaunch = null
+                        streamViewModel.prepareUsbAutoLaunch(autoPort, readyProfile)
+                        val captureIntent = streamViewModel.buildProjectionIntent(this@MainActivity)
+                        projectionLauncher.launch(captureIntent)
                     }
                 }
 
@@ -101,12 +127,17 @@ class MainActivity : ComponentActivity() {
                             showStreaming -> {
                                 StreamingScreen(
                                     streamState = streamUiState.streamState,
-                                    sessionStartMs = sessionStartMs,
+                                    sessionStartMs = streamUiState.sessionStartMs,
                                     measuredBitrateKbps = streamUiState.measuredBitrateKbps,
+                                    rttMs = streamUiState.rttMs,
                                     thermalWarning = streamUiState.thermalWarning,
                                     onStop = {
-                                        streamViewModel.stopStream()
-                                        startService(StreamingForegroundService.stopIntent(this@MainActivity))
+                                        streamViewModel.stopStream(this@MainActivity)
+                                    },
+                                    onClipCapture = {
+                                        streamViewModel.triggerInstantClip { msg ->
+                                            android.widget.Toast.makeText(this@MainActivity, msg, android.widget.Toast.LENGTH_LONG).show()
+                                        }
                                     },
                                     onDismiss = {
                                         showStreaming = false
@@ -120,15 +151,33 @@ class MainActivity : ComponentActivity() {
                                 StreamConfigScreen(
                                     presets = streamUiState.availablePresets,
                                     selectedPreset = streamUiState.selectedPreset,
+                                    targetMode = streamUiState.targetMode,
+                                    captureMode = streamUiState.captureMode,
+                                    pcHost = streamUiState.pcHost,
+                                    pcPort = streamUiState.pcPort,
+                                    enableGameAudio = streamUiState.enableGameAudio,
+                                    enableMicAudio = streamUiState.enableMicAudio,
                                     hasStreamKey = streamUiState.hasStreamKey,
                                     enableLocalRecording = streamUiState.enableLocalRecording,
                                     onPresetSelected = streamViewModel::selectPreset,
+                                    onTargetModeSelected = streamViewModel::setTargetMode,
+                                    onCaptureModeSelected = streamViewModel::setCaptureMode,
+                                    onPcEndpointChanged = streamViewModel::setPcEndpoint,
+                                    onGameAudioToggle = streamViewModel::setGameAudio,
+                                    onMicAudioToggle = streamViewModel::setMicAudio,
                                     onStreamKeySubmit = streamViewModel::saveStreamKey,
                                     onLocalRecordingToggle = streamViewModel::setLocalRecording,
                                     onGoLive = {
-                                        // Request MediaProjection permission, then start
-                                        val intent = streamViewModel.buildProjectionIntent(this@MainActivity)
-                                        projectionLauncher.launch(intent)
+                                        val profile = mainUiState.deviceProfile ?: return@StreamConfigScreen
+                                        if (streamUiState.captureMode == dev.livora.core.session.CaptureMode.CAMERA) {
+                                            startForegroundService(StreamingForegroundService.startIntent(this@MainActivity))
+                                            streamViewModel.startCameraSession(profile, this@MainActivity)
+                                            showConfig = false
+                                            showStreaming = true
+                                        } else {
+                                            val intent = streamViewModel.buildProjectionIntent(this@MainActivity)
+                                            projectionLauncher.launch(intent)
+                                        }
                                     },
                                     onBack = { showConfig = false },
                                     error = streamUiState.error

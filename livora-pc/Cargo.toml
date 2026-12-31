@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/livora-protocol",
+    "crates/livora-net",
+    "crates/livora-audio",
+    "crates/livora-video",
+    "crates/livora-spout",
+    "crates/livora-record",
+    "crates/livora-vcam",
+    "crates/livora-core",
+    "apps/livora-desktop",
+]
+
+[workspace.package]
+version = "2.0.0-alpha.1"
+edition = "2021"
+license = "Proprietary"
+authors = ["Livora"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+parking_lot = "0.12"
+ringbuf = "0.4"
+cpal = "0.15"
+local-ip-address = "0.6"
+socket2 = "0.5"
+eframe = { version = "0.29", default-features = false, features = ["wgpu", "default_fonts"] }
+bytemuck = { version = "1", features = ["derive"] }

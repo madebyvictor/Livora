@@ -38,7 +38,7 @@ class LocalMp4Muxer : StreamMuxer {
 
     override val isConnected: Boolean get() = _isConnected.get()
 
-    override suspend fun connect(destination: StreamDestination) = withContext(Dispatchers.IO) {
+    override suspend fun connect(destination: StreamDestination): Unit = withContext(Dispatchers.IO) {
         val file = destination as? StreamDestination.LocalFile
             ?: throw MuxerConnectionException("LocalMp4Muxer requires a LocalFile destination")
 
@@ -78,7 +78,7 @@ class LocalMp4Muxer : StreamMuxer {
         }
     }
 
-    override suspend fun writeAudio(data: ByteArray, presentationTimeUs: Long) =
+    override suspend fun writeAudio(data: ByteArray, presentationTimeUs: Long): Unit =
         withContext(Dispatchers.IO) {
             val m = muxer ?: return@withContext
             if (!started || audioTrack < 0) return@withContext
@@ -91,6 +91,7 @@ class LocalMp4Muxer : StreamMuxer {
                 }
                 m.writeSampleData(audioTrack, buf, info)
             }
+            Unit
         }
 
     /** Call this with the encoder's output format before writing any frames. */
@@ -109,7 +110,7 @@ class LocalMp4Muxer : StreamMuxer {
         audioTrack = m.addTrack(format)
     }
 
-    override suspend fun disconnect() = withContext(Dispatchers.IO) {
+    override suspend fun disconnect(): Unit = withContext(Dispatchers.IO) {
         _isConnected.set(false)
         val m = muxer ?: return@withContext
         runCatching {

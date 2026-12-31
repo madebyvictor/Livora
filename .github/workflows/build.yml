@@ -1,0 +1,131 @@
+name: Build Livora 2.0 (APK + Windows EXE)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Android SDK 35
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 35 & Build Tools
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Build Debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: livora-android-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  build-windows:
+    name: Test & Build Windows Receiver EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: livora-pc
+
+      - name: Run Rust workspace unit tests
+        run: cargo test --manifest-path livora-pc/Cargo.toml --workspace --exclude livora-desktop
+
+      - name: Build livora-desktop.exe (release)
+        run: cargo build --release --manifest-path livora-pc/Cargo.toml -p livora-desktop
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: livora-windows-exe
+          path: livora-pc/target/release/livora-desktop.exe
+          if-no-files-found: error
+
+  package-bundle:
+    name: Package Plug-and-Play Windows Bundle
+    runs-on: windows-latest
+    needs: [ build-android, build-windows ]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: livora-android-apk
+          path: bundle_in/android
+
+      - name: Download Windows EXE
+        uses: actions/download-artifact@v4
+        with:
+          name: livora-windows-exe
+          path: bundle_in/windows
+
+      - name: Bundle adb.exe + Livora.apk + livora-desktop.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = "Livora-2.0-Windows-Bundle"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          Copy-Item "bundle_in/windows/livora-desktop.exe" "$out/livora-desktop.exe"
+          Copy-Item "bundle_in/android/app-debug.apk" "$out/Livora.apk"
+          Copy-Item "docs/user-manual.md" "$out/USER-MANUAL.md"
+
+          # Fetch official Google Android platform-tools (adb.exe + required DLLs)
+          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile "platform-tools.zip"
+          Expand-Archive -Path "platform-tools.zip" -DestinationPath "pt" -Force
+          Copy-Item "pt/platform-tools/adb.exe" "$out/adb.exe"
+          Copy-Item "pt/platform-tools/AdbWinApi.dll" "$out/AdbWinApi.dll"
+          Copy-Item "pt/platform-tools/AdbWinUsbApi.dll" "$out/AdbWinUsbApi.dll"
+
+          Compress-Archive -Path "$out/*" -DestinationPath "Livora-2.0-Windows-Bundle.zip" -Force
+
+      - name: Upload Plug-and-Play Bundle ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Livora-2.0-Windows-Bundle
+          path: Livora-2.0-Windows-Bundle.zip
+          if-no-files-found: error
+
+      - name: Create GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Livora-2.0-Windows-Bundle.zip
+            bundle_in/android/app-debug.apk
+            bundle_in/windows/livora-desktop.exe
+          generate_release_notes: true

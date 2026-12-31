@@ -19,10 +19,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Cast
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.FiberManualRecord
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.VideoSettings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -45,7 +48,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import dev.livora.core.session.CaptureMode
 import dev.livora.core.session.StreamPreset
+import dev.livora.core.session.StreamTargetMode
 import dev.livora.ui.theme.AccentBlue
 import dev.livora.ui.theme.BackgroundCard
 import dev.livora.ui.theme.BackgroundElevated
@@ -54,19 +59,24 @@ import dev.livora.ui.theme.SurfaceStroke
 import dev.livora.ui.theme.TextPrimary
 import dev.livora.ui.theme.TextSecondary
 
-/**
- * Stream configuration screen — shown before going live.
- *
- * Shows only the presets the device can actually sustain (per Phase 0 probe).
- * Collects stream key + RTMP URL (or marks as already configured).
- */
 @Composable
 fun StreamConfigScreen(
     presets: List<StreamPreset>,
     selectedPreset: StreamPreset?,
+    targetMode: StreamTargetMode,
+    captureMode: CaptureMode = CaptureMode.SCREEN,
+    pcHost: String,
+    pcPort: Int,
+    enableGameAudio: Boolean,
+    enableMicAudio: Boolean,
     hasStreamKey: Boolean,
     enableLocalRecording: Boolean,
     onPresetSelected: (StreamPreset) -> Unit,
+    onTargetModeSelected: (StreamTargetMode) -> Unit,
+    onCaptureModeSelected: (CaptureMode) -> Unit = {},
+    onPcEndpointChanged: (host: String, portText: String) -> Unit,
+    onGameAudioToggle: (Boolean) -> Unit,
+    onMicAudioToggle: (Boolean) -> Unit,
     onStreamKeySubmit: (rtmpUrl: String, streamKey: String) -> Unit,
     onLocalRecordingToggle: (Boolean) -> Unit,
     onGoLive: () -> Unit,
@@ -76,6 +86,14 @@ fun StreamConfigScreen(
     var rtmpUrl by remember { mutableStateOf("rtmp://a.rtmp.youtube.com/live2") }
     var streamKey by remember { mutableStateOf("") }
     var keyEntered by remember { mutableStateOf(hasStreamKey) }
+    var hostInput by remember(pcHost) { mutableStateOf(pcHost) }
+    var portInput by remember(pcPort) { mutableStateOf(pcPort.toString()) }
+
+    val canGoLive = selectedPreset != null && when (targetMode) {
+        StreamTargetMode.PC_USB -> true
+        StreamTargetMode.PC_LAN -> hostInput.isNotBlank()
+        StreamTargetMode.RTMP_ONLY -> keyEntered
+    }
 
     Column(
         modifier = Modifier
@@ -88,17 +106,202 @@ fun StreamConfigScreen(
             style = MaterialTheme.typography.displayLarge.copy(fontWeight = FontWeight.Bold)
         )
         Text(
-            text = "Configure your stream before going live.",
+            text = "Send video and separate Game/Mic audio to Windows PC or RTMP.",
             style = MaterialTheme.typography.bodyMedium,
             color = TextSecondary
         )
 
-        Spacer(modifier = Modifier.height(28.dp))
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // Destination mode selector
+        SectionHeader(icon = Icons.Outlined.Cast, label = "Target")
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TargetChip(
+                label = "PC USB",
+                selected = targetMode == StreamTargetMode.PC_USB,
+                modifier = Modifier.weight(1f),
+                onClick = { onTargetModeSelected(StreamTargetMode.PC_USB) }
+            )
+            TargetChip(
+                label = "PC Wi-Fi",
+                selected = targetMode == StreamTargetMode.PC_LAN,
+                modifier = Modifier.weight(1f),
+                onClick = { onTargetModeSelected(StreamTargetMode.PC_LAN) }
+            )
+            TargetChip(
+                label = "RTMP",
+                selected = targetMode == StreamTargetMode.RTMP_ONLY,
+                modifier = Modifier.weight(1f),
+                onClick = { onTargetModeSelected(StreamTargetMode.RTMP_ONLY) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        when (targetMode) {
+            StreamTargetMode.PC_USB -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(BackgroundCard)
+                        .border(1.dp, SurfaceStroke, RoundedCornerShape(12.dp))
+                        .padding(14.dp)
+                ) {
+                    Text(
+                        text = "USB Tunnel (adb reverse tcp:$portInput tcp:$portInput)",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Connects to 127.0.0.1:$portInput on this device. Start Livora PC and click 'Run adb reverse'.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = portInput,
+                        onValueChange = {
+                            portInput = it
+                            onPcEndpointChanged(hostInput, it)
+                        },
+                        label = { Text("Receiver Port") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = textFieldColors(),
+                        shape = RoundedCornerShape(12.dp),
+                        singleLine = true
+                    )
+                }
+            }
+            StreamTargetMode.PC_LAN -> {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = hostInput,
+                        onValueChange = {
+                            hostInput = it
+                            onPcEndpointChanged(it, portInput)
+                        },
+                        label = { Text("Windows PC LAN IP") },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.Link, null, tint = TextSecondary, modifier = Modifier.size(18.dp))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = textFieldColors(),
+                        shape = RoundedCornerShape(12.dp),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = portInput,
+                        onValueChange = {
+                            portInput = it
+                            onPcEndpointChanged(hostInput, it)
+                        },
+                        label = { Text("Receiver Port") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = textFieldColors(),
+                        shape = RoundedCornerShape(12.dp),
+                        singleLine = true
+                    )
+                }
+            }
+            StreamTargetMode.RTMP_ONLY -> {
+                if (keyEntered) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(BackgroundCard)
+                            .border(1.dp, SurfaceStroke, RoundedCornerShape(12.dp))
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Outlined.Check, null, tint = AccentBlue, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text("Stream key saved", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
+                        Spacer(modifier = Modifier.weight(1f))
+                        Text(
+                            text = "Change",
+                            style = MaterialTheme.typography.labelSmall.copy(color = AccentBlue),
+                            modifier = Modifier.clickable { keyEntered = false }
+                        )
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = rtmpUrl,
+                            onValueChange = { rtmpUrl = it },
+                            label = { Text("RTMP URL") },
+                            leadingIcon = {
+                                Icon(Icons.Outlined.Link, null, tint = TextSecondary, modifier = Modifier.size(18.dp))
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = textFieldColors(),
+                            shape = RoundedCornerShape(12.dp),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = streamKey,
+                            onValueChange = { streamKey = it },
+                            label = { Text("Stream Key") },
+                            leadingIcon = {
+                                Icon(Icons.Outlined.Key, null, tint = TextSecondary, modifier = Modifier.size(18.dp))
+                            },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = textFieldColors(),
+                            shape = RoundedCornerShape(12.dp),
+                            singleLine = true
+                        )
+                        Button(
+                            onClick = {
+                                if (rtmpUrl.isNotBlank() && streamKey.isNotBlank()) {
+                                    onStreamKeySubmit(rtmpUrl, streamKey)
+                                    keyEntered = true
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = BackgroundElevated)
+                        ) {
+                            Text("Save Key", color = TextPrimary)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Capture source selector (Screen/Game vs Camera2 Facecam)
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TargetChip(
+                label = "Screen / Game",
+                selected = captureMode == CaptureMode.SCREEN,
+                modifier = Modifier.weight(1f),
+                onClick = { onCaptureModeSelected(CaptureMode.SCREEN) }
+            )
+            TargetChip(
+                label = "Camera2 Facecam",
+                selected = captureMode == CaptureMode.CAMERA,
+                modifier = Modifier.weight(1f),
+                onClick = { onCaptureModeSelected(CaptureMode.CAMERA) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
 
         // Quality preset selection
         SectionHeader(icon = Icons.Outlined.VideoSettings, label = "Quality")
         Spacer(modifier = Modifier.height(10.dp))
-
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             presets.forEach { preset ->
                 PresetRow(
@@ -111,133 +314,50 @@ fun StreamConfigScreen(
 
         Spacer(modifier = Modifier.height(24.dp))
 
-        // Stream key
-        SectionHeader(icon = Icons.Outlined.Key, label = "Stream Key")
+        // Dual Audio toggles
+        SectionHeader(icon = Icons.Outlined.GraphicEq, label = "Audio Tracks (48 kHz PCM)")
         Spacer(modifier = Modifier.height(10.dp))
+        ToggleRow(
+            icon = Icons.Outlined.GraphicEq,
+            title = "Game Audio (Android 10+)",
+            subtitle = "Separate AudioPlaybackCapture track",
+            checked = enableGameAudio,
+            onCheckedChange = onGameAudioToggle
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        ToggleRow(
+            icon = Icons.Outlined.Mic,
+            title = "Microphone",
+            subtitle = "Separate voice track for PC volume slider",
+            checked = enableMicAudio,
+            onCheckedChange = onMicAudioToggle
+        )
 
-        if (keyEntered) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(BackgroundCard)
-                    .border(1.dp, SurfaceStroke, RoundedCornerShape(12.dp))
-                    .padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Check,
-                    contentDescription = null,
-                    tint = AccentBlue,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = "Stream key saved",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TextSecondary
-                )
-                Spacer(modifier = Modifier.weight(1f))
-                Text(
-                    text = "Change",
-                    style = MaterialTheme.typography.labelSmall.copy(color = AccentBlue),
-                    modifier = Modifier.clickable { keyEntered = false }
-                )
-            }
-        } else {
-            OutlinedTextField(
-                value = rtmpUrl,
-                onValueChange = { rtmpUrl = it },
-                label = { Text("RTMP URL") },
-                leadingIcon = {
-                    Icon(Icons.Outlined.Link, null, tint = TextSecondary, modifier = Modifier.size(18.dp))
-                },
-                modifier = Modifier.fillMaxWidth(),
-                colors = textFieldColors(),
-                shape = RoundedCornerShape(12.dp),
-                singleLine = true
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            OutlinedTextField(
-                value = streamKey,
-                onValueChange = { streamKey = it },
-                label = { Text("Stream Key") },
-                leadingIcon = {
-                    Icon(Icons.Outlined.Key, null, tint = TextSecondary, modifier = Modifier.size(18.dp))
-                },
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                modifier = Modifier.fillMaxWidth(),
-                colors = textFieldColors(),
-                shape = RoundedCornerShape(12.dp),
-                singleLine = true
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            Button(
-                onClick = {
-                    if (rtmpUrl.isNotBlank() && streamKey.isNotBlank()) {
-                        onStreamKeySubmit(rtmpUrl, streamKey)
-                        keyEntered = true
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = BackgroundElevated)
-            ) {
-                Text("Save Key", color = TextPrimary)
-            }
-        }
+        Spacer(modifier = Modifier.height(16.dp))
 
-        Spacer(modifier = Modifier.height(24.dp))
-
-        // Local recording toggle
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(BackgroundCard)
-                .border(1.dp, SurfaceStroke, RoundedCornerShape(12.dp))
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.FiberManualRecord,
-                contentDescription = null,
-                tint = LiveRed,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Local Recording",
-                    style = MaterialTheme.typography.titleMedium
-                )
-                Text(
-                    text = "Save a local MP4 copy in parallel",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-            }
-            Switch(
-                checked = enableLocalRecording,
-                onCheckedChange = onLocalRecordingToggle,
-                colors = SwitchDefaults.colors(checkedTrackColor = AccentBlue)
-            )
-        }
+        ToggleRow(
+            icon = Icons.Outlined.FiberManualRecord,
+            title = "Local Recording",
+            subtitle = "Save a local MP4 copy in parallel",
+            checked = enableLocalRecording,
+            onCheckedChange = onLocalRecordingToggle
+        )
 
         if (error != null) {
             Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = error,
-                style = MaterialTheme.typography.bodyMedium,
-                color = LiveRed
-            )
+            Text(text = error, style = MaterialTheme.typography.bodyMedium, color = LiveRed)
         }
 
-        Spacer(modifier = Modifier.height(32.dp))
+        Spacer(modifier = Modifier.height(28.dp))
 
         Button(
-            onClick = onGoLive,
-            enabled = selectedPreset != null && keyEntered,
+            onClick = {
+                if (targetMode == StreamTargetMode.PC_LAN || targetMode == StreamTargetMode.PC_USB) {
+                    onPcEndpointChanged(hostInput, portInput)
+                }
+                onGoLive()
+            },
+            enabled = canGoLive,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(56.dp),
@@ -251,13 +371,70 @@ fun StreamConfigScreen(
             )
             Spacer(modifier = Modifier.width(10.dp))
             Text(
-                text = "Go Live",
+                text = if (targetMode == StreamTargetMode.RTMP_ONLY) "Go Live" else "Start PC Link",
                 style = MaterialTheme.typography.titleMedium.copy(
                     fontWeight = FontWeight.SemiBold,
                     color = TextPrimary
                 )
             )
         }
+    }
+}
+
+@Composable
+private fun TargetChip(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) BackgroundCard else BackgroundElevated)
+            .border(1.dp, if (selected) AccentBlue else SurfaceStroke, RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.titleMedium.copy(
+                color = if (selected) AccentBlue else TextPrimary,
+                fontWeight = FontWeight.SemiBold
+            )
+        )
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(BackgroundCard)
+            .border(1.dp, SurfaceStroke, RoundedCornerShape(12.dp))
+            .padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = AccentBlue, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = title, style = MaterialTheme.typography.titleMedium)
+            Text(text = subtitle, style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(checkedTrackColor = AccentBlue)
+        )
     }
 }
 
@@ -283,7 +460,7 @@ private fun PresetRow(preset: StreamPreset, selected: Boolean, onSelect: () -> U
                 )
             )
             Text(
-                text = "${preset.displayResolution} \u00b7 ${preset.bitrateKbps} kbps",
+                text = "${preset.displayResolution} - ${preset.bitrateKbps} kbps",
                 style = MaterialTheme.typography.bodyMedium
             )
         }
@@ -304,12 +481,7 @@ private fun SectionHeader(
     label: String
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = AccentBlue,
-            modifier = Modifier.size(16.dp)
-        )
+        Icon(imageVector = icon, contentDescription = null, tint = AccentBlue, modifier = Modifier.size(16.dp))
         Spacer(modifier = Modifier.width(6.dp))
         Text(
             text = label,

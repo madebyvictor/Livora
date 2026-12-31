@@ -6,46 +6,28 @@ import android.view.Surface
  * Contract for the hardware video encoder stage of the pipeline.
  *
  * Implementations wrap MediaCodec. The surface returned by [inputSurface]
- * is what the GPU compositor writes frames into — no CPU frame copy.
- *
- * Output side delivers encoded bytes via [EncoderOutputListener].
+ * is what the GPU compositor writes frames into -- no CPU frame copy.
  */
 interface VideoEncoder {
 
-    /**
-     * Prepare the encoder with the given configuration.
-     * Must be called before [start].
-     *
-     * @throws EncoderConfigException if the device cannot satisfy the config.
-     */
     fun configure(config: EncoderConfig)
 
-    /**
-     * Returns the Surface that the compositor should render into.
-     * Only valid after [configure] and before [release].
-     */
     fun inputSurface(): Surface
 
-    /** Start encoding. Frames presented to [inputSurface] will be encoded. */
     fun start()
 
-    /** Register a listener to receive encoded output buffers. */
     fun setOutputListener(listener: EncoderOutputListener)
 
-    /**
-     * Signal that no more input frames will be submitted.
-     * The encoder will flush remaining frames and call
-     * [EncoderOutputListener.onEndOfStream].
-     */
+    /** Request an immediate IDR sync frame (used by PC control channel). */
+    fun requestKeyFrame() {}
+
     fun signalEndOfInput()
 
-    /** Release all resources. Encoder is unusable after this. */
     fun release()
 }
 
 /**
  * Encoder configuration derived from [DeviceProfile] and user-selected preset.
- * All fields are validated before being passed here — no defaults inside the encoder.
  */
 data class EncoderConfig(
     val codecMime: String,
@@ -54,13 +36,24 @@ data class EncoderConfig(
     val height: Int,
     val fps: Int,
     val bitrateBps: Int,
-    /** I-frame interval in seconds. 2s for live streaming. */
-    val iFrameIntervalSeconds: Int = 2
+    /** I-frame interval in seconds. 2s for live streaming, 1s recommended for LAN/USB. */
+    val iFrameIntervalSeconds: Int = 2,
+    /** Request MediaCodec low-latency flags when supported by device API level. */
+    val lowLatency: Boolean = false,
+    /** Prefer VBR over CBR for high-bitrate USB capture-card streaming (sharper motion). */
+    val useHighQualityVbr: Boolean = false,
+    /** Explicitly disable B-frames (0) to eliminate reorder latency for live capture. */
+    val maxBFrames: Int = 0,
+    /** Request High/Main codec profile where supported by the device encoder. */
+    val preferHighProfile: Boolean = true
 )
 
 /** Receives raw encoded video data from the encoder. */
 interface EncoderOutputListener {
-    /** Called for each encoded video packet ready to be muxed. */
+    /** Optional codec configuration data (SPS/PPS for H.264, VPS/SPS/PPS for HEVC). */
+    fun onCodecConfig(data: ByteArray, presentationTimeUs: Long) {}
+
+    /** Called for each encoded video access unit ready to be muxed. */
     fun onEncodedFrame(data: ByteArray, presentationTimeUs: Long, isKeyFrame: Boolean)
 
     /** Called when the encoder has flushed and shut down cleanly. */

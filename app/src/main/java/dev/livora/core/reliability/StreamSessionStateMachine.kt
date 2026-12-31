@@ -61,7 +61,7 @@ class StreamSessionStateMachine(
 
     fun onDegraded(reason: String) = transitionTo(
         StreamState.Degraded(reason),
-        allowedFrom = setOf(StreamState.Live::class)
+        allowedFrom = setOf(StreamState.Live::class, StreamState.Degraded::class)
     )
 
     fun onConditionsRestored() = transitionTo(
@@ -75,12 +75,20 @@ class StreamSessionStateMachine(
      */
     fun onNetworkLost() {
         val current = _state.value
-        if (current !is StreamState.Live && current !is StreamState.Degraded) {
+        if (current !is StreamState.Live &&
+            current !is StreamState.Degraded &&
+            current !is StreamState.Reconnecting
+        ) {
             Log.w(TAG, "[WARN] onNetworkLost ignored — current state: $current")
             return
         }
-        reconnectAttempt = 0
-        reconnectStartMs = System.currentTimeMillis()
+        // If already reconnecting (e.g. write fail during reconnect window), reset the loop
+        if (current is StreamState.Reconnecting) {
+            reconnectJob?.cancel()
+        } else {
+            reconnectAttempt = 0
+            reconnectStartMs = System.currentTimeMillis()
+        }
         scheduleNextReconnect()
     }
 

@@ -1,0 +1,15 @@
+[package]
+name = "livora-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+eframe.workspace = true
+livora-audio = { path = "../../crates/livora-audio" }
+livora-core = { path = "../../crates/livora-core" }
+livora-protocol = { path = "../../crates/livora-protocol" }
+livora-record = { path = "../../crates/livora-record" }
+tracing.workspace = true
+tracing-subscriber.workspace = true

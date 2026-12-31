@@ -3,6 +3,8 @@ package dev.livora.core.pipeline.impl
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
+import android.os.Bundle
 import android.util.Log
 import android.view.Surface
 import dev.livora.core.pipeline.EncoderConfig
@@ -16,12 +18,9 @@ private const val TAG = "[LivoraEncoder]"
 /**
  * MediaCodec implementation of [VideoEncoder].
  *
- * Uses async MediaCodec callbacks (API 21+) so encoded frames are delivered
- * on the codec's internal callback thread without polling. Output is forwarded
- * to [EncoderOutputListener] which fans out to the RTMP muxer(s).
- *
- * The encoder's input is a [Surface] — the GPU compositor writes frames directly
- * into it. No CPU frame copy on the hot path.
+ * Uses async MediaCodec callbacks with a GPU Surface input (zero CPU frame copy).
+ * Separates codec configuration (SPS/PPS/VPS) from IDR keyframes and P-frames so
+ * transports like [TcpLanMuxer] can emit explicit `VIDEO_CONFIG` packets.
  */
 class MediaCodecVideoEncoder : VideoEncoder {
 
@@ -29,18 +28,45 @@ class MediaCodecVideoEncoder : VideoEncoder {
     private var _inputSurface: Surface? = null
     private var listener: EncoderOutputListener? = null
     private var config: EncoderConfig? = null
-    private var started = false
+    @Volatile private var started = false
+
+    var outputFormat: MediaFormat? = null
+        private set
 
     override fun configure(config: EncoderConfig) {
         this.config = config
         val format = buildMediaFormat(config)
 
         try {
-            codec = MediaCodec.createByCodecName(config.encoderName).also { mc ->
+            codec = configureCodecWithFallback(config, format)
+            Log.i(
+                TAG,
+                "[INFO] Encoder configured: ${config.encoderName} (${config.codecMime}) " +
+                    "${config.width}x${config.height} ${config.fps}fps ${config.bitrateBps / 1000}kbps " +
+                    "lowLatency=${config.lowLatency} vbr=${config.useHighQualityVbr}"
+            )
+        } catch (e: Exception) {
+            throw EncoderConfigException("Failed to configure encoder: ${e.message}")
+        }
+    }
+
+    /**
+     * Try configuring with High/Main profile + zero B-frames first; if a quirky SoC rejects
+     * the optional profile override, fall back cleanly to default profile with low latency.
+     */
+    private fun configureCodecWithFallback(config: EncoderConfig, preferredFormat: MediaFormat): MediaCodec {
+        val candidates = if (config.preferHighProfile) {
+            listOf(preferredFormat, buildMediaFormat(config, includeProfile = false))
+        } else {
+            listOf(preferredFormat)
+        }
+        var lastError: Exception? = null
+        for ((idx, fmt) in candidates.withIndex()) {
+            val mc = MediaCodec.createByCodecName(config.encoderName)
+            try {
                 mc.setCallback(object : MediaCodec.Callback() {
                     override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
-                        // Surface-mode encoder — input comes from the surface, not buffers.
-                        // This callback is never called in surface mode.
+                        // Surface-mode encoder -- input comes from EGL surface.
                     }
 
                     override fun onOutputBufferAvailable(
@@ -58,16 +84,47 @@ class MediaCodecVideoEncoder : VideoEncoder {
 
                     override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
                         Log.i(TAG, "[INFO] Encoder output format changed: $format")
-                        // SPS/PPS are embedded in key frames for RTMP streaming.
+                        outputFormat = format
                     }
                 })
-                mc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 _inputSurface = mc.createInputSurface()
+                return mc
+            } catch (e: Exception) {
+                lastError = e
+                runCatching { mc.release() }
+                if (idx == 0 && candidates.size > 1) {
+                    Log.w(TAG, "[WARN] Encoder rejected profile override; retrying default profile: ${e.message}")
+                }
             }
-            Log.i(TAG, "[INFO] Encoder configured: ${config.encoderName} ${config.width}x${config.height} ${config.fps}fps ${config.bitrateBps / 1000}kbps")
-        } catch (e: Exception) {
-            throw EncoderConfigException("Failed to configure encoder: ${e.message}")
         }
+        throw lastError ?: IllegalStateException("Failed to configure MediaCodec")
+    }
+
+    /** Returns color matrix name reported by encoder ("bt709", "bt601", "bt2020"). */
+    fun colorStandardName(): String {
+        val fmt = outputFormat
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && fmt != null && fmt.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+            return when (fmt.getInteger(MediaFormat.KEY_COLOR_STANDARD)) {
+                MediaFormat.COLOR_STANDARD_BT601_PAL, MediaFormat.COLOR_STANDARD_BT601_NTSC -> "bt601"
+                MediaFormat.COLOR_STANDARD_BT2020 -> "bt2020"
+                else -> "bt709"
+            }
+        }
+        return "bt709"
+    }
+
+    /** Returns color range name reported by encoder ("limited" or "full"). */
+    fun colorRangeName(): String {
+        val fmt = outputFormat
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && fmt != null && fmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+            return if (fmt.getInteger(MediaFormat.KEY_COLOR_RANGE) == MediaFormat.COLOR_RANGE_FULL) {
+                "full"
+            } else {
+                "limited"
+            }
+        }
+        return "limited"
     }
 
     override fun inputSurface(): Surface {
@@ -86,8 +143,18 @@ class MediaCodecVideoEncoder : VideoEncoder {
         this.listener = listener
     }
 
+    override fun requestKeyFrame() {
+        if (!started) return
+        val bundle = Bundle().apply {
+            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+        }
+        runCatching { codec?.setParameters(bundle) }
+            .onSuccess { Log.i(TAG, "[INFO] Requested IDR sync frame") }
+            .onFailure { Log.w(TAG, "[WARN] Failed to request sync frame: ${it.message}") }
+    }
+
     override fun signalEndOfInput() {
-        codec?.signalEndOfInputStream()
+        runCatching { codec?.signalEndOfInputStream() }
     }
 
     override fun release() {
@@ -101,17 +168,14 @@ class MediaCodecVideoEncoder : VideoEncoder {
         Log.i(TAG, "[INFO] Encoder released")
     }
 
-    /**
-     * Request a bitrate change mid-session (used by [ThermalGovernor] degradation).
-     * Only takes effect if the codec has been started.
-     */
     fun requestBitrateChange(newBitrateBps: Int) {
         if (!started) return
-        val bundle = android.os.Bundle().apply {
+        val bundle = Bundle().apply {
             putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, newBitrateBps)
         }
-        codec?.setParameters(bundle)
-        Log.i(TAG, "[INFO] Encoder bitrate updated to ${newBitrateBps / 1000}kbps")
+        runCatching { codec?.setParameters(bundle) }
+            .onSuccess { Log.i(TAG, "[INFO] Encoder bitrate updated to ${newBitrateBps / 1000}kbps") }
+            .onFailure { Log.w(TAG, "[WARN] Bitrate update failed: ${it.message}") }
     }
 
     private fun handleOutputBuffer(
@@ -120,10 +184,9 @@ class MediaCodecVideoEncoder : VideoEncoder {
         info: MediaCodec.BufferInfo
     ) {
         if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-            // SPS/PPS config frame — forward it so the muxer can set up headers
             val data = extractBuffer(codec, index, info)
             codec.releaseOutputBuffer(index, false)
-            listener?.onEncodedFrame(data, info.presentationTimeUs, false)
+            listener?.onCodecConfig(data, info.presentationTimeUs)
             return
         }
         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
@@ -155,7 +218,7 @@ class MediaCodecVideoEncoder : VideoEncoder {
         return data
     }
 
-    private fun buildMediaFormat(config: EncoderConfig): MediaFormat {
+    private fun buildMediaFormat(config: EncoderConfig, includeProfile: Boolean = config.preferHighProfile): MediaFormat {
         return MediaFormat.createVideoFormat(config.codecMime, config.width, config.height).apply {
             setInteger(MediaFormat.KEY_BIT_RATE, config.bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, config.fps)
@@ -164,11 +227,38 @@ class MediaCodecVideoEncoder : VideoEncoder {
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
             )
-            // Request constant bitrate mode for RTMP — VBR causes rebuffering
             setInteger(
                 MediaFormat.KEY_BITRATE_MODE,
-                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                if (config.useHighQualityVbr) {
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                } else {
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                }
             )
+            // Tag consistent BT.709 limited-range SDR so PC shader matches phone colors accurately.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            }
+            // Eliminate B-frame reorder latency (+33-66ms saved on encoders that default to B-frames).
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, config.maxBFrames)
+            }
+            if (includeProfile) {
+                if (config.codecMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)) {
+                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                } else if (config.codecMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)) {
+                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+                }
+            }
+            if (config.lowLatency) {
+                setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
+                setInteger(MediaFormat.KEY_OPERATING_RATE, config.fps)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+            }
         }
     }
 }

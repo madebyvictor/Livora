@@ -1,94 +1,97 @@
-# Livora
+# Livora 2.0
 
-Native Android vertical streaming platform. Built for creators who stream mobile gameplay.
+Free, ad-free, watermark-free **Windows + Android** screen/game streaming and facecam platform with zero capture card required.
 
-## Current Status
+Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5/6 LAN** for low-latency H.264/HEVC video, separate Game + Microphone audio tracks, Camera2 facecam controls, OBS Spout2 bridge, 0% CPU MP4 recording, 60s instant replay hotkey, multistream fan-out, and Win11 virtual camera bridge.
 
-**Phases 0-3 implemented — core pipeline complete.**
+## Roadmap & Status
 
-| Phase | Status | Description |
+| Milestone | Status | Description |
 |---|---|---|
-| Phase 0 | Done | Device capability probe — hardware encoder benchmark, thermal headroom, device tier |
-| Phase 1 | Done | Core pipeline — MediaProjection, OpenGL ES compositor, MediaCodec, RTMP muxer |
-| Phase 2 | Done | Reliability — state machine, ConnectivityManager reconnect, thermal degradation ladder |
-| Phase 3 | Done | Creator features — stream config, stream key storage, live screen, local recording |
-| Phase 4 | In Progress | Recording & clip replay buffer (buffer implemented, UI pending) |
-| Phase 5 | Planned | Multistreaming, backend, analytics |
-
-## Architecture
-
-Native Kotlin + Jetpack Compose. No cross-platform runtime.
-
-```
-Screen/Game Surface (MediaProjection VirtualDisplay)
-        |
-        v
-OpenGL ES Compositor
-  - Screen frame (OES external texture blit)
-  - Facecam PiP (Phase 3 spike)
-  - Overlay layers: text, alerts, counters (Phase 3)
-        |
-        v
-MediaCodec (hardware H.264/HEVC, CBR, device-profile-tuned)
-        |
-        +-> RTMP Muxer (pedroSG94 RootEncoder transport) --> YouTube Live
-        |
-        +-> Local MP4 Muxer (MediaMuxer, zero extra encode cost)
-```
-
-Key architectural decisions:
-
-- **Phase 0 first.** Hardware encoder is benchmarked on first launch. Only presets the device can actually sustain are shown in the UI.
-- **GPU compositing.** Overlays are blended via an OpenGL ES render pass writing directly into the encoder input surface. The EGL context is bound to the encoder surface so `eglSwapBuffers()` = frame delivery. No CPU copy.
-- **Async MediaCodec.** Callback API, not `dequeueOutputBuffer()` polling. Frames are pushed on the codec's callback thread.
-- **Dual muxer fan-out.** Same encoded bytes go to RTMP and (if enabled) local MP4. No second encode pass.
-- **Formal state machine.** IDLE -> CONNECTING -> LIVE -> DEGRADED -> RECONNECTING -> RESUMED/ENDED. Application-layer rejections never trigger the network reconnect loop.
-- **Active thermal governance.** Degradation ladder walks down as thermal headroom drops. Never silently drops the stream.
-- **Event-driven reconnect.** `ConnectivityManager.NetworkCallback` triggers immediate retry — no backoff wait when network returns.
-
-## Requirements
-
-- Android SDK 26+ (minSdk)
-- Target SDK 35
-- Java 21 / Kotlin 2.0
-- Physical device for testing (encoder benchmark requires real hardware)
-
-## Build
-
-Open the `repo/` directory in Android Studio (Hedgehog or newer). SDK 35 required.
-
-```bash
-./gradlew assembleDebug
-```
+| Legacy Phases 0-5 | Done | Android probe, OpenGL ES zero-copy pipeline, state machine, thermal governor, RTMP, MP4, replay clips, multistream engine |
+| **Livora 2.0 M1** | Done (PC verified) | Android `AudioPlaybackCapture` (game + mic) + `TcpLanMuxer` (`LVR1`) + Rust Windows receiver (`wgpu` NV12->RGB preview, WASAPI audio, live HUD) |
+| **Livora 2.0 M2** | Implemented | Android `CameraCaptureManager` (Camera2 facecam + live PC controls) + `livora-spout` OBS Spout2 bridge + real Game/Mic peak meters |
+| **Livora 2.0 M3** | Implemented | `livora-record`: 0% CPU `-c:v copy` MP4 recording + mixed Game/Mic AAC audio, 60s keyframe-aligned replay buffer + `Ctrl+Shift+F9` global hotkey, RTMP/RTMPS/SRT multistream fan-out |
+| **Livora 2.0 M4** | Bridge Ready | `livora-vcam` SHM bridge + real Win11 build/COM probe + companion C++17 `native/vcam-source/` project (requires MSVC + CMake + admin `regsvr32` for system DLL registration) |
+| **USB Plug-and-Play & Quality** | Implemented | `UsbAutoWatcher` (auto-detect, optional bundled APK install, auto `adb reverse`, auto `am start`), clean Capture Card view (`Tab` drawer, `H` HUD), high-bitrate VBR USB presets (up to 45 Mbps), `KEY_MAX_B_FRAMES = 0`, High profile fallback, dynamic BT.709/BT.601/BT.2020 WGSL color shader |
 
 ## Project Structure
 
 ```
 app/src/main/java/dev/livora/
   core/
-    probe/        -- Phase 0: DeviceCapabilityProbe, DeviceProfile, DeviceProfileStore
-    pipeline/     -- Interfaces + implementations
-      impl/       -- MediaCodecVideoEncoder, OpenGLCompositorImpl, RtmpStreamMuxer, LocalMp4Muxer
-                  -- EglCore, GlShader, ScreenTextureRenderer
+    probe/        -- DeviceCapabilityProbe, DeviceProfile, DeviceProfileStore
+    pipeline/     -- GameAudioCapture, MicAudioCapture, AudioMixer, AudioCapture
+                  -- ClipExporter, ReplayBuffer, StreamMuxer (Rtmp/LocalFile/TcpLanEndpoint)
+      impl/       -- MediaCodecVideoEncoder, MediaCodecAudioEncoder, OpenGLCompositorImpl
+                  -- TcpLanMuxer (LVR1), RtmpStreamMuxer, LocalMp4Muxer, MultiStreamMuxer
     reliability/  -- StreamState, StreamSessionStateMachine
-    service/      -- StreamingForegroundService, OverlayControllerService
-    session/      -- StreamSession, ScreenCaptureManager, StreamSessionConfig
+    service/      -- StreamingForegroundService (API 34+ split types), OverlayControllerService
+    session/      -- StreamSession, ScreenCaptureManager, CameraCaptureManager, StreamSessionConfig
     network/      -- ConnectivityMonitor
     thermal/      -- ThermalGovernor
-  data/
-    prefs/        -- StreamKeyStore (EncryptedSharedPreferences)
-  ui/
-    screens/      -- HomeScreen, ProbeScreen, StreamConfigScreen, StreamingScreen
-    viewmodel/    -- MainViewModel, StreamViewModel
-    theme/        -- Color, Typography, Theme
+  data/prefs/     -- StreamKeyStore (EncryptedSharedPreferences)
+  ui/             -- HomeScreen, ProbeScreen, StreamConfigScreen, StreamingScreen
+
+livora-pc/        -- Rust workspace (Windows receiver)
+  crates/
+    livora-protocol/ -- LVR1 framing, CameraCapabilities, ControlMessage, unit tests
+    livora-net/      -- tokio TCP server, RTT ping/pong, UsbAutoWatcher, LAN IP enum, adb helper
+    livora-audio/    -- cpal WASAPI mixer, lock-free dual ringbufs, gain/mute, peak meters
+    livora-video/    -- D3D11VA/SW Annex-B -> NV12 decoder wrapper
+    livora-spout/    -- Spout2 v2 SHM registry + BT.709 NV12->BGRA bridge for OBS
+    livora-record/   -- 60s EncodedReplayBuffer, 0% CPU Mp4Recorder, MultistreamEngine
+    livora-vcam/     -- Win11 VirtualCam SHM publisher + RtlGetVersion/COM registry probe
+    livora-core/     -- ReceiverEngine orchestrator + live TelemetrySnapshot + E2E test
+  apps/
+    livora-desktop/  -- Native eframe/wgpu preview, WGSL NV12->RGB shader, HUD, hotkeys & controls
+  native/
+    vcam-source/     -- Companion C++17 CMake skeleton for Windows 11 MF Virtual Camera DLL
+```
+
+## Build & Run
+
+### Cloud Builds via GitHub Actions (No Local SDK/MSVC Required)
+
+Push to `main` (or trigger **Actions -> Build Livora 2.0 -> Run workflow**) to build both binaries automatically via [`.github/workflows/build.yml`](.github/workflows/build.yml):
+
+- **`livora-android-apk`**: `app-debug.apk` (built on `ubuntu-latest` with JDK 17 + Android SDK 35)
+- **`livora-windows-exe`**: `livora-desktop.exe` (built on `windows-latest` with MSVC)
+- **`Livora-2.0-Windows-Bundle.zip`**: Ready-to-use plug-and-play folder containing `livora-desktop.exe`, `Livora.apk`, official `adb.exe` + DLLs, and `USER-MANUAL.md`
+
+Pushing a tag like `v2.0.0-alpha.1` automatically publishes a GitHub Release with all three artifacts attached.
+
+### Windows Receiver (`livora-pc`)
+
+```powershell
+# Run full workspace unit + E2E tests
+cargo test -j 1 --manifest-path livora-pc/Cargo.toml --workspace -- --nocapture
+
+# Launch Windows receiver
+cargo run --manifest-path livora-pc/Cargo.toml -p livora-desktop
+
+# Optional: send a real ffmpeg H.264 720p60 + dual PCM loopback stream
+cargo run --manifest-path livora-pc/Cargo.toml -p livora-net --example ffmpeg_loopback -- 127.0.0.1:19870 15
+```
+
+### Android App (`app/`)
+
+Requires JDK 17 + Android SDK 35.
+
+```bash
+./gradlew assembleDebug
 ```
 
 ## Docs
 
-Development blog: [`docs/`](docs/)
-
+- **[User Manual](docs/user-manual.md)** — Setup, cables, OBS Studio, YouTube Live, controls & troubleshooting
 - [Chapter 01 — Foundation](docs/chapter-01-foundation.md)
 - [Chapter 02 — Full Pipeline](docs/chapter-02-pipeline.md)
+- [Chapter 03 — Recording & Instant Clips](docs/chapter-03-clips-and-recording.md)
+- [Chapter 04 — AAC Audio Pipeline & Multistreaming Engine](docs/chapter-04-audio-and-multistreaming.md)
+- [Chapter 05 — Livora 2.0 M1: Dual-Track Audio, LVR1 Transport, and Rust Windows Receiver](docs/chapter-05-livora-2-dual-audio-and-lan-transport.md)
+- [Chapter 06 — Livora 2.0 M2, M3 & M4: Camera2, Spout2, Record/Replay, Multistream & Win11 Virtual Camera](docs/chapter-06-livora-2-m2-m3-m4.md)
+- [Chapter 07 — USB Plug-and-Play Engine & End-Limit Quality Tuning](docs/chapter-07-usb-plug-and-play.md)
 
 ## License
 
