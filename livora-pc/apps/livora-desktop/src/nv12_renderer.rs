@@ -23,6 +23,8 @@ pub mod livora_video_types {
         pub matrix_mode: u32,
         /// 0 = limited (16..235 / 16..240), 1 = full (0..255)
         pub full_range: u32,
+        /// 0 = 0 deg, 1 = 90 deg CW, 2 = 180 deg, 3 = 270 deg CW
+        pub rotation_steps: u32,
     }
 
     pub fn parse_color_params(color_standard: &str, color_range: &str) -> (u32, u32) {
@@ -45,15 +47,15 @@ pub mod livora_video_types {
 struct ColorUniform {
     matrix_mode: u32,
     full_range: u32,
-    _pad0: u32,
+    rotation_steps: u32,
     _pad1: u32,
 }
 
 const NV12_WGSL: &str = r#"
 struct ColorParams {
-    matrix_mode: u32, // 0 = BT.709, 1 = BT.601, 2 = BT.2020
-    full_range: u32,  // 0 = limited, 1 = full
-    _pad0: u32,
+    matrix_mode: u32,    // 0 = BT.709, 1 = BT.601, 2 = BT.2020
+    full_range: u32,     // 0 = limited, 1 = full
+    rotation_steps: u32, // 0, 1 (90 CW), 2 (180), 3 (270 CW)
     _pad1: u32,
 };
 
@@ -87,8 +89,16 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let y_raw = textureSample(y_tex, tex_sampler, in.uv).r;
-    let uv_raw = textureSample(uv_tex, tex_sampler, in.uv).rg;
+    var uv = in.uv;
+    if (color.rotation_steps == 1u) {
+        uv = vec2<f32>(uv.y, 1.0 - uv.x);
+    } else if (color.rotation_steps == 2u) {
+        uv = vec2<f32>(1.0 - uv.x, 1.0 - uv.y);
+    } else if (color.rotation_steps == 3u) {
+        uv = vec2<f32>(1.0 - uv.y, uv.x);
+    }
+    let y_raw = textureSample(y_tex, tex_sampler, uv).r;
+    let uv_raw = textureSample(uv_tex, tex_sampler, uv).rg;
 
     var y = y_raw;
     var u = uv_raw.r - 0.5;
@@ -135,7 +145,7 @@ pub struct Nv12GpuState {
     tex_width: u32,
     tex_height: u32,
     last_generation: u64,
-    last_color: (u32, u32),
+    last_color: (u32, u32, u32),
 }
 
 impl Nv12GpuState {
@@ -246,7 +256,7 @@ impl Nv12GpuState {
             tex_width: 0,
             tex_height: 0,
             last_generation: 0,
-            last_color: (u32::MAX, u32::MAX),
+            last_color: (u32::MAX, u32::MAX, u32::MAX),
         }
     }
 
@@ -329,12 +339,12 @@ impl Nv12GpuState {
 
         self.ensure_textures(device, frame.width, frame.height);
 
-        let next_color = (frame.matrix_mode, frame.full_range);
+        let next_color = (frame.matrix_mode, frame.full_range, frame.rotation_steps);
         if next_color != self.last_color {
             let uniform = ColorUniform {
                 matrix_mode: frame.matrix_mode,
                 full_range: frame.full_range,
-                _pad0: 0,
+                rotation_steps: frame.rotation_steps,
                 _pad1: 0,
             };
             queue.write_buffer(&self.color_buf, 0, bytemuck::bytes_of(&uniform));
@@ -442,6 +452,7 @@ pub fn arc_upload(
     generation: u64,
     matrix_mode: u32,
     full_range: u32,
+    rotation_steps: u32,
 ) -> Nv12Upload {
     Nv12Upload {
         width,
@@ -451,5 +462,6 @@ pub fn arc_upload(
         generation,
         matrix_mode,
         full_range,
+        rotation_steps,
     }
 }

@@ -99,6 +99,8 @@ Use this when you don't want a cable (expect ~25–45 ms latency vs ~15–25 ms 
 |---|---|
 | **`Tab`** | Show / hide the full Controls side panel |
 | **`H`** | Show / hide the live Latency / FPS / Bitrate / Audio HUD |
+| **`F11`** | Toggle Fullscreen capture card view |
+| **`R`** | Rotate video 90° clockwise (0° / 90° / 180° / 270°) |
 | **`Ctrl + Shift + F9`** | Global hotkey — save last **60s Instant Replay** MP4 clip (works while a game is focused) |
 | **Top-right quick bar** | One-click `Controls`, `HUD`, `Game` mute, `Mic` mute |
 | **Audio Mixer (in panel)** | Independent `Game` and `Mic` gain sliders (`0x`–`2x`), mute toggles, and real peak meters |

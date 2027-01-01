@@ -73,6 +73,18 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
 
     private var activeSession: StreamSession? = null
     private var latestProfile: DeviceProfile? = null
+    private var stateJob: kotlinx.coroutines.Job? = null
+    private var bitrateJob: kotlinx.coroutines.Job? = null
+    private var rttJob: kotlinx.coroutines.Job? = null
+
+    private fun cancelSessionJobs() {
+        stateJob?.cancel()
+        bitrateJob?.cancel()
+        rttJob?.cancel()
+        stateJob = null
+        bitrateJob = null
+        rttJob = null
+    }
 
     init {
         // Load EncryptedSharedPreferences off the main thread to avoid Keystore ANRs on startup.
@@ -259,23 +271,25 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             baseConfig
         }
 
+        cancelSessionJobs()
         val session = StreamSession(context, sessionConfig, destination)
         activeSession = session
 
-        session.state.onEach { state ->
+        stateJob = session.state.onEach { state ->
             _uiState.update { it.copy(streamState = state) }
             forwardStateToService(state, context)
             if (state is StreamState.Ended) {
+                cancelSessionJobs()
                 activeSession = null
                 context.startService(StreamingForegroundService.stopIntent(context))
             }
         }.launchIn(viewModelScope)
 
-        session.measuredBitrateBps.onEach { bps ->
+        bitrateJob = session.measuredBitrateBps.onEach { bps ->
             _uiState.update { it.copy(measuredBitrateKbps = bps / 1000) }
         }.launchIn(viewModelScope)
 
-        session.rttMs.onEach { ms ->
+        rttJob = session.rttMs.onEach { ms ->
             _uiState.update { it.copy(rttMs = ms) }
         }.launchIn(viewModelScope)
 
@@ -301,6 +315,7 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopStream(context: Context) {
+        cancelSessionJobs()
         activeSession?.stop()
         activeSession = null
         context.startService(StreamingForegroundService.stopIntent(context))

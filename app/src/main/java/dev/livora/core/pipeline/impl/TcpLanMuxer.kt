@@ -92,7 +92,7 @@ interface TcpLanControlListener {
  * MediaCodec or accumulates multi-second latency.
  */
 class TcpLanMuxer(
-    private val helloParams: LanHelloParams,
+    @Volatile private var helloParams: LanHelloParams,
     private val controlListener: TcpLanControlListener? = null
 ) : StreamMuxer {
 
@@ -169,6 +169,22 @@ class TcpLanMuxer(
         } catch (e: Exception) {
             cleanupSocket()
             throw MuxerConnectionException("Failed to connect to ${target.host}:${target.port}: ${e.message}", e)
+        }
+    }
+
+    /**
+     * Notify the Windows receiver of a live stream resize/rotation (e.g., portrait <-> landscape)
+     * over the existing TCP connection so it restarts the decoder cleanly with zero disconnect.
+     */
+    fun sendSessionHelloUpdate(width: Int, height: Int, colorStandard: String? = null, colorRange: String? = null) {
+        helloParams = helloParams.copy(
+            width = width,
+            height = height,
+            colorStandard = colorStandard ?: helloParams.colorStandard,
+            colorRange = colorRange ?: helloParams.colorRange
+        )
+        if (connectedFlag.get()) {
+            sendHello()
         }
     }
 
@@ -308,7 +324,10 @@ class TcpLanMuxer(
                 if (pkt.payload.isNotEmpty()) {
                     out.write(pkt.payload)
                 }
-                out.flush()
+                // Batch-flush: only flush immediately when queue is drained or for control/hello/EOS.
+                if (channel.isEmpty || pkt.type == PKT_SESSION_HELLO || pkt.type == PKT_VIDEO_CONFIG || pkt.type == PKT_EOS || pkt.type == PKT_PONG) {
+                    out.flush()
+                }
                 bytesSent.addAndGet((HEADER_LEN + pkt.payload.size).toLong())
                 if (pkt.type == PKT_EOS) break
             }

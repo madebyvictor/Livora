@@ -84,7 +84,11 @@ fun StreamingScreen(
 
     LaunchedEffect(sessionStartMs) {
         while (true) {
-            uptimeSeconds = (System.currentTimeMillis() - sessionStartMs) / 1000
+            uptimeSeconds = if (sessionStartMs > 0L) {
+                ((System.currentTimeMillis() - sessionStartMs) / 1000).coerceAtLeast(0L)
+            } else {
+                0L
+            }
             delay(1000)
         }
     }

@@ -181,9 +181,9 @@ async fn run_adb(adb: &Path, args: &[&str]) -> Result<String, String> {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd
-        .output()
+    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
         .await
+        .map_err(|_| "adb command timed out".to_string())?
         .map_err(|e| format!("failed to execute adb: {e}"))?;
 
     if out.status.success() {
@@ -337,10 +337,13 @@ pub async fn run_usb_watcher(
             devices
                 .iter()
                 .find(|d| &d.serial == active && d.status == "device")
-                .or_else(|| devices.first())
-                .unwrap()
+                .or_else(|| devices.iter().find(|d| d.status == "device"))
+                .unwrap_or(&devices[0])
         } else {
-            &devices[0]
+            devices
+                .iter()
+                .find(|d| d.status == "device")
+                .unwrap_or(&devices[0])
         };
 
         match first.status.as_str() {
@@ -397,6 +400,12 @@ pub async fn run_usb_watcher(
                                     let _ = status_tx.send(UsbDeviceState::Error {
                                         message: format!("APK install failed: {e}"),
                                     });
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(POLL_INTERVAL_CONNECTED) => {},
+                                        _ = shutdown_rx.changed() => {},
+                                        _ = enabled_rx.changed() => {},
+                                    }
+                                    continue;
                                 }
                             }
                         }

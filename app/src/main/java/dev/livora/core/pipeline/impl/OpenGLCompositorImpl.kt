@@ -32,6 +32,7 @@ class OpenGLCompositorImpl : GpuCompositor {
     private var width = 0
     private var height = 0
     private var initialized = false
+    private var lastFrameTimestampNs = 0L
 
     // Overlay configs keyed by id — Phase 3 renders these as additional GL passes
     private val overlayConfigs = mutableMapOf<String, OverlayConfig>()
@@ -85,9 +86,15 @@ class OpenGLCompositorImpl : GpuCompositor {
         // Phase 3: draw facecam PiP here (separate GL pass)
         // Phase 3: draw overlay layers here (text, alerts, counters)
 
-        // Stamp monotonic presentation timestamp (never 0 on MediaTek/QTI encoders)
+        // Stamp strictly increasing monotonic PTS (never duplicate or 0 on MediaTek/QTI encoders)
         val rawTs = screenRenderer.getTimestamp()
-        val ptsNs = if (rawTs > 0L) rawTs else System.nanoTime()
+        val ptsNs = if (rawTs > lastFrameTimestampNs) {
+            rawTs
+        } else {
+            val now = System.nanoTime()
+            if (now > lastFrameTimestampNs) now else lastFrameTimestampNs + 1_000_000L
+        }
+        lastFrameTimestampNs = ptsNs
         eglCore.setPresentationTime(encoderSurface!!, ptsNs)
 
         // Present to encoder input surface

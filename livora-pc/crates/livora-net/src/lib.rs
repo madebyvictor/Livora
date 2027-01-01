@@ -143,8 +143,9 @@ pub async fn setup_adb_reverse(port: u16) -> Result<String, NetError> {
     }
 
     let spec = format!("tcp:{port}");
+    let serial = attached[0].split('\t').next().unwrap_or("device");
     let mut rev_cmd = tokio::process::Command::new(&adb_path);
-    rev_cmd.args(["reverse", &spec, &spec]);
+    rev_cmd.args(["-s", serial, "reverse", &spec, &spec]);
     #[cfg(windows)]
     rev_cmd.creation_flags(0x0800_0000);
     let rev_out = rev_cmd
@@ -157,7 +158,6 @@ pub async fn setup_adb_reverse(port: u16) -> Result<String, NetError> {
         return Err(NetError::Adb(format!("adb reverse failed: {}", stderr.trim())));
     }
 
-    let serial = attached[0].split('\t').next().unwrap_or("device");
     Ok(format!("USB tunnel ready on {serial} ({spec} -> {spec})"))
 }
 
@@ -193,6 +193,8 @@ pub async fn run_server(
                 };
 
                 configure_socket(&stream);
+                // Drain stale control commands left over from any previous session.
+                while cmd_rx.try_recv().is_ok() {}
                 info!("[INFO] Client connected from {peer}");
                 counters.connected.store(true, Ordering::Relaxed);
                 counters.rtt_us.store(0, Ordering::Relaxed);
@@ -241,15 +243,30 @@ async fn handle_client(
     let mut reader = BufReader::with_capacity(64 * 1024, read_half);
     let mut writer = BufWriter::with_capacity(16 * 1024, write_half);
 
+    // Cancel-safe reader task: `read_packet` performs two sequential `read_exact` calls,
+    // so running it outside `tokio::select!` prevents partial-read stream corruption.
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<Result<Packet, ProtocolError>>(256);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let res = read_packet(&mut reader).await;
+            let is_err = res.is_err();
+            if pkt_tx.send(res).await.is_err() || is_err {
+                break;
+            }
+        }
+    });
+
     let session_start = Instant::now();
+    let mut last_activity = Instant::now();
+    let idle_timeout = Duration::from_secs(10);
     let mut ping_ticker = tokio::time::interval(PING_INTERVAL);
     ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    loop {
+    let reason = loop {
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
-                    return "server shutdown".to_string();
+                    break "server shutdown".to_string();
                 }
             }
             cmd = cmd_rx.recv() => {
@@ -257,45 +274,50 @@ async fn handle_client(
                     Some(NetCommand::RequestKeyframe) => {
                         if let Ok(pkt) = Packet::json(PacketType::Control, 0, &ControlMessage::RequestKeyframe) {
                             if let Err(e) = write_packet(&mut writer, &pkt).await {
-                                return format!("control write error: {e}");
+                                break format!("control write error: {e}");
                             }
                         }
                     }
                     Some(NetCommand::SetBitrate { bps }) => {
                         if let Ok(pkt) = Packet::json(PacketType::Control, 0, &ControlMessage::SetBitrate { bps }) {
                             if let Err(e) = write_packet(&mut writer, &pkt).await {
-                                return format!("control write error: {e}");
+                                break format!("control write error: {e}");
                             }
                         }
                     }
                     Some(NetCommand::Control(msg)) => {
                         if let Ok(pkt) = Packet::json(PacketType::Control, 0, &msg) {
                             if let Err(e) = write_packet(&mut writer, &pkt).await {
-                                return format!("control write error: {e}");
+                                break format!("control write error: {e}");
                             }
                         }
                     }
                     Some(NetCommand::DisconnectClient) => {
-                        return "disconnected by user".to_string();
+                        break "disconnected by user".to_string();
                     }
-                    None => return "command channel closed".to_string(),
+                    None => break "command channel closed".to_string(),
                 }
             }
             _ = ping_ticker.tick() => {
+                if last_activity.elapsed() > idle_timeout {
+                    break "connection idle timeout (no response from phone)".to_string();
+                }
                 let now_us = session_start.elapsed().as_micros() as u64;
                 let ping = Packet::ping(now_us);
                 if let Err(e) = write_packet(&mut writer, &ping).await {
-                    return format!("ping write error: {e}");
+                    break format!("ping write error: {e}");
                 }
             }
-            pkt_res = read_packet(&mut reader) => {
-                let pkt = match pkt_res {
-                    Ok(p) => p,
-                    Err(ProtocolError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        return "peer closed connection".to_string();
+            maybe_pkt = pkt_rx.recv() => {
+                let pkt = match maybe_pkt {
+                    Some(Ok(p)) => p,
+                    Some(Err(ProtocolError::Io(ref e))) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        break "peer closed connection".to_string();
                     }
-                    Err(e) => return format!("read error: {e}"),
+                    Some(Err(e)) => break format!("read error: {e}"),
+                    None => break "reader closed".to_string(),
                 };
+                last_activity = Instant::now();
 
                 let total_bytes = (livora_protocol::HEADER_LEN + pkt.payload.len()) as u64;
                 counters.bytes_received.fetch_add(total_bytes, Ordering::Relaxed);
@@ -388,7 +410,7 @@ async fn handle_client(
                         }
                     }
                     PacketType::Eos => {
-                        return "end of stream".to_string();
+                        break "end of stream".to_string();
                     }
                     PacketType::SessionAck | PacketType::Control => {
                         // Unexpected direction on receiver; ignore safely.
@@ -396,5 +418,8 @@ async fn handle_client(
                 }
             }
         }
-    }
+    };
+
+    reader_task.abort();
+    reason
 }

@@ -126,9 +126,14 @@ impl AudioControls {
     }
 
     pub fn update_peak(&self, track: AudioTrack, peak: f32) {
+        self.update_peak_dt(track, peak, 0.01);
+    }
+
+    pub fn update_peak_dt(&self, track: AudioTrack, peak: f32, dt_secs: f32) {
         let prev = self.peak_level(track);
-        // Smooth decay so meter stays readable while jumping instantly on transients.
-        let smoothed = if peak >= prev { peak } else { prev * 0.85 };
+        // Time-based exponential decay (~150ms time constant), independent of WASAPI callback rate.
+        let decay = (-dt_secs.max(0.001) / 0.15).exp();
+        let smoothed = if peak >= prev { peak } else { prev * decay };
         let bits = smoothed.clamp(0.0, 1.0).to_bits();
         match track {
             AudioTrack::Game => self.game_peak_bits.store(bits, Ordering::Relaxed),
@@ -272,9 +277,11 @@ impl AudioMixer {
             AudioTrack::Mic => &self.mic_prod,
         };
         let mut prod = prod_lock.lock();
-        let written = prod.push_slice(&resampled);
-        if written < resampled.len() {
-            // Buffer full: drop oldest overflow implicitly on next callback trim.
+        // Always push an even (L/R frame-aligned) sample count to prevent permanent channel swap.
+        let max_even = prod.vacant_len() & !1;
+        let to_write = resampled.len().min(max_even);
+        if to_write > 0 {
+            let _ = prod.push_slice(&resampled[..to_write]);
         }
         let occupied = prod.occupied_len() as u32;
         match track {
@@ -357,8 +364,9 @@ where
                     }
                 }
 
-                controls.update_peak(AudioTrack::Game, g_peak);
-                controls.update_peak(AudioTrack::Mic, m_peak);
+                let dt_secs = frames as f32 / sample_rate.max(1) as f32;
+                controls.update_peak_dt(AudioTrack::Game, g_peak, dt_secs);
+                controls.update_peak_dt(AudioTrack::Mic, m_peak, dt_secs);
                 controls
                     .game_buf_samples
                     .store(game_cons.occupied_len() as u32, Ordering::Relaxed);

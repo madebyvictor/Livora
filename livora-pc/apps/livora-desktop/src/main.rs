@@ -72,6 +72,8 @@ struct LivoraDesktopApp {
     auto_usb_enabled: bool,
     show_controls: bool,
     show_hud: bool,
+    is_fullscreen: bool,
+    rotation_steps: u32,
     spout_enabled: bool,
     vcam_enabled: bool,
     cam_zoom: f32,
@@ -122,6 +124,8 @@ impl LivoraDesktopApp {
             auto_usb_enabled: true,
             show_controls: false, // Clean Capture Card view by default
             show_hud: false,
+            is_fullscreen: false,
+            rotation_steps: 0,
             spout_enabled: false,
             vcam_enabled: false,
             cam_zoom: 1.0,
@@ -148,8 +152,8 @@ impl LivoraDesktopApp {
         let slot_arc = self.engine.frame_slot();
         let mut slot = slot_arc.lock();
         if slot.generation != self.last_generation {
+            self.last_generation = slot.generation;
             if let Some(frame) = slot.frame.take() {
-                self.last_generation = slot.generation;
                 self.last_frame_dims = (frame.width, frame.height);
                 let (matrix_mode, full_range) =
                     parse_color_params(&slot.color_standard, &slot.color_range);
@@ -161,10 +165,19 @@ impl LivoraDesktopApp {
                     slot.generation,
                     matrix_mode,
                     full_range,
+                    self.rotation_steps,
                 );
                 self.cached_upload = Some(upload.clone());
                 return Some(upload);
+            } else {
+                // Disconnected: clear ghost frame cleanly.
+                self.last_frame_dims = (0, 0);
+                self.cached_upload = None;
+                return None;
             }
+        }
+        if let Some(ref mut up) = self.cached_upload {
+            up.rotation_steps = self.rotation_steps;
         }
         self.cached_upload.clone()
     }
@@ -180,6 +193,13 @@ impl eframe::App for LivoraDesktopApp {
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.wants_keyboard_input() {
             self.show_controls = !self.show_controls;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.is_fullscreen = !self.is_fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::R)) && !ctx.wants_keyboard_input() {
+            self.rotation_steps = (self.rotation_steps + 1) % 4;
         }
 
         self.render_frames += 1;
@@ -553,7 +573,12 @@ impl eframe::App for LivoraDesktopApp {
                 let upload = self.pull_latest_frame();
 
                 if upload.is_some() && self.last_frame_dims.0 > 0 && self.last_frame_dims.1 > 0 {
-                    let src_aspect = self.last_frame_dims.0 as f32 / self.last_frame_dims.1 as f32;
+                    let (src_w, src_h) = if self.rotation_steps % 2 == 1 {
+                        (self.last_frame_dims.1, self.last_frame_dims.0)
+                    } else {
+                        self.last_frame_dims
+                    };
+                    let src_aspect = src_w as f32 / src_h as f32;
                     let dst_aspect = avail.width() / avail.height().max(1.0);
                     let target_rect = if dst_aspect > src_aspect {
                         let w = avail.height() * src_aspect;
@@ -671,10 +696,9 @@ impl eframe::App for LivoraDesktopApp {
                         });
                 }
 
-                // Minimal floating top-right quick bar (always accessible in Capture Card Mode)
-                let bar_pos = egui::pos2(avail.right() - 252.0, avail.top() + 12.0);
+                // Minimal floating top-right quick bar (anchored so it never clips or overlaps)
                 egui::Area::new(egui::Id::new("livora_quick_bar"))
-                    .fixed_pos(bar_pos)
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
                     .show(ctx, |ui| {
                         egui::Frame::none()
                             .fill(egui::Color32::from_rgba_unmultiplied(12, 15, 20, 200))
@@ -699,6 +723,16 @@ impl eframe::App for LivoraDesktopApp {
                                         .clicked()
                                     {
                                         self.show_hud = !self.show_hud;
+                                    }
+                                    if ui.small_button("Rotate (R)").clicked() {
+                                        self.rotation_steps = (self.rotation_steps + 1) % 4;
+                                    }
+                                    if ui
+                                        .small_button(if self.is_fullscreen { "Exit Full" } else { "Full (F11)" })
+                                        .clicked()
+                                    {
+                                        self.is_fullscreen = !self.is_fullscreen;
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
                                     }
                                     let g_muted = audio.is_muted(AudioTrack::Game);
                                     if ui

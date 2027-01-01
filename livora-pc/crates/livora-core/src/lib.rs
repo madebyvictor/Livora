@@ -13,8 +13,8 @@ use livora_protocol::{
     AudioCodec, CameraCapabilities, ControlMessage, SessionHello, DEFAULT_PORT,
 };
 use livora_record::{
-    default_recordings_dir, EncodedReplayBuffer, Mp4Recorder, MultistreamEngine,
-    RecordingAudioMixer, StreamTarget, TargetStatus,
+    default_recordings_dir, export_snapshot_to_mp4, EncodedReplayBuffer, Mp4Recorder,
+    MultistreamEngine, RecordingAudioMixer, StreamTarget, TargetStatus,
 };
 use livora_spout::{SpoutSender, SpoutStatus, DEFAULT_SENDER_NAME};
 use livora_vcam::{probe_status as probe_vcam_status, VcamStatus, VirtualCamPublisher};
@@ -164,6 +164,7 @@ pub struct ReceiverEngine {
     replay_buffer: Arc<Mutex<EncodedReplayBuffer>>,
     mp4_recorder: Arc<Mutex<Mp4Recorder>>,
     multistream: Arc<Mutex<MultistreamEngine>>,
+    cached_vcam_status: VcamStatus,
     net_cmd_tx: Option<mpsc::Sender<NetCommand>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     auto_usb_tx: watch::Sender<bool>,
@@ -194,6 +195,7 @@ impl ReceiverEngine {
             ))),
             mp4_recorder: Arc::new(Mutex::new(Mp4Recorder::new())),
             multistream: Arc::new(Mutex::new(MultistreamEngine::new())),
+            cached_vcam_status: probe_vcam_status(),
             net_cmd_tx: None,
             shutdown_tx: None,
             auto_usb_tx,
@@ -242,7 +244,8 @@ impl ReceiverEngine {
         if let Some(vc) = self.vcam_publisher.lock().as_ref() {
             snap.vcam = vc.status();
         } else {
-            snap.vcam = probe_vcam_status();
+            // Avoid querying Windows Registry 120x/sec on the UI thread.
+            snap.vcam = self.cached_vcam_status.clone();
         }
         snap
     }
@@ -484,6 +487,13 @@ impl ReceiverEngine {
                                             t.mic_audio_enabled = hello.mic_audio.enabled;
                                             t.camera_caps = hello.camera_capabilities.clone();
                                         }
+                                        // Stop previous decoder BEFORE spawning new size (clean live rotation!).
+                                        decoder = None;
+                                        {
+                                            let mut slot = frame_slot.lock();
+                                            slot.frame = None;
+                                            slot.generation = slot.generation.wrapping_add(1);
+                                        }
                                         decoder = match FfmpegNv12Decoder::start(
                                             codec,
                                             hello.width,
@@ -581,6 +591,12 @@ impl ReceiverEngine {
                                         rec_audio_mixer.clear();
                                         mp4_recorder.lock().stop();
                                         multistream.lock().stop_all();
+                                        last_decode_ms_bits.store(0, Ordering::Relaxed);
+                                        {
+                                            let mut slot = frame_slot.lock();
+                                            slot.frame = None;
+                                            slot.generation = slot.generation.wrapping_add(1);
+                                        }
                                         let mut t = telemetry.write();
                                         t.state = ConnectionState::Listening(format!("0.0.0.0:{port}"));
                                         t.rx_fps = 0.0;
@@ -588,6 +604,10 @@ impl ReceiverEngine {
                                         t.bitrate_kbps = 0;
                                         t.rtt_ms = 0.0;
                                         t.decode_ms = 0.0;
+                                        t.width = 0;
+                                        t.height = 0;
+                                        t.target_fps = 0;
+                                        t.codec.clear();
                                         t.device_model.clear();
                                         t.transport_mode.clear();
                                         t.camera_caps = None;
@@ -692,7 +712,20 @@ impl ReceiverEngine {
         telemetry.write().replay_status = "Exporting clip...".to_string();
 
         std::thread::spawn(move || {
-            let res = rb.lock().export_clip_mp4(&dir, fps);
+            // Snapshot under lock, release immediately, then run blocking ffmpeg export lock-free.
+            let snapshot = rb.lock().snapshot_with_audio();
+            let res = match snapshot {
+                Some((codec, _cfg, raw_video, raw_audio)) => {
+                    match export_snapshot_to_mp4(codec, fps, &raw_video, &raw_audio, &dir) {
+                        Ok(path) => {
+                            rb.lock().record_clip_saved();
+                            Ok(path)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err(livora_record::RecordError::EmptyReplay),
+            };
             let msg = match res {
                 Ok(path) => format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()),
                 Err(e) => format!("Error: {e}"),

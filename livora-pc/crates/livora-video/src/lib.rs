@@ -116,6 +116,7 @@ pub struct FfmpegNv12Decoder {
     reader_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
     codec_config: Option<Vec<u8>>,
+    initial_keyframe: Option<Vec<u8>>,
     saw_first_frame: Arc<AtomicBool>,
     fallback_attempted: bool,
     on_frame: FrameCallback,
@@ -151,6 +152,7 @@ impl FfmpegNv12Decoder {
             reader_thread: None,
             stderr_thread: None,
             codec_config: None,
+            initial_keyframe: None,
             saw_first_frame: Arc::new(AtomicBool::new(false)),
             fallback_attempted: !prefer_hw,
             on_frame,
@@ -169,7 +171,9 @@ impl FfmpegNv12Decoder {
     }
 
     pub fn push_frame(&mut self, data: &[u8], pts_us: u64, is_keyframe: bool) -> Result<(), VideoError> {
-        // If D3D11VA exited before producing a single frame, transparently retry on SW.
+        let mut wrote_config_on_fallback = false;
+        // If D3D11VA exited before producing a single frame, transparently retry on SW
+        // and replay both SPS/PPS and cached initial IDR so video starts cleanly.
         if !self.saw_first_frame.load(Ordering::Relaxed)
             && !self.fallback_attempted
             && self.process_exited()
@@ -181,10 +185,20 @@ impl FfmpegNv12Decoder {
             self.spawn_process(DecoderBackend::Software)?;
             if let Some(cfg) = self.codec_config.clone() {
                 let _ = self.write_bytes(&cfg);
+                wrote_config_on_fallback = true;
+            }
+            if !is_keyframe {
+                if let Some(kf) = self.initial_keyframe.clone() {
+                    let _ = self.write_bytes(&kf);
+                }
             }
         }
 
-        if is_keyframe {
+        if is_keyframe && !self.saw_first_frame.load(Ordering::Relaxed) {
+            self.initial_keyframe = Some(data.to_vec());
+        }
+
+        if is_keyframe && !wrote_config_on_fallback {
             if let Some(cfg) = self.codec_config.clone() {
                 // Only prepend config if keyframe doesn't already start with SPS/VPS.
                 if !starts_with_param_set(self.codec, data) {

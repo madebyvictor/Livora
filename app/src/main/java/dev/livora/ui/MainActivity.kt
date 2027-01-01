@@ -117,11 +117,13 @@ class MainActivity : ComponentActivity() {
                 val autoPort = pendingUsbAutoLaunch
                 val readyProfile = mainUiState.deviceProfile
                 LaunchedEffect(autoPort, readyProfile, showStreaming) {
-                    if (autoPort != null && readyProfile != null && !showStreaming) {
+                    if (autoPort != null && readyProfile != null) {
                         pendingUsbAutoLaunch = null
-                        streamViewModel.prepareUsbAutoLaunch(autoPort, readyProfile)
-                        val captureIntent = streamViewModel.buildProjectionIntent(this@MainActivity)
-                        projectionLauncher.launch(captureIntent)
+                        if (!showStreaming) {
+                            streamViewModel.prepareUsbAutoLaunch(autoPort, readyProfile)
+                            val captureIntent = streamViewModel.buildProjectionIntent(this@MainActivity)
+                            projectionLauncher.launch(captureIntent)
+                        }
                     }
                 }
 

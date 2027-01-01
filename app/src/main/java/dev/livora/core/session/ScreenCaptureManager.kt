@@ -28,31 +28,27 @@ class ScreenCaptureManager(private val context: Context) {
 
     private var virtualDisplay: VirtualDisplay? = null
     private var mediaProjection: MediaProjection? = null
+    private var currentDpi: Int = context.resources.displayMetrics.densityDpi
 
     /**
      * Start screen capture.
-     *
-     * @param projection Granted [MediaProjection] from the permission result callback.
-     * @param outputSurface The compositor's screen input surface — [GpuCompositor.screenInputSurface].
-     * @param width Output width in pixels.
-     * @param height Output height in pixels.
-     * @param dpi Screen density in dpi.
      */
     fun start(
         projection: MediaProjection,
         outputSurface: Surface,
         width: Int,
         height: Int,
-        dpi: Int = context.resources.displayMetrics.densityDpi
+        dpi: Int = context.resources.displayMetrics.densityDpi,
+        onExternalStop: (() -> Unit)? = null
     ) {
         mediaProjection = projection
+        currentDpi = dpi
 
-        // Register a callback so we're notified if the projection is revoked
-        // (e.g. user dismisses the notification, or another app steals projection)
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 Log.w(TAG, "[WARN] MediaProjection stopped externally")
                 stop()
+                onExternalStop?.invoke()
             }
         }, null)
 
@@ -71,6 +67,22 @@ class ScreenCaptureManager(private val context: Context) {
             null
         )
         Log.i(TAG, "[INFO] Screen capture started (${width}x${height} @ ${dpi}dpi)")
+    }
+
+    /**
+     * Live resize of VirtualDisplay + output Surface during phone rotation (portrait <-> landscape).
+     * Reuses the active MediaProjection token with zero user re-prompt.
+     */
+    fun resize(width: Int, height: Int, newSurface: Surface, dpi: Int = currentDpi) {
+        val vd = virtualDisplay ?: return
+        currentDpi = dpi
+        runCatching {
+            vd.surface = newSurface
+            vd.resize(width, height, dpi)
+            Log.i(TAG, "[INFO] VirtualDisplay resized live to ${width}x${height} @ ${dpi}dpi")
+        }.onFailure { e ->
+            Log.w(TAG, "[WARN] VirtualDisplay resize failed: ${e.message}")
+        }
     }
 
     fun stop() {

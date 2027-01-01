@@ -1,10 +1,16 @@
 package dev.livora.core.session
 
 import android.content.Context
+import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Display
+import android.view.Surface
+import android.view.WindowManager
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import dev.livora.core.network.ConnectivityMonitor
@@ -68,12 +74,45 @@ class StreamSession(
     private val muxDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val muxScope = CoroutineScope(muxDispatcher + SupervisorJob())
 
-    private val compositor = OpenGLCompositorImpl()
-    private val encoder = MediaCodecVideoEncoder()
+    private var compositor = OpenGLCompositorImpl()
+    private var encoder = MediaCodecVideoEncoder()
     private val mp4Muxer: LocalMp4Muxer? =
         if (config.enableLocalRecording) LocalMp4Muxer() else null
     private val audioEncoder = MediaCodecAudioEncoder()
     private val audioMixer = AudioMixer()
+
+    @Volatile private var lastCodecConfig: ByteArray? = null
+    @Volatile private var currentWidth: Int = config.width
+    @Volatile private var currentHeight: Int = config.height
+    @Volatile private var tornDown: Boolean = false
+    @Volatile private var resizing: Boolean = false
+    private var lastDisplayPortrait: Boolean = config.height >= config.width
+    private val displayManager: DisplayManager? =
+        context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+    private var rotationPendingRunnable: Runnable? = null
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY || tornDown || activeCaptureMode != CaptureMode.SCREEN) return
+            val portrait = isDisplayPortrait()
+            if (portrait == lastDisplayPortrait) return
+            // Debounce rotation animation jitter so we reconfigure once per real orientation flip.
+            val h = glHandler ?: return
+            rotationPendingRunnable?.let { h.removeCallbacks(it) }
+            val r = Runnable {
+                if (!tornDown && activeCaptureMode == CaptureMode.SCREEN) {
+                    val nowPortrait = isDisplayPortrait()
+                    if (nowPortrait != lastDisplayPortrait) {
+                        lastDisplayPortrait = nowPortrait
+                        handleOrientationChange(nowPortrait)
+                    }
+                }
+            }
+            rotationPendingRunnable = r
+            h.postDelayed(r, 300L)
+        }
+    }
 
     private val isLanMode: Boolean = destination is StreamDestination.TcpLanEndpoint
     private val rtmpMuxer: RtmpStreamMuxer? =
@@ -102,7 +141,14 @@ class StreamSession(
             // Also mix into AAC encoder for RTMP and/or local MP4 recording.
             if (!isLanMode || mp4Muxer != null) {
                 when (trackId) {
-                    AudioTrackId.GAME -> audioMixer.submitGameStereoPcm(pcmData)
+                    AudioTrackId.GAME -> {
+                        if (config.enableMicAudio) {
+                            audioMixer.submitGameStereoPcm(pcmData)
+                        } else {
+                            // Mic disabled: forward game PCM directly so RTMP/MP4 keep game audio.
+                            audioEncoder.encodePcm(pcmData)
+                        }
+                    }
                     AudioTrackId.MIC -> {
                         val mixed = audioMixer.mixWithMic(pcmData, channels)
                         if (mixed.isNotEmpty()) {
@@ -213,68 +259,23 @@ class StreamSession(
             cameraCaptureManager.start(compositor.screenInputSurface(), preferFront = true)
         } else {
             activeCaptureMode = CaptureMode.SCREEN
+            lastDisplayPortrait = isDisplayPortrait()
             screenCaptureManager.start(
                 projection = projection,
                 outputSurface = compositor.screenInputSurface(),
-                width = config.width,
-                height = config.height
+                width = currentWidth,
+                height = currentHeight,
+                onExternalStop = {
+                    if (!tornDown) {
+                        stateMachine.stopByUser()
+                    }
+                }
             )
+            displayManager?.registerDisplayListener(displayListener, glHandler)
         }
 
         // 4. Wire encoder output to muxers + replay buffer (strict FIFO order via muxScope)
-        encoder.setOutputListener(object : EncoderOutputListener {
-            override fun onCodecConfig(data: ByteArray, presentationTimeUs: Long) {
-                muxScope.launch {
-                    runCatching { tcpLanMuxer?.writeVideoConfig(data, presentationTimeUs) }
-                }
-            }
-
-            override fun onEncodedFrame(data: ByteArray, presentationTimeUs: Long, isKeyFrame: Boolean) {
-                val frame = ReplayBuffer.EncodedFrame(data, presentationTimeUs, isKeyFrame)
-
-                when (stateMachine.state.value) {
-                    is StreamState.Live, is StreamState.Degraded -> {
-                        muxScope.launch {
-                            if (isLanMode) {
-                                runCatching {
-                                    tcpLanMuxer?.writeVideo(data, presentationTimeUs, isKeyFrame)
-                                }.onFailure { e ->
-                                    Log.w(TAG, "[WARN] LVR1 write failed: ${e.message}")
-                                    stateMachine.onNetworkLost()
-                                }
-                            } else {
-                                runCatching {
-                                    rtmpMuxer?.writeVideo(data, presentationTimeUs, isKeyFrame)
-                                }.onFailure { e ->
-                                    Log.w(TAG, "[WARN] RTMP write failed: ${e.message}")
-                                    stateMachine.onNetworkLost()
-                                }
-                            }
-                        }
-                        replayBuffer.push(frame)
-                        if (mp4Muxer != null) {
-                            muxScope.launch {
-                                runCatching { mp4Muxer.writeVideo(data, presentationTimeUs, isKeyFrame) }
-                            }
-                        }
-                    }
-                    is StreamState.Reconnecting -> {
-                        replayBuffer.push(frame)
-                    }
-                    else -> {}
-                }
-            }
-
-            override fun onEndOfStream() {
-                Log.i(TAG, "[INFO] Encoder end of stream")
-            }
-
-            override fun onEncoderError(cause: Throwable) {
-                Log.e(TAG, "[FAIL] Fatal encoder error: ${cause.message}")
-                stateMachine.onEncoderFatal()
-                teardown()
-            }
-        })
+        attachEncoderOutputListener(encoder)
 
         // 5. Start encoder and begin GL frame-paced render loop into encoder Surface
         encoder.start()
@@ -345,6 +346,11 @@ class StreamSession(
                 controlListener = object : TcpLanControlListener {
                     override fun onConnected() {
                         stateMachine.onConnected()
+                        lastCodecConfig?.let { cfg ->
+                            muxScope.launch {
+                                runCatching { tcpLanMuxer?.writeVideoConfig(cfg, 0L) }
+                            }
+                        }
                         encoder.requestKeyFrame()
                     }
                     override fun onDisconnected(reason: String) {
@@ -462,6 +468,7 @@ class StreamSession(
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "[WARN] Reconnect attempt failed: ${e.message}")
+                stateMachine.onNetworkLost()
             }
         }
     }
@@ -537,10 +544,185 @@ class StreamSession(
         stateMachine.onDegraded("network degraded")
     }
 
-    private fun teardown() {
-        Log.i(TAG, "[INFO] Session teardown")
+    private fun isDisplayPortrait(): Boolean {
+        return try {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                wm.defaultDisplay.rotation
+            } else {
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.rotation
+            }
+            rotation == Surface.ROTATION_0 || rotation == Surface.ROTATION_180
+        } catch (_: Exception) {
+            context.resources.displayMetrics.heightPixels >= context.resources.displayMetrics.widthPixels
+        }
+    }
+
+    private fun readRealDisplaySize(): Pair<Int, Int> {
+        return try {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val b = wm.currentWindowMetrics.bounds
+                b.width() to b.height()
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealMetrics(dm)
+                dm.widthPixels to dm.heightPixels
+            }
+        } catch (_: Exception) {
+            val dm = context.resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
+        }
+    }
+
+    private fun attachEncoderOutputListener(targetEncoder: MediaCodecVideoEncoder) {
+        targetEncoder.setOutputListener(object : EncoderOutputListener {
+            override fun onCodecConfig(data: ByteArray, presentationTimeUs: Long) {
+                lastCodecConfig = data.copyOf()
+                muxScope.launch {
+                    runCatching { tcpLanMuxer?.writeVideoConfig(data, presentationTimeUs) }
+                }
+            }
+
+            override fun onEncodedFrame(data: ByteArray, presentationTimeUs: Long, isKeyFrame: Boolean) {
+                if (resizing) return
+                val frame = ReplayBuffer.EncodedFrame(data, presentationTimeUs, isKeyFrame)
+
+                when (stateMachine.state.value) {
+                    is StreamState.Live, is StreamState.Degraded -> {
+                        muxScope.launch {
+                            if (isLanMode) {
+                                runCatching {
+                                    tcpLanMuxer?.writeVideo(data, presentationTimeUs, isKeyFrame)
+                                }.onFailure { e ->
+                                    Log.w(TAG, "[WARN] LVR1 write failed: ${e.message}")
+                                    stateMachine.onNetworkLost()
+                                }
+                            } else {
+                                runCatching {
+                                    rtmpMuxer?.writeVideo(data, presentationTimeUs, isKeyFrame)
+                                }.onFailure { e ->
+                                    Log.w(TAG, "[WARN] RTMP write failed: ${e.message}")
+                                    stateMachine.onNetworkLost()
+                                }
+                            }
+                        }
+                        replayBuffer.push(frame)
+                        if (mp4Muxer != null) {
+                            muxScope.launch {
+                                runCatching { mp4Muxer.writeVideo(data, presentationTimeUs, isKeyFrame) }
+                            }
+                        }
+                    }
+                    is StreamState.Reconnecting -> {
+                        replayBuffer.push(frame)
+                    }
+                    else -> {}
+                }
+            }
+
+            override fun onEndOfStream() {
+                Log.i(TAG, "[INFO] Encoder end of stream")
+            }
+
+            override fun onEncoderError(cause: Throwable) {
+                if (resizing) return
+                Log.e(TAG, "[FAIL] Fatal encoder error: ${cause.message}")
+                stateMachine.onEncoderFatal()
+            }
+        })
+    }
+
+    /**
+     * Seamlessly reconfigures VirtualDisplay, OpenGL ES compositor, and MediaCodec encoder
+     * when the phone rotates between portrait and landscape (e.g. launching BGMI/PUBG).
+     * Runs on `glHandler` so EGL context affinity is strictly preserved.
+     */
+    private fun handleOrientationChange(isPortrait: Boolean) {
+        if (tornDown || resizing) return
+        val (rawW, rawH) = readRealDisplaySize()
+        // Ensure rawW/rawH match the detected rotation even if metrics lag slightly.
+        val dispW = if (isPortrait) minOf(rawW, rawH) else maxOf(rawW, rawH)
+        val dispH = if (isPortrait) maxOf(rawW, rawH) else minOf(rawW, rawH)
+        val (newW, newH) = StreamSessionConfig.fitDisplayAspect(
+            config.width, config.height, dispW, dispH
+        )
+        if (newW == currentWidth && newH == currentHeight) return
+
+        resizing = true
         glRunning = false
         glHandler?.removeCallbacks(glRenderRunnable)
+        Log.i(TAG, "[INFO] Rotating live capture: ${currentWidth}x${currentHeight} -> ${newW}x${newH}")
+
+        try {
+            val oldEncoder = encoder
+            val oldCompositor = compositor
+            runCatching { oldEncoder.signalEndOfInput() }
+            runCatching { oldCompositor.release() }
+            runCatching { oldEncoder.release() }
+
+            val newEncoder = MediaCodecVideoEncoder()
+            newEncoder.configure(
+                EncoderConfig(
+                    codecMime = config.codecMime,
+                    encoderName = config.encoderName,
+                    width = newW,
+                    height = newH,
+                    fps = config.fps,
+                    bitrateBps = currentBitrateBps,
+                    iFrameIntervalSeconds = if (isLanMode) 1 else 2,
+                    lowLatency = config.lowLatency,
+                    useHighQualityVbr = config.useHighQualityVbr,
+                    maxBFrames = 0,
+                    preferHighProfile = true
+                )
+            )
+            attachEncoderOutputListener(newEncoder)
+
+            val newCompositor = OpenGLCompositorImpl()
+            newCompositor.initialize(newEncoder.inputSurface())
+            newCompositor.setOutputSize(newW, newH)
+
+            screenCaptureManager.resize(newW, newH, newCompositor.screenInputSurface())
+            newEncoder.start()
+
+            encoder = newEncoder
+            compositor = newCompositor
+            currentWidth = newW
+            currentHeight = newH
+            lastCodecConfig = null
+
+            // Tell PC receiver over the existing TCP socket so its decoder resizes cleanly!
+            tcpLanMuxer?.sendSessionHelloUpdate(
+                width = newW,
+                height = newH,
+                colorStandard = newEncoder.colorStandardName(),
+                colorRange = newEncoder.colorRangeName()
+            )
+            newEncoder.requestKeyFrame()
+            Log.i(TAG, "[PASS] Live rotation complete: ${newW}x${newH}")
+        } catch (t: Throwable) {
+            Log.e(TAG, "[FAIL] Live rotation failed: ${t.message}", t)
+            stateMachine.onEncoderFatal()
+        } finally {
+            resizing = false
+            if (!tornDown) {
+                glRunning = true
+                glHandler?.post(glRenderRunnable)
+            }
+        }
+    }
+
+    private fun teardown() {
+        if (tornDown) return
+        tornDown = true
+        Log.i(TAG, "[INFO] Session teardown")
+        glRunning = false
+        rotationPendingRunnable?.let { glHandler?.removeCallbacks(it) }
+        glHandler?.removeCallbacks(glRenderRunnable)
+        runCatching { displayManager?.unregisterDisplayListener(displayListener) }
         thermalGovernor.stop()
         connectivityMonitor.stop()
         gameAudioCapture.stop()

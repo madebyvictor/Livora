@@ -55,11 +55,11 @@ class MediaCodecVideoEncoder : VideoEncoder {
      * the optional profile override, fall back cleanly to default profile with low latency.
      */
     private fun configureCodecWithFallback(config: EncoderConfig, preferredFormat: MediaFormat): MediaCodec {
-        val candidates = if (config.preferHighProfile) {
-            listOf(preferredFormat, buildMediaFormat(config, includeProfile = false))
-        } else {
-            listOf(preferredFormat)
+        val candidates = mutableListOf(preferredFormat)
+        if (config.preferHighProfile) {
+            candidates.add(buildMediaFormat(config, includeProfile = false, safeBaseline = false))
         }
+        candidates.add(buildMediaFormat(config, includeProfile = false, safeBaseline = true))
         var lastError: Exception? = null
         for ((idx, fmt) in candidates.withIndex()) {
             val mc = MediaCodec.createByCodecName(config.encoderName)
@@ -202,7 +202,9 @@ class MediaCodecVideoEncoder : VideoEncoder {
         val isKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
         val data = extractBuffer(codec, index, info)
         codec.releaseOutputBuffer(index, false)
-        listener?.onEncodedFrame(data, info.presentationTimeUs, isKey)
+        if (data.isNotEmpty()) {
+            listener?.onEncodedFrame(data, info.presentationTimeUs, isKey)
+        }
     }
 
     private fun extractBuffer(
@@ -210,7 +212,7 @@ class MediaCodecVideoEncoder : VideoEncoder {
         index: Int,
         info: MediaCodec.BufferInfo
     ): ByteArray {
-        val buffer: ByteBuffer = codec.getOutputBuffer(index)!!
+        val buffer: ByteBuffer = codec.getOutputBuffer(index) ?: return ByteArray(0)
         buffer.position(info.offset)
         buffer.limit(info.offset + info.size)
         val data = ByteArray(info.size)
@@ -218,7 +220,11 @@ class MediaCodecVideoEncoder : VideoEncoder {
         return data
     }
 
-    private fun buildMediaFormat(config: EncoderConfig, includeProfile: Boolean = config.preferHighProfile): MediaFormat {
+    private fun buildMediaFormat(
+        config: EncoderConfig,
+        includeProfile: Boolean = config.preferHighProfile,
+        safeBaseline: Boolean = false
+    ): MediaFormat {
         return MediaFormat.createVideoFormat(config.codecMime, config.width, config.height).apply {
             setInteger(MediaFormat.KEY_BIT_RATE, config.bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, config.fps)
@@ -229,21 +235,23 @@ class MediaCodecVideoEncoder : VideoEncoder {
             )
             setInteger(
                 MediaFormat.KEY_BITRATE_MODE,
-                if (config.useHighQualityVbr) {
+                if (config.useHighQualityVbr && !safeBaseline) {
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
                 } else {
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
                 }
             )
-            // Tag consistent BT.709 limited-range SDR so PC shader matches phone colors accurately.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-            }
-            // Eliminate B-frame reorder latency (+33-66ms saved on encoders that default to B-frames).
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                setInteger(MediaFormat.KEY_MAX_B_FRAMES, config.maxBFrames)
+            if (!safeBaseline) {
+                // Tag consistent BT.709 limited-range SDR so PC shader matches phone colors accurately.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                }
+                // Eliminate B-frame reorder latency (+33-66ms saved on encoders that default to B-frames).
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, config.maxBFrames)
+                }
             }
             if (includeProfile) {
                 if (config.codecMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)) {
@@ -252,7 +260,7 @@ class MediaCodecVideoEncoder : VideoEncoder {
                     setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
                 }
             }
-            if (config.lowLatency) {
+            if (config.lowLatency && !safeBaseline) {
                 setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
                 setInteger(MediaFormat.KEY_OPERATING_RATE, config.fps)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

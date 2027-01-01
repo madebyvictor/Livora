@@ -92,6 +92,7 @@ Requires JDK 17 + Android SDK 35.
 - [Chapter 05 — Livora 2.0 M1: Dual-Track Audio, LVR1 Transport, and Rust Windows Receiver](docs/chapter-05-livora-2-dual-audio-and-lan-transport.md)
 - [Chapter 06 — Livora 2.0 M2, M3 & M4: Camera2, Spout2, Record/Replay, Multistream & Win11 Virtual Camera](docs/chapter-06-livora-2-m2-m3-m4.md)
 - [Chapter 07 — USB Plug-and-Play Engine & End-Limit Quality Tuning](docs/chapter-07-usb-plug-and-play.md)
+- [Chapter 08 — Live Dynamic Rotation, Multi-Agent Bug Hunt & Hardening](docs/chapter-08-live-rotation-and-hardening.md)
 
 ## License
 

@@ -46,6 +46,7 @@ class CameraCaptureManager(private val context: Context) {
     private var targetSurface: Surface? = null
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
+    @Volatile private var openGeneration: Long = 0L
 
     private var activeFacing: Int = CameraCharacteristics.LENS_FACING_FRONT
     private var currentZoom: Float = 1.0f
@@ -157,6 +158,7 @@ class CameraCaptureManager(private val context: Context) {
     }
 
     fun stop() {
+        openGeneration++
         closeSessionAndDevice()
         bgThread?.quitSafely()
         bgThread = null
@@ -190,10 +192,15 @@ class CameraCaptureManager(private val context: Context) {
         }
         activeCharacteristics = runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull()
         val handler = bgHandler ?: return
+        val gen = ++openGeneration
         cameraManager.openCamera(
             id,
             object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    if (gen != openGeneration || targetSurface == null) {
+                        camera.close()
+                        return
+                    }
                     cameraDevice = camera
                     createSession(camera)
                 }

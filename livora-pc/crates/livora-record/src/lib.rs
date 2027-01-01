@@ -13,10 +13,18 @@ use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static UNIQUE_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_stamp() -> String {
+    let seq = UNIQUE_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}_{}_{}", std::process::id(), unix_secs_now(), seq)
+}
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -161,6 +169,7 @@ impl Default for RecordingAudioMixer {
 /// Avoids Windows named-pipe FFI and prevents stdin pipe deadlocks against video.
 struct LivePcmSink {
     port: u16,
+    stop_flag: Arc<AtomicBool>,
     tx: Option<mpsc::SyncSender<Vec<u8>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -168,18 +177,35 @@ struct LivePcmSink {
 impl LivePcmSink {
     fn start() -> Result<Self, RecordError> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop_flag);
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_CAP);
 
         let thread = std::thread::Builder::new()
             .name(format!("livora-pcm-sink-{port}"))
             .spawn(move || {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let _ = stream.set_nodelay(true);
-                    while let Ok(chunk) = rx.recv() {
-                        if stream.write_all(&chunk).is_err() {
-                            break;
+                let mut stream = loop {
+                    if stop_thread.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
                         }
+                        Err(_) => return,
+                    }
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                while let Ok(chunk) = rx.recv() {
+                    if stop_thread.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if stream.write_all(&chunk).is_err() {
+                        break;
                     }
                 }
             })
@@ -187,6 +213,7 @@ impl LivePcmSink {
 
         Ok(Self {
             port,
+            stop_flag,
             tx: Some(tx),
             thread,
         })
@@ -203,6 +230,7 @@ impl LivePcmSink {
     }
 
     fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
         self.tx.take();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -355,25 +383,17 @@ impl EncodedReplayBuffer {
         Some((self.codec, self.config_nal.clone(), raw_video, raw_audio))
     }
 
+    pub fn record_clip_saved(&mut self) {
+        self.clips_saved += 1;
+    }
+
     /// Remux the buffered keyframe-aligned Annex-B video (0% video re-encode) +
     /// optional mixed Game/Mic audio (AAC-LC 192 kbps) to a playable MP4.
     pub fn export_clip_mp4(&mut self, output_dir: &Path, fps: u32) -> Result<PathBuf, RecordError> {
         let (codec, _cfg, raw_video, raw_audio) =
             self.snapshot_with_audio().ok_or(RecordError::EmptyReplay)?;
-        std::fs::create_dir_all(output_dir)?;
-        let out_path = output_dir.join(format!("livora_replay_{}.mp4", unix_secs_now()));
-        let audio_opt = if raw_audio.is_empty() {
-            None
-        } else {
-            Some(raw_audio.as_slice())
-        };
-        remux_annexb_to_mp4(codec, fps.max(1), &raw_video, audio_opt, &out_path)?;
+        let out_path = export_snapshot_to_mp4(codec, fps, &raw_video, &raw_audio, output_dir)?;
         self.clips_saved += 1;
-        info!(
-            "[INFO] Saved instant replay clip ({}): {}",
-            if audio_opt.is_some() { "video+audio" } else { "video-only" },
-            out_path.display()
-        );
         Ok(out_path)
     }
 }
@@ -427,7 +447,7 @@ impl Mp4Recorder {
             return Err(RecordError::AlreadyRunning);
         }
         std::fs::create_dir_all(output_dir)?;
-        let out_path = output_dir.join(format!("livora_record_{}.mp4", unix_secs_now()));
+        let out_path = output_dir.join(format!("livora_record_{}.mp4", unique_stamp()));
 
         let audio_sink = if include_audio {
             Some(LivePcmSink::start()?)
@@ -548,13 +568,25 @@ impl Drop for Mp4Recorder {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StreamTarget {
     pub id: u64,
     pub name: String,
     pub url: String,
     pub stream_key: String,
     pub enabled: bool,
+}
+
+impl std::fmt::Debug for StreamTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamTarget")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("stream_key", &if self.stream_key.is_empty() { "" } else { "[REDACTED]" })
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 impl StreamTarget {
@@ -738,16 +770,30 @@ impl MultistreamEngine {
             return;
         }
         let mut statuses = self.statuses.lock();
-        for t in &mut self.targets {
+        let mut dead_indices = Vec::new();
+        for (idx, t) in self.targets.iter_mut().enumerate() {
             if t.stdin.write_all(data).is_ok() {
                 t.bytes_sent += data.len() as u64;
                 if let Some(st) = statuses.iter_mut().find(|s| s.id == t.id) {
                     st.bytes_sent = t.bytes_sent;
                 }
-            } else if let Some(st) = statuses.iter_mut().find(|s| s.id == t.id) {
-                st.live = false;
-                st.message = "Disconnected".to_string();
+            } else {
+                dead_indices.push(idx);
+                if let Some(st) = statuses.iter_mut().find(|s| s.id == t.id) {
+                    st.live = false;
+                    st.message = "Disconnected".to_string();
+                }
             }
+        }
+        // Reap dead targets immediately so no orphaned ffmpeg/sink threads linger.
+        for idx in dead_indices.into_iter().rev() {
+            let mut dead = self.targets.remove(idx);
+            drop(dead.stdin);
+            if let Some(mut sink) = dead.audio_sink.take() {
+                sink.stop();
+            }
+            let _ = dead.child.kill();
+            let _ = dead.child.wait();
         }
     }
 
@@ -808,6 +854,30 @@ fn unix_secs_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Export an owned replay snapshot to MP4 without holding the replay buffer lock.
+pub fn export_snapshot_to_mp4(
+    codec: VideoCodec,
+    fps: u32,
+    raw_video: &[u8],
+    raw_audio: &[u8],
+    output_dir: &Path,
+) -> Result<PathBuf, RecordError> {
+    std::fs::create_dir_all(output_dir)?;
+    let out_path = output_dir.join(format!("livora_replay_{}.mp4", unique_stamp()));
+    let audio_opt = if raw_audio.is_empty() {
+        None
+    } else {
+        Some(raw_audio)
+    };
+    remux_annexb_to_mp4(codec, fps.max(1), raw_video, audio_opt, &out_path)?;
+    info!(
+        "[INFO] Saved instant replay clip ({}): {}",
+        if audio_opt.is_some() { "video+audio" } else { "video-only" },
+        out_path.display()
+    );
+    Ok(out_path)
+}
+
 fn remux_annexb_to_mp4(
     codec: VideoCodec,
     fps: u32,
@@ -816,7 +886,7 @@ fn remux_annexb_to_mp4(
     out_path: &Path,
 ) -> Result<(), RecordError> {
     let temp_pcm_path = if let Some(pcm) = raw_pcm_s16le {
-        let p = std::env::temp_dir().join(format!("livora_replay_audio_{}.pcm", unix_secs_now()));
+        let p = std::env::temp_dir().join(format!("livora_replay_audio_{}.pcm", unique_stamp()));
         std::fs::write(&p, pcm)?;
         Some(p)
     } else {

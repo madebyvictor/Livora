@@ -1,5 +1,6 @@
 package dev.livora.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -85,9 +86,11 @@ fun StreamConfigScreen(
 ) {
     var rtmpUrl by remember { mutableStateOf("rtmp://a.rtmp.youtube.com/live2") }
     var streamKey by remember { mutableStateOf("") }
-    var keyEntered by remember { mutableStateOf(hasStreamKey) }
+    var keyEntered by remember(hasStreamKey) { mutableStateOf(hasStreamKey) }
     var hostInput by remember(pcHost) { mutableStateOf(pcHost) }
-    var portInput by remember(pcPort) { mutableStateOf(pcPort.toString()) }
+    var portInput by remember { mutableStateOf(pcPort.toString()) }
+
+    BackHandler { onBack() }
 
     val canGoLive = selectedPreset != null && when (targetMode) {
         StreamTargetMode.PC_USB -> true

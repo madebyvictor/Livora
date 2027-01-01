@@ -45,7 +45,6 @@ class ReplayBuffer(
             if (currentSizeBytes + frame.data.size > maxSizeBytes || oldestAgeMs > maxDurationMs) {
                 val evicted = frames.removeFirst()
                 currentSizeBytes -= evicted.data.size
-                Log.i(TAG, "[INFO] Buffer evicted frame (age=${oldestAgeMs}ms, size=${evicted.data.size}B)")
             } else {
                 break
             }
