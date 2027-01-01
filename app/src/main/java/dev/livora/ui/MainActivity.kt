@@ -1,8 +1,12 @@
 package dev.livora.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -88,6 +92,25 @@ class MainActivity : ComponentActivity() {
                 val coroutineScope = rememberCoroutineScope()
                 var showConfig by remember { mutableStateOf(false) }
                 var showStreaming by remember { mutableStateOf(false) }
+
+                val permissionLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestMultiplePermissions()
+                ) { /* User choice honored; audio/camera capture checks grants dynamically. */ }
+
+                LaunchedEffect(Unit) {
+                    val missing = mutableListOf<String>()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        missing += Manifest.permission.POST_NOTIFICATIONS
+                    }
+                    if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                        missing += Manifest.permission.RECORD_AUDIO
+                    }
+                    if (missing.isNotEmpty()) {
+                        permissionLauncher.launch(missing.toTypedArray())
+                    }
+                }
 
                 // MediaProjection permission launcher (awaits FGS startForeground for Android 14/15!)
                 val projectionLauncher = rememberLauncherForActivityResult(
@@ -184,10 +207,19 @@ class MainActivity : ComponentActivity() {
                                     onGoLive = {
                                         val profile = mainUiState.deviceProfile ?: return@StreamConfigScreen
                                         if (streamUiState.captureMode == dev.livora.core.session.CaptureMode.CAMERA) {
-                                            startForegroundService(StreamingForegroundService.startIntent(this@MainActivity))
-                                            streamViewModel.startCameraSession(profile, this@MainActivity)
-                                            showConfig = false
-                                            showStreaming = true
+                                            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                                                permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
+                                                return@StreamConfigScreen
+                                            }
+                                            startForegroundService(StreamingForegroundService.startIntent(this@MainActivity, isCameraMode = true))
+                                            coroutineScope.launch {
+                                                withTimeoutOrNull(3000L) {
+                                                    StreamingForegroundService.isForegroundReady.first { it }
+                                                }
+                                                streamViewModel.startCameraSession(profile, this@MainActivity)
+                                                showConfig = false
+                                                showStreaming = true
+                                            }
                                         } else {
                                             val intent = streamViewModel.buildProjectionIntent(this@MainActivity)
                                             projectionLauncher.launch(intent)

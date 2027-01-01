@@ -70,15 +70,20 @@ class StreamingForegroundService : LifecycleService() {
 
         when (intent?.action) {
             ACTION_START -> {
-                Log.i(TAG, "[INFO] Service START -- acquiring wake lock and foreground")
+                val isCameraMode = intent.getBooleanExtra(EXTRA_CAMERA_MODE, false)
+                Log.i(TAG, "[INFO] Service START (camera=$isCameraMode) -- acquiring wake lock and foreground")
                 val notif = buildNotification("Connecting...")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    var type = if (isCameraMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    } else {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    }
                     val hasMic = ContextCompat.checkSelfPermission(
                         this,
                         Manifest.permission.RECORD_AUDIO
                     ) == PackageManager.PERMISSION_GRANTED
-                    if (hasMic) {
+                    if (hasMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                     }
                     startForeground(NOTIFICATION_ID, notif, type)
@@ -188,14 +193,17 @@ class StreamingForegroundService : LifecycleService() {
         const val ACTION_UPDATE_STATUS = "dev.livora.action.UPDATE_STATUS"
         const val ACTION_STOP = "dev.livora.action.STOP_STREAM"
         const val EXTRA_STATUS = "status"
+        const val EXTRA_CAMERA_MODE = "camera_mode"
 
         private val _isForegroundReady = MutableStateFlow(false)
-        /** True once `startForeground(..., MEDIA_PROJECTION)` has completed (Android 14/15 requirement). */
+        /** True once `startForeground(...)` has completed (Android 14/15 requirement). */
         val isForegroundReady: StateFlow<Boolean> = _isForegroundReady.asStateFlow()
 
-        fun startIntent(context: Context): Intent =
-            Intent(context, StreamingForegroundService::class.java)
-                .apply { action = ACTION_START }
+        fun startIntent(context: Context, isCameraMode: Boolean = false): Intent =
+            Intent(context, StreamingForegroundService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_CAMERA_MODE, isCameraMode)
+            }
 
         fun stopIntent(context: Context): Intent =
             Intent(context, StreamingForegroundService::class.java)

@@ -811,6 +811,10 @@ impl eframe::App for LivoraDesktopApp {
                                         snap.audio_game_buf_ms, snap.audio_mic_buf_ms
                                     ));
                                     ui.label(format!(
+                                        "COLOR : {} ({})",
+                                        snap.color_standard, snap.color_range
+                                    ));
+                                    ui.label(format!(
                                         "REC   : {} | RPLY: {:.1}s",
                                         if snap.is_recording { "ON" } else { "OFF" },
                                         snap.replay_buffered_secs
