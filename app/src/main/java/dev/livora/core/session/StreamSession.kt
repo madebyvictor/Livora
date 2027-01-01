@@ -185,7 +185,7 @@ class StreamSession(
 
     private val powerManager =
         context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-    private val thermalGovernor = ThermalGovernor(powerManager, this)
+    private val thermalGovernor = ThermalGovernor(powerManager, this, config.thermalMode)
 
     // Dedicated thread-affine EGL/GLES render thread driving compositor.renderFrame().
     private var glThread: HandlerThread? = null
@@ -593,9 +593,13 @@ class StreamSession(
         when (step) {
             DegradationStep.OVERLAYS_REDUCED -> {}
             DegradationStep.BITRATE_REDUCED -> {
-                val reduced = (currentBitrateBps * ThermalGovernor.BITRATE_REDUCTION_FACTOR).roundToInt()
-                encoder.requestBitrateChange(reduced)
-                stateMachine.onDegraded("bitrate reduced to ${reduced / 1000}kbps")
+                val factor = ThermalGovernor.bitrateFactorFor(config.thermalMode)
+                if (factor < 1.0f) {
+                    val reduced = (currentBitrateBps * factor).roundToInt()
+                    currentBitrateBps = reduced
+                    encoder.requestBitrateChange(reduced)
+                    stateMachine.onDegraded("bitrate reduced to ${reduced / 1000}kbps")
+                }
             }
             DegradationStep.FPS_CAPPED_30 -> {
                 stateMachine.onDegraded("fps capped at 30")

@@ -18,6 +18,8 @@ import dev.livora.core.session.StreamPreset
 import dev.livora.core.session.StreamSession
 import dev.livora.core.session.StreamSessionConfig
 import dev.livora.core.session.StreamTargetMode
+import dev.livora.core.session.ThermalMode
+import dev.livora.core.session.VideoCodecChoice
 import dev.livora.data.prefs.StreamKeyStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,6 +47,14 @@ data class StreamUiState(
     val enableMicAudio: Boolean = true,
     val hasStreamKey: Boolean = false,
     val rtmpUrl: String = "rtmp://a.rtmp.youtube.com/live2",
+
+    // Phase 4A user-unlocked performance controls (real hardware-probed values)
+    val codecChoice: VideoCodecChoice = VideoCodecChoice.H264,
+    val hevcSupported: Boolean = false,
+    val selectedFps: Int = 60,
+    val maxDisplayFps: Int = 60,
+    val customBitrateMbps: Int = 45,
+    val thermalMode: ThermalMode = ThermalMode.BALANCED,
 
     // Live session stats (real values only -- no mocks)
     val streamState: StreamState = StreamState.Idle,
@@ -87,10 +97,18 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     init {
-        // Load EncryptedSharedPreferences off the main thread to avoid Keystore ANRs on startup.
+        // Load EncryptedSharedPreferences & hardware codec/display probes off the main thread.
         viewModelScope.launch(Dispatchers.IO) {
             val savedKey = runCatching { streamKeyStore.hasStreamKey }.getOrDefault(false)
-            _uiState.update { it.copy(hasStreamKey = savedKey) }
+            val hevcOk = StreamSessionConfig.hasHardwareHevcEncoder()
+            val maxHz = StreamSessionConfig.maxDisplayRefreshRate(application)
+            _uiState.update {
+                it.copy(
+                    hasStreamKey = savedKey,
+                    hevcSupported = hevcOk,
+                    maxDisplayFps = maxHz
+                )
+            }
         }
 
         app.deviceProfileStore.profile.onEach { profile ->
@@ -115,7 +133,36 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectPreset(preset: StreamPreset) {
-        _uiState.update { it.copy(selectedPreset = preset) }
+        _uiState.update {
+            it.copy(
+                selectedPreset = preset,
+                selectedFps = preset.fps,
+                customBitrateMbps = (preset.bitrateBps / 1_000_000).coerceIn(5, 100)
+            )
+        }
+    }
+
+    fun setCodecChoice(choice: VideoCodecChoice) {
+        _uiState.update { current ->
+            val safeChoice = if (choice == VideoCodecChoice.HEVC && !current.hevcSupported) {
+                VideoCodecChoice.H264
+            } else {
+                choice
+            }
+            current.copy(codecChoice = safeChoice)
+        }
+    }
+
+    fun setSelectedFps(fps: Int) {
+        _uiState.update { it.copy(selectedFps = fps.coerceIn(30, 120)) }
+    }
+
+    fun setCustomBitrateMbps(mbps: Int) {
+        _uiState.update { it.copy(customBitrateMbps = mbps.coerceIn(5, 100)) }
+    }
+
+    fun setThermalMode(mode: ThermalMode) {
+        _uiState.update { it.copy(thermalMode = mode) }
     }
 
     fun setTargetMode(mode: StreamTargetMode) {
@@ -284,7 +331,15 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             targetMode = ui.targetMode,
             captureMode = ui.captureMode,
             enableGameAudio = ui.enableGameAudio,
-            enableMicAudio = ui.enableMicAudio
+            enableMicAudio = ui.enableMicAudio,
+            codecChoice = ui.codecChoice,
+            fpsOverride = ui.selectedFps,
+            bitrateBpsOverride = if (ui.targetMode == StreamTargetMode.PC_USB || ui.targetMode == StreamTargetMode.PC_LAN) {
+                ui.customBitrateMbps * 1_000_000
+            } else {
+                null
+            },
+            thermalMode = ui.thermalMode
         )
         // Match real phone display aspect/orientation in USB Capture Card mode (no wasted sidebars!).
         val sessionConfig = if (ui.targetMode == StreamTargetMode.PC_USB && ui.captureMode == CaptureMode.SCREEN) {

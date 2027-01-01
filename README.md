@@ -13,7 +13,8 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **Livora 2.0 M2** | Implemented | Android `CameraCaptureManager` (Camera2 facecam + live PC controls) + `livora-spout` OBS Spout2 bridge + real Game/Mic peak meters |
 | **Livora 2.0 M3** | Implemented | `livora-record`: 0% CPU `-c:v copy` MP4 recording + mixed Game/Mic AAC audio, 60s keyframe-aligned replay buffer + `Ctrl+Shift+F9` global hotkey, RTMP/RTMPS/SRT multistream fan-out |
 | **Livora 2.0 M4** | Bridge Ready | `livora-vcam` SHM bridge + real Win11 build/COM probe + companion C++17 `native/vcam-source/` project (requires MSVC + CMake + admin `regsvr32` for system DLL registration) |
-| **USB Plug-and-Play & Quality** | Implemented | `UsbAutoWatcher` (auto-detect, optional bundled APK install, auto `adb reverse`, auto `am start`), clean Capture Card view (`Tab` drawer, `H` HUD), high-bitrate VBR USB presets (up to 45 Mbps), `KEY_MAX_B_FRAMES = 0`, High profile fallback, dynamic BT.709/BT.601/BT.2020 WGSL color shader |
+| **USB Plug-and-Play & Quality** | Done (Device verified) | `UsbAutoWatcher`, Capture Card view (`Tab` drawer, `H` HUD, `F11` Fullscreen, `R` Rotate), Android 14/15 single-app capture + live portrait/landscape rotation, SPS-locked decoder, stereo `AudioSource.MIC` + BT Hands-Free warning |
+| **Phase 4A -- Unlocked Perf** | Implemented | User-unlocked `30/60/90/120` FPS, **HEVC (H.265)** toggle + HEVC SPS parser, `5–100 Mbps` USB/LAN bitrate slider & PC chips, fixed `ThermalGovernor` scale + **Max Power / Balanced / Cool** modes |
 
 ## Project Structure
 
@@ -88,6 +89,8 @@ Requires JDK 17 + Android SDK 35.
 - [Chapter 01 — Foundation](docs/chapter-01-foundation.md)
 - [Chapter 02 — Full Pipeline](docs/chapter-02-pipeline.md)
 - [Chapter 03 — Recording & Instant Clips](docs/chapter-03-clips-and-recording.md)
+- [Chapter 08 — Live Dynamic Rotation, Multi-Agent Bug Hunt & Hardening](docs/chapter-08-live-rotation-and-hardening.md)
+- [Chapter 09 — Phase 4A: Unlocked FPS, HEVC, Power/Thermal Modes & SPS Safety](docs/chapter-09-phase4a-unlocked-fps-hevc-thermal.md)
 - [Chapter 04 — AAC Audio Pipeline & Multistreaming Engine](docs/chapter-04-audio-and-multistreaming.md)
 - [Chapter 05 — Livora 2.0 M1: Dual-Track Audio, LVR1 Transport, and Rust Windows Receiver](docs/chapter-05-livora-2-dual-audio-and-lan-transport.md)
 - [Chapter 06 — Livora 2.0 M2, M3 & M4: Camera2, Spout2, Record/Replay, Multistream & Win11 Virtual Camera](docs/chapter-06-livora-2-m2-m3-m4.md)

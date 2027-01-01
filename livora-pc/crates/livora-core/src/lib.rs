@@ -19,7 +19,7 @@ use livora_record::{
 use livora_spout::{SpoutSender, SpoutStatus, DEFAULT_SENDER_NAME};
 use livora_vcam::{probe_status as probe_vcam_status, VcamStatus, VirtualCamPublisher};
 use livora_video::{
-    ffmpeg_available, parse_h264_sps_dimensions, FfmpegNv12Decoder, Nv12Frame, VideoCodec,
+    ffmpeg_available, parse_video_sps_dimensions, FfmpegNv12Decoder, Nv12Frame, VideoCodec,
 };
 use parking_lot::{Mutex, RwLock};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -521,54 +521,52 @@ impl ReceiverEngine {
                                         current_hello = Some(hello);
                                     }
                                     NetEvent::VideoConfig { data, .. } => {
-                                        // Trust actual H.264 SPS dimensions over stale SessionHello metadata
+                                        // Trust actual H.264/HEVC SPS dimensions over stale SessionHello metadata
                                         // so the preview can never be squished or stride-corrupted on rotation.
                                         if let Some(h) = current_hello.as_mut() {
                                             let codec = VideoCodec::from_mime(&h.video_mime);
-                                            if codec == VideoCodec::H264 {
-                                                if let Some((sps_w, sps_h)) =
-                                                    parse_h264_sps_dimensions(&data)
-                                                {
-                                                    let need_restart = decoder
-                                                        .as_ref()
-                                                        .is_none_or(|d| d.dimensions() != (sps_w, sps_h));
-                                                    if need_restart {
-                                                        info!(
-                                                            "[INFO] H.264 SPS reports {}x{} (hello was {}x{}); aligning decoder",
-                                                            sps_w, sps_h, h.width, h.height
-                                                        );
-                                                        h.width = sps_w;
-                                                        h.height = sps_h;
-                                                        {
-                                                            let mut t = telemetry.write();
-                                                            t.width = sps_w;
-                                                            t.height = sps_h;
-                                                        }
-                                                        decoder = None;
-                                                        {
-                                                            let mut slot = frame_slot.lock();
-                                                            slot.frame = None;
-                                                            slot.generation =
-                                                                slot.generation.wrapping_add(1);
-                                                        }
-                                                        decoder = match FfmpegNv12Decoder::start(
-                                                            codec,
-                                                            sps_w,
-                                                            sps_h,
-                                                            prefer_hw_decode,
-                                                            Arc::clone(&frame_cb),
-                                                        ) {
-                                                            Ok(d) => {
-                                                                *last_backend.write() =
-                                                                    d.backend().as_str().to_string();
-                                                                Some(d)
-                                                            }
-                                                            Err(e) => {
-                                                                warn!("[WARN] Failed to align decoder: {e}");
-                                                                None
-                                                            }
-                                                        };
+                                            if let Some((sps_w, sps_h)) =
+                                                parse_video_sps_dimensions(codec, &data)
+                                            {
+                                                let need_restart = decoder
+                                                    .as_ref()
+                                                    .is_none_or(|d| d.dimensions() != (sps_w, sps_h));
+                                                if need_restart {
+                                                    info!(
+                                                        "[INFO] {} SPS reports {}x{} (hello was {}x{}); aligning decoder",
+                                                        codec.as_str(), sps_w, sps_h, h.width, h.height
+                                                    );
+                                                    h.width = sps_w;
+                                                    h.height = sps_h;
+                                                    {
+                                                        let mut t = telemetry.write();
+                                                        t.width = sps_w;
+                                                        t.height = sps_h;
                                                     }
+                                                    decoder = None;
+                                                    {
+                                                        let mut slot = frame_slot.lock();
+                                                        slot.frame = None;
+                                                        slot.generation =
+                                                            slot.generation.wrapping_add(1);
+                                                    }
+                                                    decoder = match FfmpegNv12Decoder::start(
+                                                        codec,
+                                                        sps_w,
+                                                        sps_h,
+                                                        prefer_hw_decode,
+                                                        Arc::clone(&frame_cb),
+                                                    ) {
+                                                        Ok(d) => {
+                                                            *last_backend.write() =
+                                                                d.backend().as_str().to_string();
+                                                            Some(d)
+                                                        }
+                                                        Err(e) => {
+                                                            warn!("[WARN] Failed to align decoder: {e}");
+                                                            None
+                                                        }
+                                                    };
                                                 }
                                             }
                                         }

@@ -3,6 +3,7 @@ package dev.livora.core.thermal
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
+import dev.livora.core.session.ThermalMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,16 +56,33 @@ enum class DegradationStep {
  */
 class ThermalGovernor(
     private val powerManager: PowerManager,
-    private val listener: DegradationListener
+    private val listener: DegradationListener,
+    private val mode: ThermalMode = ThermalMode.BALANCED
 ) {
     companion object {
         private const val POLL_INTERVAL_MS = 5_000L
-        private const val HEADROOM_MODERATE = 0.65f  // walk to step 1 below this
-        private const val HEADROOM_SERIOUS = 0.40f   // walk to step 2
-        private const val HEADROOM_SEVERE = 0.20f    // walk to step 3
-        private const val HEADROOM_CRITICAL = 0.05f  // walk to step 4 (user prompt)
 
-        const val BITRATE_REDUCTION_FACTOR = 0.65f   // reduce to 65% of configured bitrate
+        // Android API 30+ `getThermalHeadroom()` scale:
+        //   0.0 = cool, ~0.8 = warm, 1.0 = throttling threshold, >1.0 = actively throttling.
+        private const val BALANCED_OVERLAY_AT = 0.90f
+        private const val BALANCED_BITRATE_AT = 0.98f
+        private const val BALANCED_CRITICAL_AT = 1.10f
+
+        private const val COOL_OVERLAY_AT = 0.80f
+        private const val COOL_BITRATE_AT = 0.90f
+        private const val COOL_FPS_CAP_AT = 1.02f
+        private const val COOL_CRITICAL_AT = 1.10f
+
+        private const val MAX_WARN_AT = 1.05f
+
+        const val BITRATE_REDUCTION_FACTOR = 0.72f
+        const val COOL_BITRATE_REDUCTION_FACTOR = 0.60f
+
+        fun bitrateFactorFor(mode: ThermalMode): Float = when (mode) {
+            ThermalMode.MAX_PERFORMANCE -> 1.0f
+            ThermalMode.BALANCED -> BITRATE_REDUCTION_FACTOR
+            ThermalMode.COOL_STREAM -> COOL_BITRATE_REDUCTION_FACTOR
+        }
     }
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -94,15 +112,28 @@ class ThermalGovernor(
 
     private fun evaluate() {
         val headroom = readHeadroom()
-        Log.i(TAG, "[INFO] Thermal headroom: $headroom")
+        Log.i(TAG, "[INFO] Thermal headroom: $headroom (mode=$mode)")
 
         val newStep = when {
-            headroom < 0f -> DegradationStep.NONE   // API not available, no action
-            headroom <= HEADROOM_CRITICAL -> DegradationStep.USER_ACTION_REQUIRED
-            headroom <= HEADROOM_SEVERE -> DegradationStep.FPS_CAPPED_30
-            headroom <= HEADROOM_SERIOUS -> DegradationStep.BITRATE_REDUCED
-            headroom <= HEADROOM_MODERATE -> DegradationStep.OVERLAYS_REDUCED
-            else -> DegradationStep.NONE
+            headroom < 0f -> DegradationStep.NONE
+            mode == ThermalMode.MAX_PERFORMANCE -> {
+                // Respect user's unlocked power choice: never throttle automatically, only warn.
+                if (headroom >= MAX_WARN_AT) DegradationStep.USER_ACTION_REQUIRED
+                else DegradationStep.NONE
+            }
+            mode == ThermalMode.COOL_STREAM -> when {
+                headroom >= COOL_CRITICAL_AT -> DegradationStep.USER_ACTION_REQUIRED
+                headroom >= COOL_FPS_CAP_AT -> DegradationStep.FPS_CAPPED_30
+                headroom >= COOL_BITRATE_AT -> DegradationStep.BITRATE_REDUCED
+                headroom >= COOL_OVERLAY_AT -> DegradationStep.OVERLAYS_REDUCED
+                else -> DegradationStep.NONE
+            }
+            else -> when { // BALANCED
+                headroom >= BALANCED_CRITICAL_AT -> DegradationStep.USER_ACTION_REQUIRED
+                headroom >= BALANCED_BITRATE_AT -> DegradationStep.BITRATE_REDUCED
+                headroom >= BALANCED_OVERLAY_AT -> DegradationStep.OVERLAYS_REDUCED
+                else -> DegradationStep.NONE
+            }
         }
 
         // Only advance the ladder downward — never auto-recover upward without
@@ -131,13 +162,14 @@ class ThermalGovernor(
 
     @Suppress("NewApi")
     private fun mapThermalStatusToHeadroom(status: Int): Float = when (status) {
-        PowerManager.THERMAL_STATUS_NONE -> 1.0f
+        // Normalized to match API 30+ `getThermalHeadroom()` (0.0 = cool, 1.0 = throttling).
+        PowerManager.THERMAL_STATUS_NONE -> 0.30f
         PowerManager.THERMAL_STATUS_LIGHT -> 0.70f
-        PowerManager.THERMAL_STATUS_MODERATE -> 0.50f
-        PowerManager.THERMAL_STATUS_SEVERE -> 0.30f
-        PowerManager.THERMAL_STATUS_CRITICAL -> 0.10f
-        PowerManager.THERMAL_STATUS_EMERGENCY -> 0.02f
-        PowerManager.THERMAL_STATUS_SHUTDOWN -> 0.0f
+        PowerManager.THERMAL_STATUS_MODERATE -> 0.85f
+        PowerManager.THERMAL_STATUS_SEVERE -> 0.98f
+        PowerManager.THERMAL_STATUS_CRITICAL -> 1.05f
+        PowerManager.THERMAL_STATUS_EMERGENCY -> 1.15f
+        PowerManager.THERMAL_STATUS_SHUTDOWN -> 1.25f
         else -> -1f
     }
 }

@@ -14,6 +14,17 @@ enum class CaptureMode {
     CAMERA
 }
 
+enum class VideoCodecChoice(val mime: String, val label: String) {
+    H264("video/avc", "H.264"),
+    HEVC("video/hevc", "HEVC / H.265")
+}
+
+enum class ThermalMode(val label: String) {
+    MAX_PERFORMANCE("Max Power"),
+    BALANCED("Balanced"),
+    COOL_STREAM("Cool")
+}
+
 /**
  * User-selected streaming configuration, validated against [DeviceProfile].
  *
@@ -42,9 +53,50 @@ data class StreamSessionConfig(
     /** Request low-latency MediaCodec settings and 1s IDR cadence for PC streaming. */
     val lowLatency: Boolean = false,
     /** Prefer VBR over CBR for sharp high-bitrate USB capture-card streaming. */
-    val useHighQualityVbr: Boolean = false
+    val useHighQualityVbr: Boolean = false,
+    /** Thermal governance mode chosen by the user. */
+    val thermalMode: ThermalMode = ThermalMode.BALANCED
 ) {
     companion object {
+        /** Check real MediaCodecList for a hardware HEVC (H.265) video encoder. */
+        fun hasHardwareHevcEncoder(): Boolean {
+            return runCatching {
+                android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS)
+                    .codecInfos
+                    .any { it.isEncoder && !it.isSoftwareOnly && it.supportsType("video/hevc") }
+            }.getOrDefault(false)
+        }
+
+        /**
+         * Resolve the best real hardware encoder name for the user's chosen codec.
+         * Falls back to the probed profile encoder if no hardware match exists.
+         */
+        fun resolveEncoder(choice: VideoCodecChoice, profile: DeviceProfile): Pair<String, String> {
+            return runCatching {
+                val infos = android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS).codecInfos
+                val hwMatch = infos.firstOrNull {
+                    it.isEncoder && !it.isSoftwareOnly && it.supportsType(choice.mime)
+                }
+                if (hwMatch != null) {
+                    choice.mime to hwMatch.name
+                } else {
+                    profile.primaryCodecMime to profile.encoderName
+                }
+            }.getOrElse {
+                profile.primaryCodecMime to profile.encoderName
+            }
+        }
+
+        /** Query real maximum refresh rate supported by the device's primary display. */
+        fun maxDisplayRefreshRate(context: android.content.Context): Int {
+            return runCatching {
+                val dm = context.applicationContext.getSystemService(android.content.Context.DISPLAY_SERVICE)
+                    as? android.hardware.display.DisplayManager
+                val display = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+                val maxHz = display?.supportedModes?.maxOfOrNull { it.refreshRate } ?: 60f
+                maxHz.toInt().coerceIn(30, 240)
+            }.getOrDefault(60)
+        }
         /**
          * High-bitrate presets tuned for USB Capture Card mode (480+ Mbps available over USB).
          * Ordered highest-quality first so auto-USB plug-and-play picks the crispest sustained tier.
@@ -216,23 +268,33 @@ data class StreamSessionConfig(
             targetMode: StreamTargetMode = StreamTargetMode.RTMP_ONLY,
             captureMode: CaptureMode = CaptureMode.SCREEN,
             enableGameAudio: Boolean = true,
-            enableMicAudio: Boolean = true
-        ) = StreamSessionConfig(
-            width = preset.width,
-            height = preset.height,
-            fps = preset.fps,
-            bitrateBps = preset.bitrateBps,
-            codecMime = profile.primaryCodecMime,
-            encoderName = profile.encoderName,
-            enableLocalRecording = enableLocalRecording,
-            localRecordingPath = localRecordingPath,
-            targetMode = targetMode,
-            captureMode = captureMode,
-            enableGameAudio = enableGameAudio,
-            enableMicAudio = enableMicAudio,
-            lowLatency = targetMode != StreamTargetMode.RTMP_ONLY,
-            useHighQualityVbr = targetMode == StreamTargetMode.PC_USB
-        )
+            enableMicAudio: Boolean = true,
+            codecChoice: VideoCodecChoice = VideoCodecChoice.H264,
+            fpsOverride: Int? = null,
+            bitrateBpsOverride: Int? = null,
+            thermalMode: ThermalMode = ThermalMode.BALANCED
+        ): StreamSessionConfig {
+            val (mime, encName) = resolveEncoder(codecChoice, profile)
+            val chosenFps = (fpsOverride ?: preset.fps).coerceIn(15, 120)
+            val chosenBitrate = (bitrateBpsOverride ?: preset.bitrateBps).coerceIn(800_000, 120_000_000)
+            return StreamSessionConfig(
+                width = preset.width,
+                height = preset.height,
+                fps = chosenFps,
+                bitrateBps = chosenBitrate,
+                codecMime = mime,
+                encoderName = encName,
+                enableLocalRecording = enableLocalRecording,
+                localRecordingPath = localRecordingPath,
+                targetMode = targetMode,
+                captureMode = captureMode,
+                enableGameAudio = enableGameAudio,
+                enableMicAudio = enableMicAudio,
+                lowLatency = targetMode != StreamTargetMode.RTMP_ONLY,
+                useHighQualityVbr = targetMode == StreamTargetMode.PC_USB,
+                thermalMode = thermalMode
+            )
+        }
     }
 }
 

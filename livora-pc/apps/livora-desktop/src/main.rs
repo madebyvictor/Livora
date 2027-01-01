@@ -568,9 +568,16 @@ impl eframe::App for LivoraDesktopApp {
                     });
 
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Bitrate:").small());
-                        for (lbl, bps) in [("15M", 15_000_000u32), ("30M", 30_000_000u32), ("45M", 45_000_000u32)] {
+                    ui.label(egui::RichText::new("Bitrate (USB / LAN):").small());
+                    ui.horizontal_wrapped(|ui| {
+                        for (lbl, bps) in [
+                            ("15M", 15_000_000u32),
+                            ("30M", 30_000_000u32),
+                            ("45M", 45_000_000u32),
+                            ("60M", 60_000_000u32),
+                            ("80M", 80_000_000u32),
+                            ("100M", 100_000_000u32),
+                        ] {
                             if ui.small_button(lbl).clicked() {
                                 self.engine.set_bitrate(bps);
                             }

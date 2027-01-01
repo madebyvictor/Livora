@@ -34,6 +34,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -52,6 +54,8 @@ import androidx.compose.ui.unit.dp
 import dev.livora.core.session.CaptureMode
 import dev.livora.core.session.StreamPreset
 import dev.livora.core.session.StreamTargetMode
+import dev.livora.core.session.ThermalMode
+import dev.livora.core.session.VideoCodecChoice
 import dev.livora.ui.theme.AccentBlue
 import dev.livora.ui.theme.BackgroundCard
 import dev.livora.ui.theme.BackgroundElevated
@@ -72,7 +76,17 @@ fun StreamConfigScreen(
     enableMicAudio: Boolean,
     hasStreamKey: Boolean,
     enableLocalRecording: Boolean,
+    codecChoice: VideoCodecChoice = VideoCodecChoice.H264,
+    hevcSupported: Boolean = false,
+    selectedFps: Int = 60,
+    maxDisplayFps: Int = 60,
+    customBitrateMbps: Int = 45,
+    thermalMode: ThermalMode = ThermalMode.BALANCED,
     onPresetSelected: (StreamPreset) -> Unit,
+    onCodecSelected: (VideoCodecChoice) -> Unit = {},
+    onFpsSelected: (Int) -> Unit = {},
+    onBitrateMbpsChanged: (Int) -> Unit = {},
+    onThermalModeSelected: (ThermalMode) -> Unit = {},
     onTargetModeSelected: (StreamTargetMode) -> Unit,
     onCaptureModeSelected: (CaptureMode) -> Unit = {},
     onPcEndpointChanged: (host: String, portText: String) -> Unit,
@@ -311,6 +325,92 @@ fun StreamConfigScreen(
                     preset = preset,
                     selected = preset == selectedPreset,
                     onSelect = { onPresetSelected(preset) }
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
+
+        // Phase 4A: User-unlocked FPS, Codec, Bitrate & Thermal Mode
+        SectionHeader(icon = Icons.Outlined.VideoSettings, label = "Codec & Unlocked FPS (Panel: ${maxDisplayFps}Hz)")
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TargetChip(
+                label = "H.264",
+                selected = codecChoice == VideoCodecChoice.H264,
+                modifier = Modifier.weight(1f),
+                onClick = { onCodecSelected(VideoCodecChoice.H264) }
+            )
+            TargetChip(
+                label = if (hevcSupported) "HEVC (Cooler)" else "HEVC (N/A)",
+                selected = codecChoice == VideoCodecChoice.HEVC,
+                modifier = Modifier.weight(1f),
+                onClick = { if (hevcSupported) onCodecSelected(VideoCodecChoice.HEVC) }
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(30, 60, 90, 120).forEach { fps ->
+                TargetChip(
+                    label = "${fps}fps",
+                    selected = selectedFps == fps,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onFpsSelected(fps) }
+                )
+            }
+        }
+
+        if (targetMode == StreamTargetMode.PC_USB || targetMode == StreamTargetMode.PC_LAN) {
+            Spacer(modifier = Modifier.height(14.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(BackgroundCard)
+                    .border(1.dp, SurfaceStroke, RoundedCornerShape(12.dp))
+                    .padding(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("USB / LAN Bitrate", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "${customBitrateMbps} Mbps",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            color = AccentBlue,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    )
+                }
+                Slider(
+                    value = customBitrateMbps.toFloat(),
+                    onValueChange = { onBitrateMbpsChanged(it.toInt()) },
+                    valueRange = 5f..100f,
+                    colors = SliderDefaults.colors(thumbColor = AccentBlue, activeTrackColor = AccentBlue)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+        SectionHeader(icon = Icons.Outlined.VideoSettings, label = "Power / Thermal Mode")
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ThermalMode.values().forEach { mode ->
+                TargetChip(
+                    label = mode.label,
+                    selected = thermalMode == mode,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onThermalModeSelected(mode) }
                 )
             }
         }

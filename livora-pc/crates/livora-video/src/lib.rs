@@ -424,8 +424,16 @@ fn starts_with_param_set(codec: VideoCodec, data: &[u8]) -> bool {
     }
 }
 
+/// Extract actual coded `(width, height)` from either H.264 or HEVC Annex-B SPS NAL units.
+pub fn parse_video_sps_dimensions(codec: VideoCodec, data: &[u8]) -> Option<(u32, u32)> {
+    match codec {
+        VideoCodec::H264 => parse_h264_sps_dimensions(data),
+        VideoCodec::Hevc => parse_hevc_sps_dimensions(data),
+    }
+}
+
 /// Extract actual coded `(width, height)` from an H.264 Annex-B SPS NAL unit.
-/// Returns `None` for HEVC, non-SPS buffers, or malformed bitstreams.
+/// Returns `None` for non-SPS buffers or malformed bitstreams.
 pub fn parse_h264_sps_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     let mut i = 0;
     while i + 4 < data.len() {
@@ -635,5 +643,109 @@ fn decode_sps_rbsp(rbsp: &[u8]) -> Option<(u32, u32)> {
         return None;
     }
     // Round down to even for NV12.
+    Some((width & !1, height & !1))
+}
+
+/// Extract actual coded `(width, height)` from an HEVC (H.265) Annex-B SPS NAL unit (type 33).
+pub fn parse_hevc_sps_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 0;
+    while i + 5 < data.len() {
+        let sc_len = if data[i..].starts_with(&[0, 0, 0, 1]) {
+            4
+        } else if data[i..].starts_with(&[0, 0, 1]) {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        let nal_start = i + sc_len;
+        if nal_start + 2 >= data.len() {
+            break;
+        }
+        let nal_type = (data[nal_start] >> 1) & 0x3F;
+        let mut nal_end = nal_start + 2;
+        while nal_end + 3 <= data.len() {
+            if data[nal_end..].starts_with(&[0, 0, 0, 1])
+                || data[nal_end..].starts_with(&[0, 0, 1])
+            {
+                break;
+            }
+            nal_end += 1;
+        }
+        if nal_end + 3 > data.len() {
+            nal_end = data.len();
+        }
+        if nal_type == 33 {
+            let rbsp = strip_emulation_prevention(&data[nal_start + 2..nal_end]);
+            if let Some(dims) = decode_hevc_sps_rbsp(&rbsp) {
+                return Some(dims);
+            }
+        }
+        i = nal_end;
+    }
+    None
+}
+
+fn decode_hevc_sps_rbsp(rbsp: &[u8]) -> Option<(u32, u32)> {
+    let mut r = BitReader::new(rbsp);
+    r.skip_bits(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_minus1 = r.read_bits(3)? as usize;
+    r.skip_bits(1)?; // sps_temporal_id_nesting_flag
+
+    // profile_tier_level(1, max_sub_layers_minus1)
+    r.skip_bits(2)?; // general_profile_space
+    r.skip_bits(1)?; // general_tier_flag
+    r.skip_bits(5)?; // general_profile_idc
+    r.skip_bits(32)?; // general_profile_compatibility_flag[32]
+    r.skip_bits(48)?; // constraint flags + reserved
+    r.skip_bits(8)?; // general_level_idc
+
+    let mut sub_layer_profile_present = [false; 8];
+    let mut sub_layer_level_present = [false; 8];
+    for i in 0..max_sub_layers_minus1.min(8) {
+        sub_layer_profile_present[i] = r.read_bit()? == 1;
+        sub_layer_level_present[i] = r.read_bit()? == 1;
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            r.skip_bits(2)?;
+        }
+    }
+    for i in 0..max_sub_layers_minus1.min(8) {
+        if sub_layer_profile_present[i] {
+            r.skip_bits(88)?;
+        }
+        if sub_layer_level_present[i] {
+            r.skip_bits(8)?;
+        }
+    }
+
+    r.read_ue()?; // sps_seq_parameter_set_id
+    let chroma_format_idc = r.read_ue()?;
+    if chroma_format_idc == 3 {
+        r.skip_bits(1)?; // separate_colour_plane_flag
+    }
+    let mut width = r.read_ue()?;
+    let mut height = r.read_ue()?;
+
+    if r.read_bit()? == 1 {
+        let conf_win_left = r.read_ue()?;
+        let conf_win_right = r.read_ue()?;
+        let conf_win_top = r.read_ue()?;
+        let conf_win_bottom = r.read_ue()?;
+        let (sub_w, sub_h) = match chroma_format_idc {
+            0 => (1u32, 1u32),
+            1 => (2u32, 2u32),
+            2 => (2u32, 1u32),
+            3 => (1u32, 1u32),
+            _ => return None,
+        };
+        width = width.checked_sub((conf_win_left + conf_win_right).checked_mul(sub_w)?)?;
+        height = height.checked_sub((conf_win_top + conf_win_bottom).checked_mul(sub_h)?)?;
+    }
+
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return None;
+    }
     Some((width & !1, height & !1))
 }
