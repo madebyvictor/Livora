@@ -170,7 +170,39 @@ pub struct StudioConfig {
     pub mic_noise_gate_db: f32,
     pub preview_enabled: bool,
     pub record_mp4: bool,
+    // Dock / Window layout state (persisted so user's custom layout sticks)
+    #[serde(default = "default_dock_height")]
+    pub dock_height: f32,
+    #[serde(default = "default_split_a")]
+    pub dock_split_a: f32,
+    #[serde(default = "default_split_b")]
+    pub dock_split_b: f32,
+    #[serde(default = "default_true")]
+    pub show_scenes_panel: bool,
+    #[serde(default = "default_true")]
+    pub show_audio_panel: bool,
+    #[serde(default = "default_true")]
+    pub show_output_panel: bool,
+    #[serde(default)]
+    pub float_scenes_panel: bool,
+    #[serde(default)]
+    pub float_audio_panel: bool,
+    #[serde(default)]
+    pub float_output_panel: bool,
     pub destinations: BTreeMap<PlatformId, SavedDestination>,
+}
+
+fn default_dock_height() -> f32 {
+    248.0
+}
+fn default_split_a() -> f32 {
+    0.31
+}
+fn default_split_b() -> f32 {
+    0.64
+}
+fn default_true() -> bool {
+    true
 }
 
 impl Default for StudioConfig {
@@ -223,6 +255,15 @@ impl Default for StudioConfig {
             mic_noise_gate_db: -48.0,
             preview_enabled: true,
             record_mp4: false,
+            dock_height: default_dock_height(),
+            dock_split_a: default_split_a(),
+            dock_split_b: default_split_b(),
+            show_scenes_panel: true,
+            show_audio_panel: true,
+            show_output_panel: true,
+            float_scenes_panel: false,
+            float_audio_panel: false,
+            float_output_panel: false,
             destinations,
         }
     }

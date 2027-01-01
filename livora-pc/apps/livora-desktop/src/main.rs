@@ -19,7 +19,7 @@ use nv12_renderer::livora_video_types::{parse_color_params, Nv12Upload};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use studio_ui::PcStudioState;
+use studio_ui::{pill_button, PcStudioState, BASALT, BASALT_HOVER, HAIRLINE, MARBLE, OBSIDIAN, ONYX, STONE, STRONG_LINE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppMode {
@@ -76,7 +76,7 @@ fn spawn_replay_hotkey_listener(flag: Arc<AtomicBool>) {
 struct LivoraDesktopApp {
     mode: AppMode,
     studio: PcStudioState,
-    engine: ReceiverEngine,
+    engine: Option<ReceiverEngine>,
     port_text: String,
     prefer_hw_decode: bool,
     auto_usb_enabled: bool,
@@ -84,6 +84,7 @@ struct LivoraDesktopApp {
     show_hud: bool,
     show_guide: bool,
     is_fullscreen: bool,
+    is_maximized: bool,
     rotation_steps: u32,
     spout_enabled: bool,
     vcam_enabled: bool,
@@ -111,49 +112,34 @@ impl LivoraDesktopApp {
         nv12_renderer::init_gpu_state(cc);
 
         let mut visuals = egui::Visuals::dark();
-        let obsidian = egui::Color32::from_rgb(0, 0, 0);
-        let onyx = egui::Color32::from_rgb(10, 10, 10);
-        let basalt = egui::Color32::from_rgb(20, 20, 20);
-        let hairline = egui::Color32::from_rgb(36, 36, 36);
-        let strong_line = egui::Color32::from_rgb(66, 66, 66);
-        let marble = egui::Color32::from_rgb(245, 243, 238);
-        let stone = egui::Color32::from_rgb(143, 139, 132);
-
-        visuals.override_text_color = Some(marble);
-        visuals.panel_fill = onyx;
-        visuals.window_fill = onyx;
-        visuals.faint_bg_color = basalt;
-        visuals.extreme_bg_color = obsidian;
-        visuals.window_stroke = egui::Stroke::new(1.0_f32, hairline);
-        visuals.selection.bg_fill = marble;
-        visuals.selection.stroke = egui::Stroke::new(1.0_f32, obsidian);
-        visuals.widgets.noninteractive.bg_fill = onyx;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, hairline);
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, stone);
-        visuals.widgets.inactive.bg_fill = basalt;
-        visuals.widgets.inactive.weak_bg_fill = basalt;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, hairline);
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, marble);
-        visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
-        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(32, 32, 32);
-        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(32, 32, 32);
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, strong_line);
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, marble);
-        visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
-        visuals.widgets.active.bg_fill = marble;
-        visuals.widgets.active.weak_bg_fill = marble;
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, marble);
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, obsidian);
-        visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+        // NOTE: Do NOT set override_text_color here -- it overrides selected button black text
+        // and creates unreadable white-on-white pills!
+        visuals.panel_fill = ONYX;
+        visuals.window_fill = ONYX;
+        visuals.faint_bg_color = BASALT;
+        visuals.extreme_bg_color = OBSIDIAN;
+        visuals.window_stroke = egui::Stroke::new(1.0_f32, HAIRLINE);
+        visuals.selection.bg_fill = MARBLE;
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, OBSIDIAN);
+        visuals.widgets.noninteractive.bg_fill = ONYX;
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, HAIRLINE);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, MARBLE);
+        visuals.widgets.inactive.bg_fill = BASALT;
+        visuals.widgets.inactive.weak_bg_fill = BASALT;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, HAIRLINE);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, MARBLE);
+        visuals.widgets.inactive.rounding = egui::Rounding::same(5.0);
+        visuals.widgets.hovered.bg_fill = BASALT_HOVER;
+        visuals.widgets.hovered.weak_bg_fill = BASALT_HOVER;
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, STRONG_LINE);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, MARBLE);
+        visuals.widgets.hovered.rounding = egui::Rounding::same(5.0);
+        visuals.widgets.active.bg_fill = MARBLE;
+        visuals.widgets.active.weak_bg_fill = MARBLE;
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, MARBLE);
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, OBSIDIAN);
+        visuals.widgets.active.rounding = egui::Rounding::same(5.0);
         cc.egui_ctx.set_visuals(visuals);
-
-        let mut engine = ReceiverEngine::new();
-        let local_ips = engine
-            .local_ips()
-            .into_iter()
-            .map(|i| (i.name, i.ip))
-            .collect();
-        engine.start(DEFAULT_PORT, true);
 
         let replay_hotkey_triggered = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
@@ -162,7 +148,9 @@ impl LivoraDesktopApp {
         Self {
             mode: AppMode::PcStudio,
             studio: PcStudioState::new(),
-            engine,
+            // Lazy-init Phone Capture ReceiverEngine only when the user switches to Phone Capture
+            // so PC Studio keeps RAM & background threads minimal during AAA games!
+            engine: None,
             port_text: DEFAULT_PORT.to_string(),
             prefer_hw_decode: true,
             auto_usb_enabled: true,
@@ -170,6 +158,7 @@ impl LivoraDesktopApp {
             show_hud: false,
             show_guide: false,
             is_fullscreen: false,
+            is_maximized: false,
             rotation_steps: 0,
             spout_enabled: false,
             vcam_enabled: false,
@@ -189,12 +178,27 @@ impl LivoraDesktopApp {
             render_frames: 0,
             render_fps: 0.0,
             render_fps_tick: Instant::now(),
-            local_ips,
+            local_ips: Vec::new(),
         }
     }
 
+    fn ensure_phone_engine(&mut self) -> &mut ReceiverEngine {
+        if self.engine.is_none() {
+            let mut eng = ReceiverEngine::new();
+            self.local_ips = eng
+                .local_ips()
+                .into_iter()
+                .map(|i| (i.name, i.ip))
+                .collect();
+            eng.start(DEFAULT_PORT, self.prefer_hw_decode);
+            self.engine = Some(eng);
+        }
+        self.engine.as_mut().unwrap()
+    }
+
     fn pull_latest_frame(&mut self) -> Option<Nv12Upload> {
-        let slot_arc = self.engine.frame_slot();
+        let eng = self.engine.as_ref()?;
+        let slot_arc = eng.frame_slot();
         let mut slot = slot_arc.lock();
         if slot.generation != self.last_generation {
             self.last_generation = slot.generation;
@@ -231,7 +235,9 @@ impl LivoraDesktopApp {
 impl eframe::App for LivoraDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.replay_hotkey_triggered.swap(false, Ordering::AcqRel) {
-            self.engine.save_replay_clip();
+            if let Some(ref eng) = self.engine {
+                eng.save_replay_clip();
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
             self.show_guide = !self.show_guide;
@@ -264,77 +270,196 @@ impl eframe::App for LivoraDesktopApp {
             }
         }
 
-        // Top unified Studio bar (pure OLED Obsidian, zero emojis, zero dots)
-        let marble = egui::Color32::from_rgb(245, 243, 238);
-        let stone = egui::Color32::from_rgb(143, 139, 132);
-        let hairline = egui::Color32::from_rgb(36, 36, 36);
-        let onyx = egui::Color32::from_rgb(10, 10, 10);
-
-        egui::TopBottomPanel::top("livora_top_bar")
-            .exact_height(38.0)
+        // Single unified frameless OLED title bar + menu bar + live stats + window controls
+        let title_bar_h = 36.0;
+        let top_resp = egui::TopBottomPanel::top("livora_top_bar")
+            .exact_height(title_bar_h)
             .frame(
                 egui::Frame::none()
-                    .fill(onyx)
-                    .stroke(egui::Stroke::new(1.0_f32, hairline))
-                    .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
+                    .fill(OBSIDIAN)
+                    .stroke(egui::Stroke::new(1.0_f32, HAIRLINE))
+                    .inner_margin(egui::Margin::symmetric(10.0, 4.0)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
+                    // Vector "The Bridge" emblem + wordmark
+                    draw_bridge_emblem(ui, 16.0, MARBLE);
                     ui.label(
                         egui::RichText::new("LIVORA")
                             .strong()
-                            .color(marble)
-                            .size(14.0),
+                            .color(MARBLE)
+                            .size(13.0),
                     );
                     ui.separator();
-                    if ui
-                        .selectable_label(self.mode == AppMode::PcStudio, "PC Studio")
-                        .clicked()
-                    {
+
+                    // Mode switcher with guaranteed high-contrast pills
+                    if pill_button(ui, "PC Studio", self.mode == AppMode::PcStudio).clicked() {
                         self.mode = AppMode::PcStudio;
                     }
-                    if ui
-                        .selectable_label(self.mode == AppMode::PhoneCapture, "Phone Capture")
-                        .clicked()
-                    {
+                    if pill_button(ui, "Phone Capture", self.mode == AppMode::PhoneCapture).clicked() {
                         self.mode = AppMode::PhoneCapture;
+                        self.ensure_phone_engine();
                     }
+
                     ui.separator();
-                    if self.mode == AppMode::PcStudio {
-                        let m = &self.studio.metrics;
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "RAM {:.1} MB  |  CPU {:.0}%  |  {}",
-                                m.process_ram_mb,
-                                m.cpu_percent,
-                                self.studio.effective_encoder_id()
-                            ))
-                            .small()
-                            .color(stone),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button(if self.show_guide { "Close Guide" } else { "Guide" })
-                            .clicked()
-                        {
+
+                    // OBS-style popup menus inside the title bar (uses empty bar space productively!)
+                    egui::menu::bar(ui, |ui| {
+                        ui.menu_button(egui::RichText::new("File").color(MARBLE).size(12.0), |ui| {
+                            if ui.button("Open Recordings Folder").clicked() {
+                                let dir = livora_capture::default_pc_recordings_dir();
+                                let _ = std::fs::create_dir_all(&dir);
+                                #[cfg(windows)]
+                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                                ui.close_menu();
+                            }
+                            if ui.button("Reload Sources").clicked() {
+                                self.studio.refresh_sources();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Exit").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                        if self.mode == AppMode::PcStudio {
+                            ui.menu_button(egui::RichText::new("Panels").color(MARBLE).size(12.0), |ui| {
+                                if ui.checkbox(&mut self.studio.config.show_scenes_panel, "Scenes & Sources").changed() {
+                                    self.studio.config.save();
+                                }
+                                if ui.checkbox(&mut self.studio.config.show_audio_panel, "Audio Mixer").changed() {
+                                    self.studio.config.save();
+                                }
+                                if ui.checkbox(&mut self.studio.config.show_output_panel, "Destinations & Output").changed() {
+                                    self.studio.config.save();
+                                }
+                                ui.checkbox(&mut self.studio.show_stats, "Stats Window");
+                                ui.separator();
+                                if ui.button("Pop Out All Panels").clicked() {
+                                    self.studio.config.float_scenes_panel = true;
+                                    self.studio.config.float_audio_panel = true;
+                                    self.studio.config.float_output_panel = true;
+                                    self.studio.config.save();
+                                    ui.close_menu();
+                                }
+                                if ui.button("Reset Dock Layout").clicked() {
+                                    self.studio.reset_layout();
+                                    ui.close_menu();
+                                }
+                            });
+                            if ui.button(egui::RichText::new("Settings").color(MARBLE).size(12.0)).clicked() {
+                                self.studio.show_settings = !self.studio.show_settings;
+                            }
+                        }
+                        if ui.button(egui::RichText::new("Guide").color(MARBLE).size(12.0)).clicked() {
                             self.show_guide = !self.show_guide;
                         }
+                    });
+
+                    // Right-aligned live stats + Game Mode + frameless window buttons
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Close (X)
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("X").color(MARBLE).size(11.5))
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::NONE)
+                                    .min_size(egui::vec2(28.0, 24.0)),
+                            )
+                            .on_hover_text("Close")
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        // Maximize / Restore
+                        let max_lbl = if self.is_maximized { "[]" } else { "[ ]" };
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new(max_lbl).color(STONE).size(10.5))
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::NONE)
+                                    .min_size(egui::vec2(28.0, 24.0)),
+                            )
+                            .on_hover_text("Maximize / Restore")
+                            .clicked()
+                        {
+                            self.is_maximized = !self.is_maximized;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+                        }
+                        // Minimize
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("_").color(STONE).size(11.5))
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::NONE)
+                                    .min_size(egui::vec2(28.0, 24.0)),
+                            )
+                            .on_hover_text("Minimize")
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+
+                        ui.separator();
+
                         if self.mode == AppMode::PcStudio {
-                            if ui
-                                .small_button(if self.studio.game_mode {
-                                    "Exit Game Mode"
-                                } else {
-                                    "Game Mode (F9)"
-                                })
-                                .clicked()
+                            if pill_button(
+                                ui,
+                                if self.studio.game_mode { "Exit Game (F9)" } else { "Game Mode (F9)" },
+                                self.studio.game_mode,
+                            )
+                            .clicked()
                             {
                                 self.studio.toggle_game_mode();
                             }
+                            let m = &self.studio.metrics;
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "RAM {:.0} MB  |  CPU {:.0}%  |  {}",
+                                    m.process_ram_mb,
+                                    m.cpu_percent,
+                                    self.studio.effective_encoder_id()
+                                ))
+                                .small()
+                                .color(STONE),
+                            );
                         }
                     });
                 });
             });
+
+        // Allow dragging the frameless window by the empty title bar area
+        let drag_resp = top_resp.response.interact(egui::Sense::click_and_drag());
+        if drag_resp.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if drag_resp.double_clicked() {
+            self.is_maximized = !self.is_maximized;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+        }
+
+        // Borderless resize handle on bottom-right corner
+        if !self.is_fullscreen && !self.is_maximized {
+            let sr = ctx.screen_rect();
+            let corner = egui::Rect::from_min_max(sr.right_bottom() - egui::vec2(14.0, 14.0), sr.right_bottom());
+            let grip_id = egui::Id::new("livora_win_resize");
+            egui::Area::new(grip_id)
+                .order(egui::Order::Foreground)
+                .fixed_pos(corner.min)
+                .show(ctx, |ui| {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::drag());
+                    ui.painter().line_segment(
+                        [r.left_bottom() + egui::vec2(4.0, -2.0), r.right_top() + egui::vec2(-2.0, 4.0)],
+                        egui::Stroke::new(1.0_f32, STONE),
+                    );
+                    if resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                    }
+                    if resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(egui::ResizeDirection::SouthEast));
+                    }
+                });
+        }
 
         if self.mode == AppMode::PcStudio {
             self.studio.render(ctx);
@@ -345,7 +470,7 @@ impl eframe::App for LivoraDesktopApp {
             let delay_ms = if self.studio.game_mode {
                 1000
             } else if self.studio.config.preview_enabled {
-                80
+                85
             } else {
                 250
             };
@@ -353,6 +478,8 @@ impl eframe::App for LivoraDesktopApp {
             return;
         }
 
+        // Lazy-ensure Phone Capture engine exists once we enter Phone Capture mode
+        self.ensure_phone_engine();
         self.render_frames += 1;
         let dt = self.render_fps_tick.elapsed().as_secs_f32();
         if dt >= 0.5 {
@@ -360,9 +487,9 @@ impl eframe::App for LivoraDesktopApp {
             self.render_frames = 0;
             self.render_fps_tick = Instant::now();
         }
-
-        let snap = self.engine.telemetry();
-        let audio = self.engine.audio_controls();
+        let snap = self.engine.as_ref().unwrap().telemetry();
+        let audio = self.engine.as_ref().unwrap().audio_controls();
+        let phone_port = self.engine.as_ref().unwrap().port();
         if let Some(ref caps) = snap.camera_caps {
             if !caps.active_facing.is_empty() && caps.active_facing != self.cam_facing {
                 self.cam_facing = caps.active_facing.clone();
@@ -407,18 +534,18 @@ impl eframe::App for LivoraDesktopApp {
                     ui.horizontal(|ui| {
                         ui.label("Port:");
                         ui.add(egui::TextEdit::singleline(&mut self.port_text).desired_width(64.0));
-                        if self.engine.is_running() {
+                        if self.engine.as_ref().unwrap().is_running() {
                             if ui.button("Restart").clicked() {
                                 if let Ok(p) = self.port_text.trim().parse::<u16>() {
-                                    self.engine.start(p, self.prefer_hw_decode);
+                                    self.engine.as_mut().unwrap().start(p, self.prefer_hw_decode);
                                 }
                             }
                             if ui.button("Stop").clicked() {
-                                self.engine.stop();
+                                self.engine.as_mut().unwrap().stop();
                             }
                         } else if ui.button("Listen").clicked() {
                             if let Ok(p) = self.port_text.trim().parse::<u16>() {
-                                self.engine.start(p, self.prefer_hw_decode);
+                                self.engine.as_mut().unwrap().start(p, self.prefer_hw_decode);
                             }
                         }
                     });
@@ -428,11 +555,11 @@ impl eframe::App for LivoraDesktopApp {
                         .checkbox(&mut self.auto_usb_enabled, "Auto Plug-and-Play USB")
                         .changed()
                     {
-                        self.engine.set_auto_usb_enabled(self.auto_usb_enabled);
+                        self.engine.as_ref().unwrap().set_auto_usb_enabled(self.auto_usb_enabled);
                     }
 
                     if ui.button("Re-run adb reverse (USB)").clicked() {
-                        self.engine.trigger_adb_reverse();
+                        self.engine.as_ref().unwrap().trigger_adb_reverse();
                     }
                     if !snap.adb_status.is_empty() {
                         ui.label(egui::RichText::new(&snap.adb_status).small());
@@ -445,12 +572,12 @@ impl eframe::App for LivoraDesktopApp {
                             for (name, ip) in &self.local_ips {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new(format!("{ip}:{}", self.engine.port()))
+                                        egui::RichText::new(format!("{ip}:{phone_port}"))
                                             .monospace()
                                             .small(),
                                     );
                                     if ui.small_button("Copy").clicked() {
-                                        ui.ctx().copy_text(format!("{ip}:{}", self.engine.port()));
+                                        ui.ctx().copy_text(format!("{ip}:{phone_port}"));
                                     }
                                 });
                                 ui.label(egui::RichText::new(name).small());
@@ -459,6 +586,8 @@ impl eframe::App for LivoraDesktopApp {
                         if ui.small_button("Refresh").clicked() {
                             self.local_ips = self
                                 .engine
+                                .as_ref()
+                                .unwrap()
                                 .local_ips()
                                 .into_iter()
                                 .map(|i| (i.name, i.ip))
@@ -542,7 +671,7 @@ impl eframe::App for LivoraDesktopApp {
                     // Spout2 & Camera Controls
                     ui.collapsing("OBS Spout2 Bridge", |ui| {
                         if ui.checkbox(&mut self.spout_enabled, "Publish 'Livora 2.0'").changed() {
-                            self.engine.set_spout_enabled(self.spout_enabled);
+                            self.engine.as_ref().unwrap().set_spout_enabled(self.spout_enabled);
                         }
                         ui.label(
                             egui::RichText::new(format!(
@@ -565,37 +694,37 @@ impl eframe::App for LivoraDesktopApp {
                                 } else {
                                     "front".to_string()
                                 };
-                                self.engine.send_control(ControlMessage::SetCameraFacing {
+                                self.engine.as_ref().unwrap().send_control(ControlMessage::SetCameraFacing {
                                     facing: self.cam_facing.clone(),
                                 });
                             }
                             if ui.button("Autofocus").clicked() {
-                                self.engine.send_control(ControlMessage::TriggerAutofocus);
+                                self.engine.as_ref().unwrap().send_control(ControlMessage::TriggerAutofocus);
                             }
                         });
                         if ui.add(egui::Slider::new(&mut self.cam_zoom, 1.0..=max_zoom).text("Zoom")).changed() {
-                            self.engine.send_control(ControlMessage::SetCameraZoom {
+                            self.engine.as_ref().unwrap().send_control(ControlMessage::SetCameraZoom {
                                 zoom_ratio: self.cam_zoom,
                             });
                         }
                         if ui.add(egui::Slider::new(&mut self.cam_ev, ev_min..=ev_max).text("EV")).changed() {
-                            self.engine.send_control(ControlMessage::SetExposureComp {
+                            self.engine.as_ref().unwrap().send_control(ControlMessage::SetExposureComp {
                                 ev_steps: self.cam_ev,
                             });
                         }
                         if ui.checkbox(&mut self.cam_torch, "Torch / Light").changed() {
-                            self.engine.send_control(ControlMessage::SetTorch {
+                            self.engine.as_ref().unwrap().send_control(ControlMessage::SetTorch {
                                 enabled: self.cam_torch,
                             });
                         }
                         ui.horizontal(|ui| {
                             if ui.small_button("Screen Mode").clicked() {
-                                self.engine.send_control(ControlMessage::SetCaptureMode {
+                                self.engine.as_ref().unwrap().send_control(ControlMessage::SetCaptureMode {
                                     mode: "screen".to_string(),
                                 });
                             }
                             if ui.small_button("Camera Mode").clicked() {
-                                self.engine.send_control(ControlMessage::SetCaptureMode {
+                                self.engine.as_ref().unwrap().send_control(ControlMessage::SetCaptureMode {
                                     mode: "camera".to_string(),
                                 });
                             }
@@ -612,14 +741,14 @@ impl eframe::App for LivoraDesktopApp {
                             "Record MP4"
                         };
                         if ui.button(rec_label).clicked() {
-                            self.engine.toggle_recording();
+                            self.engine.as_ref().unwrap().toggle_recording();
                         }
                         if !snap.recording_status.is_empty() {
                             ui.label(egui::RichText::new(&snap.recording_status).small());
                         }
                         ui.add_space(4.0);
                         if ui.button("Save 60s Clip (Ctrl+Shift+F9)").clicked() {
-                            self.engine.save_replay_clip();
+                            self.engine.as_ref().unwrap().save_replay_clip();
                         }
                         ui.label(
                             egui::RichText::new(format!(
@@ -674,10 +803,10 @@ impl eframe::App for LivoraDesktopApp {
 
                         ui.horizontal(|ui| {
                             if ui.button("Go Live").clicked() {
-                                self.engine.start_multistream(self.targets.clone());
+                                self.engine.as_ref().unwrap().start_multistream(self.targets.clone());
                             }
                             if ui.button("Stop All").clicked() {
-                                self.engine.stop_multistream();
+                                self.engine.as_ref().unwrap().stop_multistream();
                             }
                         });
                         for st in &snap.multistream_targets {
@@ -717,7 +846,7 @@ impl eframe::App for LivoraDesktopApp {
                             .small(),
                         );
                         if ui.checkbox(&mut self.vcam_enabled, "Enable SHM Frame Bridge").changed() {
-                            self.engine.set_vcam_enabled(self.vcam_enabled);
+                            self.engine.as_ref().unwrap().set_vcam_enabled(self.vcam_enabled);
                         }
                         ui.label(
                             egui::RichText::new(format!("Published frames: {}", snap.vcam.frames_published))
@@ -737,12 +866,12 @@ impl eframe::App for LivoraDesktopApp {
                             ("100M", 100_000_000u32),
                         ] {
                             if ui.small_button(lbl).clicked() {
-                                self.engine.set_bitrate(bps);
+                                self.engine.as_ref().unwrap().set_bitrate(bps);
                             }
                         }
                     });
                     if ui.button("Request IDR Keyframe").clicked() {
-                        self.engine.request_keyframe();
+                        self.engine.as_ref().unwrap().request_keyframe();
                     }
                     if !snap.ffmpeg_ready {
                         ui.label(
@@ -808,7 +937,7 @@ impl eframe::App for LivoraDesktopApp {
                         ),
                         UsbDeviceState::Tunneling { serial } => (
                             "Setting up USB link".to_string(),
-                            format!("Creating tunnel on {serial} (port {}).", self.engine.port()),
+                            format!("Creating tunnel on {serial} (port {phone_port})."),
                         ),
                         UsbDeviceState::LaunchingApp { serial } => (
                             "Opening Livora on phone".to_string(),
@@ -1077,6 +1206,23 @@ fn render_guide_modal(ctx: &egui::Context, show_guide: &mut bool) {
         });
 }
 
+fn draw_bridge_emblem(ui: &mut egui::Ui, size: f32, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size + 4.0, size), egui::Sense::hover());
+    let stroke = egui::Stroke::new(1.6_f32, color);
+    let p_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 1.0, rect.top() + 1.5),
+        egui::pos2(rect.left() + size * 0.42, rect.bottom() - 1.5),
+    );
+    ui.painter().rect_stroke(p_rect, 2.0, stroke);
+    let m_x0 = rect.left() + size * 0.50;
+    let m_x1 = rect.right() - 1.0;
+    let m_y0 = rect.top() + 3.0;
+    let m_y1 = rect.bottom() - 3.0;
+    ui.painter().line_segment([egui::pos2(m_x0, m_y0), egui::pos2(m_x1, m_y0)], stroke);
+    ui.painter().line_segment([egui::pos2(m_x1, m_y0), egui::pos2(m_x1, m_y1)], stroke);
+    ui.painter().line_segment([egui::pos2(m_x1, m_y1), egui::pos2(m_x0, m_y1)], stroke);
+}
+
 fn build_livora_icon() -> egui::IconData {
     // Procedural 64x64 monochrome "The Bridge" icon on OLED obsidian:
     // portrait phone frame (left) linked into landscape PC display bracket (right).
@@ -1151,9 +1297,10 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Livora")
+            .with_decorations(false) // Pure frameless OLED title bar
             .with_icon(build_livora_icon())
             .with_inner_size([1360.0, 800.0])
-            .with_min_inner_size([960.0, 600.0]),
+            .with_min_inner_size([920.0, 560.0]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
