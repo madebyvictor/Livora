@@ -255,8 +255,9 @@ class DeviceCapabilityProbe(private val powerManager: PowerManager?) {
 
     @Suppress("NewApi")
     private fun readThermalHeadroom(): Float {
-        if (Build.VERSION.SDK_INT < 30 || powerManager == null) return -1f
-        return runCatching { powerManager.getThermalHeadroom(5) }.getOrElse { -1f }
+        val pm = powerManager ?: return -1f
+        if (Build.VERSION.SDK_INT < 30) return -1f
+        return runCatching { pm.getThermalHeadroom(5) }.getOrElse { -1f }
     }
 
     private data class EncodeCandidateConfig(
