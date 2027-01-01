@@ -13,6 +13,9 @@ import dev.livora.core.pipeline.StreamDestination
 import dev.livora.core.probe.DeviceProfile
 import dev.livora.core.reliability.EndCause
 import dev.livora.core.reliability.StreamState
+import dev.livora.core.service.OverlayAction
+import dev.livora.core.service.OverlayControllerService
+import dev.livora.core.service.OverlayTelemetry
 import dev.livora.core.service.StreamingForegroundService
 import dev.livora.core.session.CaptureMode
 import dev.livora.core.session.StreamPlatform
@@ -36,6 +39,7 @@ private const val TAG = "[LivoraStreamVM]"
 private const val PREFS_PC_LINK = "livora_pc_link"
 private const val KEY_PC_HOST = "pc_host"
 private const val KEY_PC_PORT = "pc_port"
+private const val KEY_ENABLE_OVERLAY = "enable_overlay"
 private const val DEFAULT_PC_PORT = 19870
 
 data class StreamUiState(
@@ -68,6 +72,7 @@ data class StreamUiState(
     val thermalWarning: String? = null,
 
     val enableLocalRecording: Boolean = false,
+    val enableOverlay: Boolean = true,
     val error: String? = null
 )
 
@@ -80,7 +85,8 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(
         StreamUiState(
             pcHost = pcPrefs.getString(KEY_PC_HOST, "") ?: "",
-            pcPort = pcPrefs.getInt(KEY_PC_PORT, DEFAULT_PC_PORT)
+            pcPort = pcPrefs.getInt(KEY_PC_PORT, DEFAULT_PC_PORT),
+            enableOverlay = pcPrefs.getBoolean(KEY_ENABLE_OVERLAY, true)
         )
     )
     val uiState: StateFlow<StreamUiState> = _uiState.asStateFlow()
@@ -163,6 +169,39 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             val session = activeSession ?: return@onEach
             session.toggleMicMute()
             pushLiveNotification(getApplication())
+            pushOverlayTelemetry()
+        }.launchIn(viewModelScope)
+
+        OverlayControllerService.actionRequests.onEach { action ->
+            val session = activeSession ?: return@onEach
+            val ctx = getApplication<Application>()
+            when (action) {
+                OverlayAction.TOGGLE_MIC -> {
+                    session.toggleMicMute()
+                    pushLiveNotification(ctx)
+                    pushOverlayTelemetry()
+                }
+                OverlayAction.TOGGLE_GAME -> {
+                    session.toggleGameMute()
+                    pushOverlayTelemetry()
+                }
+                OverlayAction.SAVE_CLIP -> {
+                    triggerInstantClip { msg ->
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+                OverlayAction.TOGGLE_PAUSE -> {
+                    session.togglePause()
+                    pushLiveNotification(ctx)
+                    pushOverlayTelemetry()
+                }
+                OverlayAction.STOP_STREAM -> {
+                    Log.i(TAG, "[INFO] Stopping active session from floating overlay")
+                    stopStream(ctx)
+                }
+            }
         }.launchIn(viewModelScope)
     }
 
@@ -313,6 +352,11 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(enableLocalRecording = enabled) }
     }
 
+    fun setOverlayEnabled(enabled: Boolean) {
+        pcPrefs.edit().putBoolean(KEY_ENABLE_OVERLAY, enabled).apply()
+        _uiState.update { it.copy(enableOverlay = enabled) }
+    }
+
     fun saveStreamKey(rtmpUrl: String, streamKey: String) {
         val platform = _uiState.value.selectedPlatform
         try {
@@ -460,6 +504,8 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(measuredBitrateKbps = 0L, rttMs = 0L, thermalWarning = null) }
                 cancelSessionJobs()
                 activeSession = null
+                OverlayControllerService.updateTelemetry(OverlayTelemetry(isLive = false))
+                runCatching { context.stopService(OverlayControllerService.stopIntent(context)) }
                 context.startService(StreamingForegroundService.stopIntent(context))
             }
         }.launchIn(viewModelScope)
@@ -479,11 +525,15 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         }.launchIn(viewModelScope)
 
         notifJob = viewModelScope.launch {
+            var tick = 0
             while (activeSession === session) {
-                kotlinx.coroutines.delay(2000L)
+                kotlinx.coroutines.delay(1000L)
                 val st = _uiState.value.streamState
                 if (st is StreamState.Live || st is StreamState.Degraded) {
-                    pushLiveNotification(context)
+                    pushOverlayTelemetry()
+                    if (++tick % 2 == 0) {
+                        pushLiveNotification(context)
+                    }
                 }
             }
         }
@@ -492,6 +542,10 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(sessionStartMs = startMs, rttMs = 0L, measuredBitrateKbps = 0L, error = null) }
         return try {
             session.start(projection)
+            if (ui.enableOverlay && android.provider.Settings.canDrawOverlays(context)) {
+                pushOverlayTelemetry()
+                runCatching { context.startService(OverlayControllerService.startIntent(context)) }
+            }
             Log.i(TAG, "[INFO] Stream session started (mode=${ui.targetMode})")
             true
         } catch (t: Throwable) {
@@ -532,7 +586,36 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 thermalWarning = null
             )
         }
+        OverlayControllerService.updateTelemetry(OverlayTelemetry(isLive = false))
+        runCatching { context.stopService(OverlayControllerService.stopIntent(context)) }
         runCatching { context.startService(StreamingForegroundService.stopIntent(context)) }
+    }
+
+    private fun pushOverlayTelemetry() {
+        val session = activeSession ?: return
+        val ui = _uiState.value
+        val st = ui.streamState
+        val label = when {
+            session.isPaused() -> "PAUSED"
+            st is StreamState.Live || st is StreamState.Resumed -> "LIVE"
+            st is StreamState.Degraded -> "REDUCED"
+            st is StreamState.Connecting -> "CONNECTING"
+            st is StreamState.Reconnecting -> "RECONNECT"
+            else -> "IDLE"
+        }
+        OverlayControllerService.updateTelemetry(
+            OverlayTelemetry(
+                isLive = st is StreamState.Live || st is StreamState.Degraded || st is StreamState.Resumed,
+                statusLabel = label,
+                sessionStartMs = ui.sessionStartMs,
+                bitrateKbps = ui.measuredBitrateKbps,
+                fps = session.targetFps(),
+                batteryTempC = session.readBatteryTempC(),
+                micMuted = session.isMicMuted(),
+                gameMuted = session.isGameMuted(),
+                paused = session.isPaused()
+            )
+        )
     }
 
     private fun forwardStateToService(state: StreamState, context: Context) {
@@ -585,7 +668,7 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         parts += micLabel
 
         val subText = "$link · $res · ${fps}fps"
-        val body = parts.joinToString(" · ")
+        val body = if (session.isPaused()) "Paused (video and audio muted)" else parts.joinToString(" · ")
         val detail = "$body\n$codec · $gameLabel · $micLabel"
 
         runCatching {

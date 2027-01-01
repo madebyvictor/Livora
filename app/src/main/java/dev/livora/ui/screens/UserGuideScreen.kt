@@ -117,16 +117,20 @@ fun UserGuideScreen(onBack: () -> Unit) {
                 body = "In Setup, select Link -> RTMP, then tap YouTube, Kick, Twitch, or Custom. No PC is required.\n\nYouTube: Server URL is pre-filled (rtmps://a.rtmp.youtube.com:443/live2). Open YouTube Studio -> Go Live -> Stream, copy your Stream Key, paste it in Livora, and tap Go Live. Use 'Use Backup server' if your primary server ever drops.\n\nKick: Kick assigns a unique server URL to every account. Open Kick.com -> Creator Dashboard -> Settings -> Stream, then copy both the Stream URL (rtmps://...) and Stream Key into Livora. Keep bitrate at 6 to 8 Mbps CBR.\n\nTwitch: Server URL is pre-filled (rtmps://ingest.global-contribute.live-video.net/app). Open Twitch Creator Dashboard -> Settings -> Stream and paste your Primary Stream Key. Keep bitrate at 6 to 8 Mbps CBR.\n\nAll keys are stored encrypted with Android Keystore and are never written to logs. H.264, 48 kHz stereo AAC-LC audio, and 2-second keyframes are applied automatically for RTMP compatibility."
             )
             GuideSection(
-                title = "7. OBS Studio & PC Multistream",
+                title = "7. Floating Gaming Overlay",
+                body = "Enable Floating Overlay in Setup and grant 'Display over other apps'. While streaming, a slim monochrome tab snaps to the left or right edge (remembered separately for portrait and landscape). Tap it for instant controls: Mic, Game, Clip, Pause (blacks out video and mutes both audio tracks for privacy), Stats (touch-through strip showing time, Mbps, FPS, and battery temperature), and 2-tap Stop to prevent misclicks. Pick 'Share a single app' when starting so the overlay stays completely invisible to viewers."
+            )
+            GuideSection(
+                title = "8. OBS Studio & PC Multistream",
                 body = "On Windows, capture the Livora window with Window Capture (press Tab to hide Controls and H to hide Stats). You can also stream to multiple RTMP/RTMPS/SRT platforms at once from Controls -> Multistream on PC."
             )
             GuideSection(
-                title = "8. Windows Keyboard Shortcuts",
+                title = "9. Windows Keyboard Shortcuts",
                 body = "Tab: toggle Controls drawer\nH: toggle Stats overlay\nF11: toggle Fullscreen monitor mode\nR: rotate preview 90 degrees\nF1: toggle User Guide\nCtrl+Shift+F9: save 60-second Instant Replay clip"
             )
             GuideSection(
-                title = "9. Stopping Cleanly",
-                body = "Tap Stop inside Livora or from the Android notification shade. Both stop encoding, release audio, and close the connection cleanly."
+                title = "10. Stopping Cleanly",
+                body = "Tap Stop inside Livora, from the Android notification shade, or double-tap Stop inside the floating overlay. All three stop encoding, release audio, remove the overlay, and close the connection cleanly."
             )
 
             Spacer(modifier = Modifier.height(24.dp))

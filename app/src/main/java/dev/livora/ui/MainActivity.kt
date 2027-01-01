@@ -228,6 +228,7 @@ class MainActivity : ComponentActivity() {
                                     platformSaved = streamUiState.platformSaved,
                                     savedRtmpUrl = streamUiState.rtmpUrl,
                                     enableLocalRecording = streamUiState.enableLocalRecording,
+                                    enableOverlay = streamUiState.enableOverlay,
                                     codecChoice = streamUiState.codecChoice,
                                     hevcSupported = streamUiState.hevcSupported,
                                     selectedFps = streamUiState.selectedFps,
@@ -248,6 +249,7 @@ class MainActivity : ComponentActivity() {
                                     onStreamKeySubmit = streamViewModel::saveStreamKey,
                                     onStreamKeyClear = streamViewModel::clearStreamKey,
                                     onLocalRecordingToggle = streamViewModel::setLocalRecording,
+                                    onOverlayToggle = streamViewModel::setOverlayEnabled,
                                     onGoLive = {
                                         val profile = mainUiState.deviceProfile ?: return@StreamConfigScreen
                                         if (streamUiState.captureMode == dev.livora.core.session.CaptureMode.CAMERA) {

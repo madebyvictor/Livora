@@ -89,6 +89,8 @@ class StreamSession(
     @Volatile private var currentWidth: Int = config.width
     @Volatile private var currentHeight: Int = config.height
     @Volatile private var micMuted: Boolean = false
+    @Volatile private var gameMuted: Boolean = false
+    @Volatile private var streamPaused: Boolean = false
     @Volatile private var tornDown: Boolean = false
     @Volatile private var resizing: Boolean = false
     @Volatile private var hasExplicitContentSize: Boolean = false
@@ -138,10 +140,10 @@ class StreamSession(
         ) {
             val activeState = stateMachine.state.value
             val canSend = activeState is StreamState.Live || activeState is StreamState.Degraded
-            val payload = if (trackId == AudioTrackId.MIC && micMuted) {
-                ByteArray(pcmData.size)
-            } else {
-                pcmData
+            val payload = when {
+                trackId == AudioTrackId.MIC && (micMuted || streamPaused) -> ByteArray(pcmData.size)
+                trackId == AudioTrackId.GAME && (gameMuted || streamPaused) -> ByteArray(pcmData.size)
+                else -> pcmData
             }
 
             if (isLanMode && canSend) {
@@ -616,6 +618,35 @@ class StreamSession(
         return micMuted
     }
 
+    fun isGameMuted(): Boolean = gameMuted || !config.enableGameAudio
+
+    fun toggleGameMute(): Boolean {
+        gameMuted = !gameMuted
+        Log.i(TAG, "[INFO] Game mute toggled -> $gameMuted")
+        return gameMuted
+    }
+
+    fun isPaused(): Boolean = streamPaused
+
+    fun togglePause(): Boolean {
+        streamPaused = !streamPaused
+        compositor.paused = streamPaused
+        Log.i(TAG, "[INFO] Stream pause toggled -> $streamPaused")
+        return streamPaused
+    }
+
+    fun readBatteryTempC(): Float? {
+        return runCatching {
+            val intent = context.applicationContext.registerReceiver(
+                null,
+                android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
+            )
+            val raw = intent?.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                ?: Int.MIN_VALUE
+            if (raw > 0) raw / 10f else null
+        }.getOrNull()
+    }
+
     fun liveResolution(): String = "${currentWidth}x${currentHeight}"
 
     fun targetFps(): Int = config.fps
@@ -856,6 +887,7 @@ class StreamSession(
             val newCompositor = OpenGLCompositorImpl()
             newCompositor.initialize(newEncoder.inputSurface())
             newCompositor.setOutputSize(newW, newH)
+            newCompositor.paused = streamPaused
 
             screenCaptureManager.resize(newW, newH, newCompositor.screenInputSurface())
 

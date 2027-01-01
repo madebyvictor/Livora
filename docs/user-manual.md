@@ -13,7 +13,8 @@ Free, ad-free, watermark-free **Android + Windows** USB/LAN capture card and str
 | **OBS Studio (Window / Game Capture)** | **Works today** | Use clean full-bleed Capture Card view (`Tab` hides panel, `H` hides HUD) |
 | **OBS Studio (`obs-spout2-plugin`)** | Partial | Spout2 v2 registry + BGRA SHM implemented; native D3D11 DXGI GPU shared handle pending Phase 4 |
 | **YouTube Live via OBS** | **Works today** | Best setup for alerts, overlays, mic processing, and full Game+Mic audio |
-| **YouTube / Kick / Twitch direct from Android** | **Ready** | Platform picker with real icons, encrypted per-platform keys, H.264 CBR + 48 kHz stereo AAC-LC + 2s keyframes |
+| **YouTube / Kick / Twitch direct from Android** | **Verified live (YouTube)** | Platform picker with real icons, encrypted per-platform keys, rebased zero-based A/V PTS, fixed 16:9 canvas, H.264 CBR + 48 kHz stereo AAC-LC + 2s keyframes |
+| **Floating Gaming Overlay (Phase 1)** | **Implemented** | Crash-isolated edge-snapped controls (`Mic`, `Game`, `Clip`, `Pause`, touch-through `Stats`, 2-tap `Stop`), invisible to viewers in single-app capture mode |
 | **YouTube / Twitch / SRT Multistream from PC** | **Implemented (video copy + AAC audio)** | `-c:v copy` (0% video re-encode) + mixed Game/Mic 192 kbps AAC-LC audio via loopback TCP |
 | **PC MP4 Recording & 60s Instant Replay** | **Implemented (video copy + AAC audio)** | Saves to `%USERPROFILE%\Videos\Livora\` with live Game/Mic gain & mute applied |
 | **Android Local MP4 Recording & Clips** | **Works today** | Includes mixed AAC-LC audio track |
@@ -158,6 +159,23 @@ You can stream directly from your Android phone to **YouTube**, **Kick**, **Twit
 ### Method C — PC Multistream Fan-Out (`Multistream Fan-Out` in panel)
 - Sends incoming H.264/HEVC straight to multiple RTMP/RTMPS/SRT URLs (e.g. YouTube + Kick + Twitch simultaneously) with **0% video re-encoding** (`-c:v copy`) plus mixed **Game + Mic 192 kbps AAC-LC audio** (respecting your live PC volume sliders and mute buttons).
 - Note: Falls back cleanly to video-only if neither Game nor Mic audio is active on the phone.
+
+---
+
+## 8.5 Floating Gaming Overlay (Android)
+
+Keep total control during BGMI, Free Fire, CODM, or any mobile game without leaving the match:
+
+1. In **Setup**, turn ON **Floating Overlay** and tap **Allow Display Over Other Apps** (one-time Android permission).
+2. When Android asks what to share, choose **Share a single app** -> pick your game so Livora's floating tab, buttons, and stats stay **completely invisible to viewers**.
+3. Drag the slim edge tab vertically or across to either edge (positions are remembered **separately for portrait and landscape**).
+4. Tap the edge tab to expand instant 1-tap controls:
+   - **Mic / Mic off**: Zero-latency microphone silence.
+   - **Game / Game off**: Zero-latency game audio silence.
+   - **Clip**: Saves a 60-second highlight clip in the background.
+   - **Pause / Resume**: Outputs a clean pure-black privacy frame and mutes both mic and game audio while you type passwords, read OTPs, or answer a call.
+   - **Stats / Stats on**: Toggles a **touch-passthrough** telemetry strip (`time · Mbps · FPS · battery °C`) that never blocks taps or aiming.
+   - **Stop -> Confirm**: 2-tap safety confirm (auto-resets after 3 seconds) so you never accidentally end a live stream.
 
 ---
 

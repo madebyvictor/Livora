@@ -34,6 +34,9 @@ class OpenGLCompositorImpl : GpuCompositor {
     private var initialized = false
     private var lastFrameTimestampNs = 0L
 
+    /** When true, outputs a clean pure-black privacy frame while keeping encoder PTS advancing. */
+    @Volatile var paused: Boolean = false
+
     // Overlay configs keyed by id — Phase 3 renders these as additional GL passes
     private val overlayConfigs = mutableMapOf<String, OverlayConfig>()
     private var facecamTextureId: Int? = null
@@ -80,8 +83,13 @@ class OpenGLCompositorImpl : GpuCompositor {
         if (!initialized || encoderSurface == null) return
         eglCore.makeCurrent(encoderSurface!!)
 
-        // Draw screen frame (OES blit)
-        screenRenderer.draw()
+        if (paused) {
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        } else {
+            // Draw screen frame (OES blit)
+            screenRenderer.draw()
+        }
 
         // Phase 3: draw facecam PiP here (separate GL pass)
         // Phase 3: draw overlay layers here (text, alerts, counters)

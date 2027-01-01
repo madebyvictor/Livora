@@ -2,6 +2,9 @@ package dev.livora.ui.screens
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -25,6 +28,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,6 +37,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -77,6 +84,7 @@ fun StreamConfigScreen(
     platformSaved: Map<StreamPlatform, Boolean> = emptyMap(),
     savedRtmpUrl: String = StreamPlatform.YOUTUBE.defaultUrl,
     enableLocalRecording: Boolean,
+    enableOverlay: Boolean = true,
     codecChoice: VideoCodecChoice = VideoCodecChoice.H264,
     hevcSupported: Boolean = false,
     selectedFps: Int = 60,
@@ -97,6 +105,7 @@ fun StreamConfigScreen(
     onStreamKeySubmit: (rtmpUrl: String, streamKey: String) -> Unit,
     onStreamKeyClear: () -> Unit = {},
     onLocalRecordingToggle: (Boolean) -> Unit,
+    onOverlayToggle: (Boolean) -> Unit = {},
     onGoLive: () -> Unit,
     onOpenGuide: () -> Unit = {},
     onBack: () -> Unit,
@@ -629,6 +638,59 @@ fun StreamConfigScreen(
                 checked = enableLocalRecording,
                 onCheckedChange = onLocalRecordingToggle
             )
+            ObsidianHairlineDivider()
+            var canDrawOverlay by remember {
+                mutableStateOf(Settings.canDrawOverlays(context))
+            }
+            val lifecycleOwner = LocalLifecycleOwner.current
+            DisposableEffect(lifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        canDrawOverlay = Settings.canDrawOverlays(context)
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+            ObsidianToggleRow(
+                title = "Floating Overlay",
+                subtitle = "Edge controls for Mic, Game, Clip, Pause, Stats, and Stop",
+                checked = enableOverlay,
+                onCheckedChange = onOverlayToggle
+            )
+            if (enableOverlay && !canDrawOverlay) {
+                Spacer(modifier = Modifier.height(8.dp))
+                ObsidianSecondaryButton(
+                    text = "Allow Display Over Other Apps",
+                    onClick = {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        runCatching { context.startActivity(intent) }
+                    }
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Needed to show floating controls over your game. Controls stay invisible to viewers in single-app capture mode.",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp
+                    )
+                )
+            } else if (enableOverlay) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Tip: Pick 'Share a single app' when starting so the overlay stays invisible to viewers.",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp
+                    )
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
             ObsidianHairlineDivider()
 
             if (error != null) {
