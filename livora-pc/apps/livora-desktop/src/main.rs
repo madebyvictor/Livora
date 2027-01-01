@@ -354,6 +354,31 @@ impl eframe::App for LivoraDesktopApp {
                             .fill(egui::Color32::from_rgb(76, 175, 245)),
                     );
 
+                    let out_dev = audio.output_device_name();
+                    if !out_dev.is_empty() {
+                        if audio.is_call_mode_output() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "[WARN] Call/mono mode: {out_dev} ({}Hz {}ch) -- switch Output to Headphones Stereo & disable BT mic",
+                                    audio.output_sample_rate(),
+                                    audio.output_channels()
+                                ))
+                                .color(egui::Color32::from_rgb(245, 178, 66))
+                                .small(),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Out: {out_dev} ({}Hz {}ch)",
+                                    audio.output_sample_rate(),
+                                    audio.output_channels()
+                                ))
+                                .color(egui::Color32::from_rgb(138, 148, 168))
+                                .small(),
+                            );
+                        }
+                    }
+
                     ui.separator();
 
                     // ---- Spout2 & Camera2 Controls (M2) ----

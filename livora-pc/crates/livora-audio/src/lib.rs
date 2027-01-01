@@ -5,7 +5,7 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -48,6 +48,8 @@ pub struct AudioControls {
     game_peak_bits: AtomicU32,
     mic_peak_bits: AtomicU32,
     output_sample_rate: AtomicU32,
+    output_channels: AtomicU32,
+    output_device_name: RwLock<String>,
 }
 
 impl Default for AudioControls {
@@ -62,6 +64,8 @@ impl Default for AudioControls {
             game_peak_bits: AtomicU32::new(0.0f32.to_bits()),
             mic_peak_bits: AtomicU32::new(0.0f32.to_bits()),
             output_sample_rate: AtomicU32::new(TARGET_SAMPLE_RATE),
+            output_channels: AtomicU32::new(OUTPUT_CHANNELS as u32),
+            output_device_name: RwLock::new(String::new()),
         }
     }
 }
@@ -144,6 +148,25 @@ impl AudioControls {
     pub fn output_sample_rate(&self) -> u32 {
         self.output_sample_rate.load(Ordering::Relaxed)
     }
+
+    pub fn output_channels(&self) -> u32 {
+        self.output_channels.load(Ordering::Relaxed)
+    }
+
+    pub fn output_device_name(&self) -> String {
+        self.output_device_name.read().clone()
+    }
+
+    /// True if the active Windows output appears to be a Bluetooth Hands-Free / mono call-mode endpoint.
+    pub fn is_call_mode_output(&self) -> bool {
+        let name = self.output_device_name.read().to_ascii_lowercase();
+        let ch = self.output_channels.load(Ordering::Relaxed);
+        let sr = self.output_sample_rate.load(Ordering::Relaxed);
+        name.contains("hands-free")
+            || name.contains("hfp")
+            || (ch > 0 && ch < 2)
+            || (sr > 0 && sr <= 16_000)
+    }
 }
 
 /// Manages the WASAPI playback stream and accepts interleaved PCM-16LE frames per track.
@@ -171,6 +194,8 @@ impl AudioMixer {
         let channels = supported.channels() as usize;
         let sample_format = supported.sample_format();
         controls.output_sample_rate.store(sample_rate, Ordering::Relaxed);
+        controls.output_channels.store(channels as u32, Ordering::Relaxed);
+        *controls.output_device_name.write() = device_name.clone();
 
         let rb_capacity = ((sample_rate as usize) * OUTPUT_CHANNELS * RING_BUFFER_MS) / 1000;
         let (game_prod, game_cons) = HeapRb::<f32>::new(rb_capacity).split();

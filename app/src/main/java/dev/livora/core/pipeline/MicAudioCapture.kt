@@ -62,31 +62,40 @@ class MicAudioCapture(
         var chosenChannels = 1
         var chosenChunkBytes = TARGET_CHUNK_FRAMES * 2
 
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.CAMCORDER
+        )
         for ((channelMask, chCount) in candidates) {
             val minBuf = AudioRecord.getMinBufferSize(MIC_SAMPLE_RATE, channelMask, MIC_ENCODING)
             if (minBuf <= 0) continue
             val chunkBytes = TARGET_CHUNK_FRAMES * chCount * 2
             val bufSize = minBuf.coerceAtLeast(chunkBytes * 2)
-            val candidate = try {
-                AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    MIC_SAMPLE_RATE,
-                    channelMask,
-                    MIC_ENCODING,
-                    bufSize
-                )
-            } catch (e: Exception) {
-                Log.w(TAG, "[WARN] Mic init failed for ${chCount}ch: ${e.message}")
-                null
+            for (source in sources) {
+                val candidate = try {
+                    // Use MIC/CAMCORDER instead of VOICE_COMMUNICATION so Android never forces
+                    // VoIP/call-mode DSP or Bluetooth HFP/SCO mono routing.
+                    AudioRecord(
+                        source,
+                        MIC_SAMPLE_RATE,
+                        channelMask,
+                        MIC_ENCODING,
+                        bufSize
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "[WARN] Mic init failed for ${chCount}ch source=$source: ${e.message}")
+                    null
+                }
+                if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    initialized = candidate
+                    chosenChannels = chCount
+                    chosenChunkBytes = chunkBytes
+                    break
+                } else {
+                    runCatching { candidate?.release() }
+                }
             }
-            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
-                initialized = candidate
-                chosenChannels = chCount
-                chosenChunkBytes = chunkBytes
-                break
-            } else {
-                runCatching { candidate?.release() }
-            }
+            if (initialized != null) break
         }
 
         if (initialized == null) {
