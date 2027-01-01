@@ -55,9 +55,10 @@ fun StreamingScreen(
     onDismiss: () -> Unit
 ) {
     var uptimeSeconds by remember { mutableLongStateOf(0L) }
+    val isActive = streamState !is StreamState.Ended && streamState !is StreamState.Idle
 
-    LaunchedEffect(sessionStartMs) {
-        while (true) {
+    LaunchedEffect(sessionStartMs, isActive) {
+        while (isActive) {
             uptimeSeconds = if (sessionStartMs > 0L) {
                 ((System.currentTimeMillis() - sessionStartMs) / 1000).coerceAtLeast(0L)
             } else {

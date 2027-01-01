@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import dev.livora.LivoraApp
 import dev.livora.core.pipeline.StreamDestination
 import dev.livora.core.probe.DeviceProfile
+import dev.livora.core.reliability.EndCause
 import dev.livora.core.reliability.StreamState
 import dev.livora.core.service.StreamingForegroundService
 import dev.livora.core.session.CaptureMode
@@ -381,6 +382,7 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(streamState = state) }
             forwardStateToService(state, context)
             if (state is StreamState.Ended) {
+                _uiState.update { it.copy(measuredBitrateKbps = 0L, rttMs = 0L, thermalWarning = null) }
                 cancelSessionJobs()
                 activeSession = null
                 context.startService(StreamingForegroundService.stopIntent(context))
@@ -437,10 +439,19 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopStream(context: Context) {
-        cancelSessionJobs()
-        activeSession?.stop()
+        val session = activeSession
         activeSession = null
-        context.startService(StreamingForegroundService.stopIntent(context))
+        cancelSessionJobs()
+        runCatching { session?.stop() }
+        _uiState.update {
+            it.copy(
+                streamState = StreamState.Ended(EndCause.USER_STOPPED),
+                measuredBitrateKbps = 0L,
+                rttMs = 0L,
+                thermalWarning = null
+            )
+        }
+        runCatching { context.startService(StreamingForegroundService.stopIntent(context)) }
     }
 
     private fun forwardStateToService(state: StreamState, context: Context) {
