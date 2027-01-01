@@ -64,6 +64,9 @@ class StreamSession(
 ) : DegradationListener, NetworkEventListener {
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    // Single-threaded FIFO dispatcher guarantees strict SPS/PPS -> IDR -> P-frame & audio order.
+    private val muxDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val muxScope = CoroutineScope(muxDispatcher + SupervisorJob())
 
     private val compositor = OpenGLCompositorImpl()
     private val encoder = MediaCodecVideoEncoder()
@@ -89,7 +92,7 @@ class StreamSession(
             val canSend = activeState is StreamState.Live || activeState is StreamState.Degraded
 
             if (isLanMode && canSend) {
-                scope.launch {
+                muxScope.launch {
                     runCatching {
                         tcpLanMuxer?.writeAudioTrack(trackId, pcmData, ptsUs, AudioTrackCodec.PCM_S16LE)
                     }
@@ -218,10 +221,10 @@ class StreamSession(
             )
         }
 
-        // 4. Wire encoder output to muxers + replay buffer
+        // 4. Wire encoder output to muxers + replay buffer (strict FIFO order via muxScope)
         encoder.setOutputListener(object : EncoderOutputListener {
             override fun onCodecConfig(data: ByteArray, presentationTimeUs: Long) {
-                scope.launch {
+                muxScope.launch {
                     runCatching { tcpLanMuxer?.writeVideoConfig(data, presentationTimeUs) }
                 }
             }
@@ -231,7 +234,7 @@ class StreamSession(
 
                 when (stateMachine.state.value) {
                     is StreamState.Live, is StreamState.Degraded -> {
-                        scope.launch {
+                        muxScope.launch {
                             if (isLanMode) {
                                 runCatching {
                                     tcpLanMuxer?.writeVideo(data, presentationTimeUs, isKeyFrame)
@@ -250,7 +253,7 @@ class StreamSession(
                         }
                         replayBuffer.push(frame)
                         if (mp4Muxer != null) {
-                            scope.launch {
+                            muxScope.launch {
                                 runCatching { mp4Muxer.writeVideo(data, presentationTimeUs, isKeyFrame) }
                             }
                         }

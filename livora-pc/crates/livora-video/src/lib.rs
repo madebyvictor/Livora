@@ -225,8 +225,8 @@ impl FfmpegNv12Decoder {
             "-hide_banner",
             "-loglevel",
             "warning",
-            "-fflags",
-            "nobuffer",
+            // Note: do NOT pass `-fflags nobuffer` here -- FFmpeg 9.1 drops all frames
+            // on raw Annex-B pipes when `nobuffer` is set.
             "-flags",
             "low_delay",
             "-probesize",
