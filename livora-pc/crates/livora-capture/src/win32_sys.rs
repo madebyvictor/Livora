@@ -72,6 +72,7 @@ mod ffi {
     pub const SRCCOPY: DWORD = 0x00CC_0020;
     pub const HALFTONE: i32 = 4;
     pub const CRYPTPROTECT_UI_FORBIDDEN: DWORD = 0x01;
+    pub const SPI_GETWORKAREA: u32 = 0x0030;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -181,7 +182,12 @@ mod ffi {
         pub fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
         pub fn GetDC(hwnd: HWND) -> HDC;
         pub fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
-        pub fn GetCurrentProcessId() -> DWORD;
+        pub fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut c_void,
+            f_win_ini: u32,
+        ) -> BOOL;
     }
 
     #[link(name = "gdi32")]
@@ -262,6 +268,32 @@ mod ffi {
     pub fn wide_to_string(buf: &[u16]) -> String {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..len])
+    }
+}
+
+/// Return the usable primary desktop work area `(x, y, width, height)` in physical pixels,
+/// excluding the Windows taskbar.
+pub fn get_work_area() -> Option<(i32, i32, i32, i32)> {
+    #[cfg(windows)]
+    unsafe {
+        let mut rect = ffi::RECT::default();
+        let ok = ffi::SystemParametersInfoW(
+            ffi::SPI_GETWORKAREA,
+            0,
+            &mut rect as *mut ffi::RECT as *mut core::ffi::c_void,
+            0,
+        );
+        if ok != 0 {
+            let w = (rect.right - rect.left).max(320);
+            let h = (rect.bottom - rect.top).max(240);
+            Some((rect.left, rect.top, w, h))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 

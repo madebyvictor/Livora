@@ -30,4 +30,9 @@ Following live Windows screenshots of PC Studio Phase 1 (`h264_nvenc`, WASAPI Lo
 
 ## 5. Lower PC Studio Memory Usage
 - Lazy-initializes `ReceiverEngine` only when the user switches to **Phone Capture** (saving background threads, Tokio runtime, and receiver buffers during PC AAA game sessions).
-- Reduced dashboard thumbnail preview cap from `960px` to `640px` (~2.25x lower pixel footprint).
+## 6. Polish Pass: Clickable Title Bar, Vector Window Controls, Work-Area Fit & Minimal Dock
+- **Fixed Title Bar Click Interception:** Removed `top_resp.response.interact(Sense::click_and_drag())` which previously intercepted clicks over title bar buttons and menus; dragging/double-click maximize now lives strictly on an empty middle spacer.
+- **Crisp Vector Windows 11 Controls & Exact Emblem:** Replaced ASCII `_` / `[ ]` / `X` buttons with drawn vector lines (Minimize, Maximize, Restore, Close) and updated the title bar emblem to match Android's exact 24x24 `ic_stream_notification.xml` "The Bridge" geometry.
+- **DPI & Taskbar Work-Area Fit:** Added Win32 `get_work_area()` (`SPI_GETWORKAREA`), lowered default window size to `1120x640`, and implemented custom work-area maximize so frameless windows never crop behind the Windows taskbar at 125%/150% DPI scaling.
+- **Minimal, Non-Bloated Studio Layout:** Switched title bar mode tabs to clean underline indicators (`Studio` / `Phone`), compacted the bottom dock (`178px` default) to crisp `SOURCES`, `AUDIO`, and `STREAM` summaries, and moved detailed URLs/keys/encoder/FPS/bitrate options into the draggable `Settings` dialog.
+

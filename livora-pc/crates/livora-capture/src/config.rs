@@ -193,13 +193,13 @@ pub struct StudioConfig {
 }
 
 fn default_dock_height() -> f32 {
-    248.0
+    178.0
 }
 fn default_split_a() -> f32 {
-    0.31
+    0.32
 }
 fn default_split_b() -> f32 {
-    0.64
+    0.66
 }
 fn default_true() -> bool {
     true

@@ -19,7 +19,7 @@ use nv12_renderer::livora_video_types::{parse_color_params, Nv12Upload};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use studio_ui::{pill_button, PcStudioState, BASALT, BASALT_HOVER, HAIRLINE, MARBLE, OBSIDIAN, ONYX, STONE, STRONG_LINE};
+use studio_ui::{nav_tab, pill_button, PcStudioState, BASALT, BASALT_HOVER, HAIRLINE, MARBLE, OBSIDIAN, ONYX, STONE, STRONG_LINE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppMode {
@@ -85,6 +85,9 @@ struct LivoraDesktopApp {
     show_guide: bool,
     is_fullscreen: bool,
     is_maximized: bool,
+    did_initial_fit: bool,
+    saved_window_pos: Option<egui::Pos2>,
+    saved_window_size: Option<egui::Vec2>,
     rotation_steps: u32,
     spout_enabled: bool,
     vcam_enabled: bool,
@@ -159,6 +162,9 @@ impl LivoraDesktopApp {
             show_guide: false,
             is_fullscreen: false,
             is_maximized: false,
+            did_initial_fit: false,
+            saved_window_pos: None,
+            saved_window_size: None,
             rotation_steps: 0,
             spout_enabled: false,
             vcam_enabled: false,
@@ -270,157 +276,155 @@ impl eframe::App for LivoraDesktopApp {
             }
         }
 
-        // Single unified frameless OLED title bar + menu bar + live stats + window controls
-        let title_bar_h = 36.0;
-        let top_resp = egui::TopBottomPanel::top("livora_top_bar")
+        // Fit cleanly inside real Windows work area (above taskbar) on first frame
+        if !self.did_initial_fit {
+            self.did_initial_fit = true;
+            if let Some((wx, wy, ww, wh)) = livora_capture::get_work_area() {
+                let ppp = ctx.pixels_per_point().max(1.0);
+                let work_w = ww as f32 / ppp;
+                let work_h = wh as f32 / ppp;
+                let target_w = (work_w * 0.90).clamp(860.0, 1220.0).min(work_w);
+                let target_h = (work_h * 0.90).clamp(520.0, 720.0).min(work_h);
+                let px = (wx as f32 / ppp) + (work_w - target_w) * 0.5;
+                let py = (wy as f32 / ppp) + (work_h - target_h) * 0.5;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(target_w, target_h)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(px, py)));
+            }
+        }
+
+        // Single unified frameless OLED title bar (ZERO click-stealing over buttons!)
+        let title_bar_h = 34.0;
+        let mut toggle_maximize = false;
+        egui::TopBottomPanel::top("livora_top_bar")
             .exact_height(title_bar_h)
             .frame(
                 egui::Frame::none()
                     .fill(OBSIDIAN)
                     .stroke(egui::Stroke::new(1.0_f32, HAIRLINE))
-                    .inner_margin(egui::Margin::symmetric(10.0, 4.0)),
+                    .inner_margin(egui::Margin::symmetric(10.0, 0.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    // Vector "The Bridge" emblem + wordmark
-                    draw_bridge_emblem(ui, 16.0, MARBLE);
+                    // Exact vector "The Bridge" emblem matching Android ic_stream_notification.xml
+                    draw_bridge_emblem(ui, 18.0, MARBLE);
+                    ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new("LIVORA")
                             .strong()
                             .color(MARBLE)
-                            .size(13.0),
+                            .size(12.5),
                     );
-                    ui.separator();
+                    ui.add_space(10.0);
 
-                    // Mode switcher with guaranteed high-contrast pills
-                    if pill_button(ui, "PC Studio", self.mode == AppMode::PcStudio).clicked() {
+                    // Minimal underline mode tabs (clean, no bulky white pills)
+                    if nav_tab(ui, "Studio", self.mode == AppMode::PcStudio).clicked() {
                         self.mode = AppMode::PcStudio;
                     }
-                    if pill_button(ui, "Phone Capture", self.mode == AppMode::PhoneCapture).clicked() {
+                    if nav_tab(ui, "Phone", self.mode == AppMode::PhoneCapture).clicked() {
                         self.mode = AppMode::PhoneCapture;
                         self.ensure_phone_engine();
                     }
 
+                    ui.add_space(8.0);
                     ui.separator();
+                    ui.add_space(4.0);
 
-                    // OBS-style popup menus inside the title bar (uses empty bar space productively!)
-                    egui::menu::bar(ui, |ui| {
-                        ui.menu_button(egui::RichText::new("File").color(MARBLE).size(12.0), |ui| {
-                            if ui.button("Open Recordings Folder").clicked() {
-                                let dir = livora_capture::default_pc_recordings_dir();
-                                let _ = std::fs::create_dir_all(&dir);
-                                #[cfg(windows)]
-                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
-                                ui.close_menu();
-                            }
-                            if ui.button("Reload Sources").clicked() {
-                                self.studio.refresh_sources();
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.button("Exit").clicked() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                        });
-                        if self.mode == AppMode::PcStudio {
-                            ui.menu_button(egui::RichText::new("Panels").color(MARBLE).size(12.0), |ui| {
-                                if ui.checkbox(&mut self.studio.config.show_scenes_panel, "Scenes & Sources").changed() {
-                                    self.studio.config.save();
-                                }
-                                if ui.checkbox(&mut self.studio.config.show_audio_panel, "Audio Mixer").changed() {
-                                    self.studio.config.save();
-                                }
-                                if ui.checkbox(&mut self.studio.config.show_output_panel, "Destinations & Output").changed() {
-                                    self.studio.config.save();
-                                }
-                                ui.checkbox(&mut self.studio.show_stats, "Stats Window");
-                                ui.separator();
-                                if ui.button("Pop Out All Panels").clicked() {
-                                    self.studio.config.float_scenes_panel = true;
-                                    self.studio.config.float_audio_panel = true;
-                                    self.studio.config.float_output_panel = true;
-                                    self.studio.config.save();
-                                    ui.close_menu();
-                                }
-                                if ui.button("Reset Dock Layout").clicked() {
-                                    self.studio.reset_layout();
-                                    ui.close_menu();
-                                }
-                            });
-                            if ui.button(egui::RichText::new("Settings").color(MARBLE).size(12.0)).clicked() {
-                                self.studio.show_settings = !self.studio.show_settings;
-                            }
+                    // Clean clickable menu buttons (isolated from drag handle!)
+                    ui.menu_button(egui::RichText::new("File").color(STONE).size(11.5), |ui| {
+                        if ui.button("Open Recordings").clicked() {
+                            let dir = livora_capture::default_pc_recordings_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            #[cfg(windows)]
+                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            ui.close_menu();
                         }
-                        if ui.button(egui::RichText::new("Guide").color(MARBLE).size(12.0)).clicked() {
-                            self.show_guide = !self.show_guide;
+                        if ui.button("Refresh Sources").clicked() {
+                            self.studio.refresh_sources();
+                            ui.close_menu();
                         }
-                    });
-
-                    // Right-aligned live stats + Game Mode + frameless window buttons
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Close (X)
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("X").color(MARBLE).size(11.5))
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::NONE)
-                                    .min_size(egui::vec2(28.0, 24.0)),
-                            )
-                            .on_hover_text("Close")
-                            .clicked()
-                        {
+                        ui.separator();
+                        if ui.button("Exit").clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        // Maximize / Restore
-                        let max_lbl = if self.is_maximized { "[]" } else { "[ ]" };
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new(max_lbl).color(STONE).size(10.5))
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::NONE)
-                                    .min_size(egui::vec2(28.0, 24.0)),
-                            )
-                            .on_hover_text("Maximize / Restore")
-                            .clicked()
-                        {
-                            self.is_maximized = !self.is_maximized;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+                    });
+                    if self.mode == AppMode::PcStudio {
+                        ui.menu_button(egui::RichText::new("Panels").color(STONE).size(11.5), |ui| {
+                            if ui.checkbox(&mut self.studio.config.show_scenes_panel, "Sources").changed() {
+                                self.studio.config.save();
+                            }
+                            if ui.checkbox(&mut self.studio.config.show_audio_panel, "Audio").changed() {
+                                self.studio.config.save();
+                            }
+                            if ui.checkbox(&mut self.studio.config.show_output_panel, "Stream").changed() {
+                                self.studio.config.save();
+                            }
+                            ui.checkbox(&mut self.studio.show_stats, "Stats");
+                            ui.separator();
+                            if ui.button("Pop Out All").clicked() {
+                                self.studio.config.float_scenes_panel = true;
+                                self.studio.config.float_audio_panel = true;
+                                self.studio.config.float_output_panel = true;
+                                self.studio.config.save();
+                                ui.close_menu();
+                            }
+                            if ui.button("Reset Layout").clicked() {
+                                self.studio.reset_layout();
+                                ui.close_menu();
+                            }
+                        });
+                        if ui.add(egui::Button::new(egui::RichText::new("Settings").color(STONE).size(11.5)).fill(egui::Color32::TRANSPARENT).stroke(egui::Stroke::NONE)).clicked() {
+                            self.studio.show_settings = !self.studio.show_settings;
                         }
-                        // Minimize
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("_").color(STONE).size(11.5))
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::NONE)
-                                    .min_size(egui::vec2(28.0, 24.0)),
-                            )
-                            .on_hover_text("Minimize")
-                            .clicked()
-                        {
+                    }
+                    if ui.add(egui::Button::new(egui::RichText::new("Guide").color(STONE).size(11.5)).fill(egui::Color32::TRANSPARENT).stroke(egui::Stroke::NONE)).clicked() {
+                        self.show_guide = !self.show_guide;
+                    }
+
+                    // Compute exact right cluster width so ONLY the empty middle spacer drags the window!
+                    let right_cluster_w = if self.mode == AppMode::PcStudio { 385.0 } else { 126.0 };
+                    let spacer_w = (ui.available_width() - right_cluster_w).max(20.0);
+                    let (drag_rect, drag_resp) = ui.allocate_exact_size(egui::vec2(spacer_w, title_bar_h), egui::Sense::click_and_drag());
+                    let _ = drag_rect;
+                    if drag_resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if drag_resp.double_clicked() {
+                        toggle_maximize = true;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Native-style crisp vector Windows 11 window buttons (ZERO ASCII _ / [ ] / X!)
+                        if draw_win_button(ui, WinBtnKind::Close).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if draw_win_button(ui, if self.is_maximized { WinBtnKind::Restore } else { WinBtnKind::Maximize }).clicked() {
+                            toggle_maximize = true;
+                        }
+                        if draw_win_button(ui, WinBtnKind::Minimize).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
 
-                        ui.separator();
-
                         if self.mode == AppMode::PcStudio {
+                            ui.add_space(6.0);
                             if pill_button(
                                 ui,
-                                if self.studio.game_mode { "Exit Game (F9)" } else { "Game Mode (F9)" },
+                                if self.studio.game_mode { "Exit Game" } else { "Game Mode" },
                                 self.studio.game_mode,
                             )
                             .clicked()
                             {
                                 self.studio.toggle_game_mode();
                             }
+                            ui.add_space(6.0);
                             let m = &self.studio.metrics;
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "RAM {:.0} MB  |  CPU {:.0}%  |  {}",
+                                    "{:.0} MB  ·  {:.0}%  ·  {}",
                                     m.process_ram_mb,
                                     m.cpu_percent,
                                     self.studio.effective_encoder_id()
                                 ))
-                                .small()
+                                .size(11.0)
                                 .color(STONE),
                             );
                         }
@@ -428,14 +432,25 @@ impl eframe::App for LivoraDesktopApp {
                 });
             });
 
-        // Allow dragging the frameless window by the empty title bar area
-        let drag_resp = top_resp.response.interact(egui::Sense::click_and_drag());
-        if drag_resp.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-        if drag_resp.double_clicked() {
-            self.is_maximized = !self.is_maximized;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+        // Custom work-area maximize toggle (NEVER covers the Windows taskbar!)
+        if toggle_maximize {
+            if self.is_maximized {
+                self.is_maximized = false;
+                if let (Some(pos), Some(sz)) = (self.saved_window_pos, self.saved_window_size) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
+                }
+            } else {
+                let info = ctx.input(|i| i.viewport().clone());
+                self.saved_window_pos = info.outer_rect.map(|r| r.min);
+                self.saved_window_size = info.inner_rect.map(|r| r.size());
+                if let Some((wx, wy, ww, wh)) = livora_capture::get_work_area() {
+                    let ppp = ctx.pixels_per_point().max(1.0);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(wx as f32 / ppp, wy as f32 / ppp)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(ww as f32 / ppp, wh as f32 / ppp)));
+                    self.is_maximized = true;
+                }
+            }
         }
 
         // Borderless resize handle on bottom-right corner
@@ -1206,21 +1221,80 @@ fn render_guide_modal(ctx: &egui::Context, show_guide: &mut bool) {
         });
 }
 
+#[derive(Clone, Copy)]
+enum WinBtnKind {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// Crisp vector Windows 11 monochrome window controls (zero ASCII _ / [ ] / X!).
+fn draw_win_button(ui: &mut egui::Ui, kind: WinBtnKind) -> egui::Response {
+    let size = egui::vec2(38.0, 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 0.0, BASALT_HOVER);
+    }
+    let c = rect.center();
+    let col = if resp.hovered() { MARBLE } else { STONE };
+    let stroke = egui::Stroke::new(1.1_f32, col);
+    match kind {
+        WinBtnKind::Minimize => {
+            ui.painter().line_segment(
+                [egui::pos2(c.x - 5.0, c.y + 0.5), egui::pos2(c.x + 5.0, c.y + 0.5)],
+                stroke,
+            );
+        }
+        WinBtnKind::Maximize => {
+            let r = egui::Rect::from_center_size(c, egui::vec2(9.0, 9.0));
+            ui.painter().rect_stroke(r, 1.0, stroke);
+        }
+        WinBtnKind::Restore => {
+            let back = egui::Rect::from_center_size(c + egui::vec2(1.5, -1.5), egui::vec2(7.0, 7.0));
+            let front = egui::Rect::from_center_size(c + egui::vec2(-1.5, 1.5), egui::vec2(7.0, 7.0));
+            ui.painter().rect_stroke(back, 0.5, egui::Stroke::new(1.0_f32, STONE));
+            ui.painter().rect_filled(front, 0.5, if resp.hovered() { BASALT_HOVER } else { OBSIDIAN });
+            ui.painter().rect_stroke(front, 0.5, stroke);
+        }
+        WinBtnKind::Close => {
+            ui.painter().line_segment([egui::pos2(c.x - 4.5, c.y - 4.5), egui::pos2(c.x + 4.5, c.y + 4.5)], stroke);
+            ui.painter().line_segment([egui::pos2(c.x + 4.5, c.y - 4.5), egui::pos2(c.x - 4.5, c.y + 4.5)], stroke);
+        }
+    }
+    resp
+}
+
+/// Exact vector geometry from Android `ic_stream_notification.xml` ("The Bridge", 24x24 viewport).
 fn draw_bridge_emblem(ui: &mut egui::Ui, size: f32, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size + 4.0, size), egui::Sense::hover());
-    let stroke = egui::Stroke::new(1.6_f32, color);
-    let p_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 1.0, rect.top() + 1.5),
-        egui::pos2(rect.left() + size * 0.42, rect.bottom() - 1.5),
-    );
-    ui.painter().rect_stroke(p_rect, 2.0, stroke);
-    let m_x0 = rect.left() + size * 0.50;
-    let m_x1 = rect.right() - 1.0;
-    let m_y0 = rect.top() + 3.0;
-    let m_y1 = rect.bottom() - 3.0;
-    ui.painter().line_segment([egui::pos2(m_x0, m_y0), egui::pos2(m_x1, m_y0)], stroke);
-    ui.painter().line_segment([egui::pos2(m_x1, m_y0), egui::pos2(m_x1, m_y1)], stroke);
-    ui.painter().line_segment([egui::pos2(m_x1, m_y1), egui::pos2(m_x0, m_y1)], stroke);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let s = size / 24.0;
+    let ox = rect.left();
+    let oy = rect.top();
+    let pt = |x: f32, y: f32| egui::pos2(ox + x * s, oy + y * s);
+    let sw = (1.9 * s).max(1.25);
+    let stroke = egui::Stroke::new(sw, color);
+
+    // Portrait phone rounded frame (x: 3..10, y: 5..19, r: 1.8)
+    let phone = egui::Rect::from_min_max(pt(3.0, 5.0), pt(10.0, 19.0));
+    ui.painter().rect_stroke(phone, 1.8 * s, stroke);
+
+    // Landscape PC display bracket open on the left (x: 11.5..21, y: 6.5..17.5, r: 2.5)
+    let r = 2.5;
+    let mut pts = Vec::with_capacity(20);
+    pts.push(pt(11.5, 6.5));
+    pts.push(pt(21.0 - r, 6.5));
+    for i in 0..=4 {
+        let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / 4.0) * std::f32::consts::FRAC_PI_2;
+        pts.push(pt((21.0 - r) + r * a.cos(), (6.5 + r) + r * a.sin()));
+    }
+    pts.push(pt(21.0, 17.5 - r));
+    for i in 0..=4 {
+        let a = (i as f32 / 4.0) * std::f32::consts::FRAC_PI_2;
+        pts.push(pt((21.0 - r) + r * a.cos(), (17.5 - r) + r * a.sin()));
+    }
+    pts.push(pt(11.5, 17.5));
+    ui.painter().add(egui::Shape::line(pts, stroke));
 }
 
 fn build_livora_icon() -> egui::IconData {
@@ -1299,8 +1373,8 @@ fn main() -> eframe::Result<()> {
             .with_title("Livora")
             .with_decorations(false) // Pure frameless OLED title bar
             .with_icon(build_livora_icon())
-            .with_inner_size([1360.0, 800.0])
-            .with_min_inner_size([920.0, 560.0]),
+            .with_inner_size([1120.0, 640.0])
+            .with_min_inner_size([840.0, 480.0]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };

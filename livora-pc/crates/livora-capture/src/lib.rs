@@ -14,7 +14,7 @@ pub use encoder::{build_ffmpeg_args, default_pc_recordings_dir, escape_tee_path,
 pub use engine::{PcStreamEngine, PcStreamStats};
 pub use win32_sys::{
     capture_region_thumbnail, capture_window_thumbnail, enumerate_monitors, enumerate_windows,
-    sample_system_metrics, MonitorInfo, PreviewFrame, SystemMetrics, WindowInfo,
+    get_work_area, sample_system_metrics, MonitorInfo, PreviewFrame, SystemMetrics, WindowInfo,
 };
 
 #[cfg(test)]
