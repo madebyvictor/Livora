@@ -91,6 +91,8 @@ class StreamSession(
     @Volatile private var tornDown: Boolean = false
     @Volatile private var resizing: Boolean = false
     @Volatile private var hasExplicitContentSize: Boolean = false
+    private val encoderGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+    private var contentResizePendingRunnable: Runnable? = null
     private var lastDisplayPortrait: Boolean = config.height >= config.width
     private val displayManager: DisplayManager? =
         context.applicationContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
@@ -295,9 +297,7 @@ class StreamSession(
                 onContentResize = { contentW, contentH ->
                     if (!tornDown && activeCaptureMode == CaptureMode.SCREEN) {
                         hasExplicitContentSize = true
-                        glHandler?.post {
-                            handleContentResize(contentW, contentH)
-                        }
+                        scheduleContentResize(contentW, contentH)
                     }
                 },
                 onContentVisibilityChanged = { visible ->
@@ -313,7 +313,7 @@ class StreamSession(
         }
 
         // 4. Wire encoder output to muxers + replay buffer (strict FIFO order via muxScope)
-        attachEncoderOutputListener(encoder)
+        attachEncoderOutputListener(encoder, encoderGeneration.get())
 
         // 5. Start encoder and begin GL frame-paced render loop into encoder Surface
         encoder.start()
@@ -450,7 +450,7 @@ class StreamSession(
                                     onContentResize = { contentW, contentH ->
                                         if (!tornDown && activeCaptureMode == CaptureMode.SCREEN) {
                                             hasExplicitContentSize = true
-                                            glHandler?.post { handleContentResize(contentW, contentH) }
+                                            scheduleContentResize(contentW, contentH)
                                         }
                                     },
                                     onExternalStop = {
@@ -647,26 +647,30 @@ class StreamSession(
         }
     }
 
-    private fun attachEncoderOutputListener(targetEncoder: MediaCodecVideoEncoder) {
+    private fun attachEncoderOutputListener(targetEncoder: MediaCodecVideoEncoder, gen: Int) {
         targetEncoder.setOutputListener(object : EncoderOutputListener {
             override fun onOutputFormatChanged(format: android.media.MediaFormat) {
+                if (gen != encoderGeneration.get()) return
                 mp4Muxer?.setVideoFormat(format)
             }
 
             override fun onCodecConfig(data: ByteArray, presentationTimeUs: Long) {
+                if (gen != encoderGeneration.get() || resizing) return
                 lastCodecConfig = data.copyOf()
                 muxScope.launch {
+                    if (gen != encoderGeneration.get()) return@launch
                     runCatching { tcpLanMuxer?.writeVideoConfig(data, presentationTimeUs) }
                 }
             }
 
             override fun onEncodedFrame(data: ByteArray, presentationTimeUs: Long, isKeyFrame: Boolean) {
-                if (resizing) return
+                if (resizing || gen != encoderGeneration.get()) return
                 val frame = ReplayBuffer.EncodedFrame(data, presentationTimeUs, isKeyFrame)
 
                 when (stateMachine.state.value) {
                     is StreamState.Live, is StreamState.Degraded -> {
                         muxScope.launch {
+                            if (gen != encoderGeneration.get()) return@launch
                             if (isLanMode) {
                                 runCatching {
                                     tcpLanMuxer?.writeVideo(data, presentationTimeUs, isKeyFrame)
@@ -686,6 +690,7 @@ class StreamSession(
                         replayBuffer.push(frame)
                         if (mp4Muxer != null) {
                             muxScope.launch {
+                                if (gen != encoderGeneration.get()) return@launch
                                 runCatching { mp4Muxer.writeVideo(data, presentationTimeUs, isKeyFrame) }
                             }
                         }
@@ -698,15 +703,28 @@ class StreamSession(
             }
 
             override fun onEndOfStream() {
+                if (gen != encoderGeneration.get()) return
                 Log.i(TAG, "[INFO] Encoder end of stream")
             }
 
             override fun onEncoderError(cause: Throwable) {
-                if (resizing) return
+                if (resizing || gen != encoderGeneration.get()) return
                 Log.e(TAG, "[FAIL] Fatal encoder error: ${cause.message}")
                 stateMachine.onEncoderFatal()
             }
         })
+    }
+
+    private fun scheduleContentResize(contentW: Int, contentH: Int) {
+        val h = glHandler ?: return
+        contentResizePendingRunnable?.let { h.removeCallbacks(it) }
+        val r = Runnable {
+            if (!tornDown && activeCaptureMode == CaptureMode.SCREEN) {
+                handleContentResize(contentW, contentH)
+            }
+        }
+        contentResizePendingRunnable = r
+        h.postDelayed(r, 120L)
     }
 
     /**
@@ -745,7 +763,10 @@ class StreamSession(
         resizing = true
         glRunning = false
         glHandler?.removeCallbacks(glRenderRunnable)
-        Log.i(TAG, "[INFO] Rotating live capture ($reason): ${currentWidth}x${currentHeight} -> ${newW}x${newH}")
+        // Bump generation BEFORE releasing old encoder so zero stale packets slip past SESSION_HELLO.
+        val nextGen = encoderGeneration.incrementAndGet()
+        lastCodecConfig = null
+        Log.i(TAG, "[INFO] Rotating live capture ($reason): ${currentWidth}x${currentHeight} -> ${newW}x${newH} (gen=$nextGen)")
 
         try {
             val oldEncoder = encoder
@@ -770,28 +791,38 @@ class StreamSession(
                     preferHighProfile = true
                 )
             )
-            attachEncoderOutputListener(newEncoder)
+            attachEncoderOutputListener(newEncoder, nextGen)
 
             val newCompositor = OpenGLCompositorImpl()
             newCompositor.initialize(newEncoder.inputSurface())
             newCompositor.setOutputSize(newW, newH)
 
             screenCaptureManager.resize(newW, newH, newCompositor.screenInputSurface())
-            newEncoder.start()
+
+            // Queue SESSION_HELLO on the single-threaded muxScope BEFORE starting newEncoder
+            // so the PC decoder always restarts BEFORE the new SPS/PPS and IDR arrive.
+            val helloLatch = CountDownLatch(1)
+            val std = newEncoder.colorStandardName()
+            val rng = newEncoder.colorRangeName()
+            muxScope.launch {
+                runCatching {
+                    tcpLanMuxer?.sendSessionHelloUpdate(
+                        width = newW,
+                        height = newH,
+                        colorStandard = std,
+                        colorRange = rng
+                    )
+                }
+                helloLatch.countDown()
+            }
+            helloLatch.await(300, TimeUnit.MILLISECONDS)
 
             encoder = newEncoder
             compositor = newCompositor
             currentWidth = newW
             currentHeight = newH
-            lastCodecConfig = null
 
-            // Tell PC receiver over the existing TCP socket so its decoder resizes cleanly!
-            tcpLanMuxer?.sendSessionHelloUpdate(
-                width = newW,
-                height = newH,
-                colorStandard = newEncoder.colorStandardName(),
-                colorRange = newEncoder.colorRangeName()
-            )
+            newEncoder.start()
             newEncoder.requestKeyFrame()
             Log.i(TAG, "[PASS] Live rotation complete: ${newW}x${newH}")
         } catch (t: Throwable) {
@@ -812,6 +843,7 @@ class StreamSession(
         Log.i(TAG, "[INFO] Session teardown")
         glRunning = false
         rotationPendingRunnable?.let { glHandler?.removeCallbacks(it) }
+        contentResizePendingRunnable?.let { glHandler?.removeCallbacks(it) }
         glHandler?.removeCallbacks(glRenderRunnable)
         runCatching { displayManager?.unregisterDisplayListener(displayListener) }
         thermalGovernor.stop()

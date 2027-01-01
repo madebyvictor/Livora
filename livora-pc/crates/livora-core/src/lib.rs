@@ -378,6 +378,7 @@ impl ReceiverEngine {
 
                 let mut decoder: Option<FfmpegNv12Decoder> = None;
                 let mut current_hello: Option<SessionHello> = None;
+                let mut waiting_for_resize_idr = false;
                 let mut rec_audio_mixer = RecordingAudioMixer::new();
                 let mut last_stats_tick = Instant::now();
                 let mut prev_bytes = 0u64;
@@ -488,6 +489,10 @@ impl ReceiverEngine {
                                             t.camera_caps = hello.camera_capabilities.clone();
                                         }
                                         // Stop previous decoder BEFORE spawning new size (clean live rotation!).
+                                        let is_live_resize = current_hello.as_ref().is_some_and(|h| {
+                                            h.width != hello.width || h.height != hello.height
+                                        });
+                                        waiting_for_resize_idr = is_live_resize;
                                         decoder = None;
                                         {
                                             let mut slot = frame_slot.lock();
@@ -522,6 +527,12 @@ impl ReceiverEngine {
                                         }
                                     }
                                     NetEvent::VideoFrame { data, pts_us, is_keyframe } => {
+                                        if waiting_for_resize_idr {
+                                            if !is_keyframe {
+                                                continue;
+                                            }
+                                            waiting_for_resize_idr = false;
+                                        }
                                         // M3 zero-reencode paths run straight on raw Annex-B bytes.
                                         replay_buffer.lock().push(data.clone(), pts_us, is_keyframe);
                                         mp4_recorder.lock().write_video(&data);
@@ -588,6 +599,7 @@ impl ReceiverEngine {
                                         info!("[INFO] Resetting decoder after disconnect: {reason}");
                                         decoder = None;
                                         current_hello = None;
+                                        waiting_for_resize_idr = false;
                                         rec_audio_mixer.clear();
                                         mp4_recorder.lock().stop();
                                         multistream.lock().stop_all();

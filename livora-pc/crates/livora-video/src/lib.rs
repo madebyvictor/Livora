@@ -253,6 +253,7 @@ impl FfmpegNv12Decoder {
             cmd.args(["-hwaccel", "d3d11va"]);
         }
 
+        let size_arg = format!("{}x{}", self.width, self.height);
         cmd.args([
             "-f",
             self.codec.ffmpeg_format(),
@@ -264,6 +265,12 @@ impl FfmpegNv12Decoder {
             "-sn",
             "-fps_mode",
             "passthrough",
+            // Enforce exact output dimensions so a stale/rotated frame can never
+            // desync rawvideo NV12 stride (zero-cost no-op when dimensions already match).
+            "-s",
+            &size_arg,
+            "-sws_flags",
+            "fast_bilinear",
             "-f",
             "rawvideo",
             "-pix_fmt",
