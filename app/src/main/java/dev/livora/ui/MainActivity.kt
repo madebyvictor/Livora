@@ -18,9 +18,13 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import dev.livora.LivoraApp
 import dev.livora.core.service.StreamingForegroundService
 import dev.livora.ui.screens.HomeScreen
@@ -81,25 +85,31 @@ class MainActivity : ComponentActivity() {
                 val mainUiState by mainViewModel.uiState.collectAsState()
                 val streamUiState by streamViewModel.uiState.collectAsState()
 
+                val coroutineScope = rememberCoroutineScope()
                 var showConfig by remember { mutableStateOf(false) }
                 var showStreaming by remember { mutableStateOf(false) }
 
-                // MediaProjection permission launcher
+                // MediaProjection permission launcher (awaits FGS startForeground for Android 14/15!)
                 val projectionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.StartActivityForResult()
                 ) { result ->
                     if (result.resultCode == Activity.RESULT_OK && result.data != null) {
                         val profile = mainUiState.deviceProfile ?: return@rememberLauncherForActivityResult
-                        // Start foreground service before obtaining projection
+                        val dataIntent = result.data!!
                         startForegroundService(StreamingForegroundService.startIntent(this))
-                        streamViewModel.onProjectionGranted(
-                            resultCode = result.resultCode,
-                            data = result.data!!,
-                            profile = profile,
-                            context = this
-                        )
-                        showConfig = false
-                        showStreaming = true
+                        coroutineScope.launch {
+                            withTimeoutOrNull(3000L) {
+                                StreamingForegroundService.isForegroundReady.first { it }
+                            }
+                            streamViewModel.onProjectionGranted(
+                                resultCode = result.resultCode,
+                                data = dataIntent,
+                                profile = profile,
+                                context = this@MainActivity
+                            )
+                            showConfig = false
+                            showStreaming = true
+                        }
                     }
                 }
 
@@ -136,7 +146,9 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onClipCapture = {
                                         streamViewModel.triggerInstantClip { msg ->
-                                            android.widget.Toast.makeText(this@MainActivity, msg, android.widget.Toast.LENGTH_LONG).show()
+                                            runOnUiThread {
+                                                android.widget.Toast.makeText(this@MainActivity, msg, android.widget.Toast.LENGTH_LONG).show()
+                                            }
                                         }
                                     },
                                     onDismiss = {

@@ -230,7 +230,7 @@ impl FfmpegNv12Decoder {
             "-flags",
             "low_delay",
             "-probesize",
-            "32",
+            "65536",
             "-analyzeduration",
             "0",
         ]);

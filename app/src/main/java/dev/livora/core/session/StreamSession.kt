@@ -2,7 +2,11 @@ package dev.livora.core.session
 
 import android.content.Context
 import android.media.projection.MediaProjection
+import android.os.Handler
+import android.os.HandlerThread
 import android.util.Log
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import dev.livora.core.network.ConnectivityMonitor
 import dev.livora.core.network.NetworkEventListener
 import dev.livora.core.network.NetworkType
@@ -126,6 +130,22 @@ class StreamSession(
         context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
     private val thermalGovernor = ThermalGovernor(powerManager, this)
 
+    // Dedicated thread-affine EGL/GLES render thread driving compositor.renderFrame().
+    private var glThread: HandlerThread? = null
+    private var glHandler: Handler? = null
+    @Volatile private var glRunning = false
+    private val frameIntervalMs: Long = (1000L / config.fps.coerceAtLeast(15)).coerceAtLeast(8L)
+    private val glRenderRunnable = object : Runnable {
+        override fun run() {
+            if (!glRunning) return
+            runCatching { compositor.renderFrame() }
+                .onFailure { e -> Log.w(TAG, "[WARN] GL render frame skipped: ${e.message}") }
+            if (glRunning) {
+                glHandler?.postDelayed(this, frameIntervalMs)
+            }
+        }
+    }
+
     val stateMachine = StreamSessionStateMachine(
         onStateChange = { state -> onStateChanged(state) }
     )
@@ -160,9 +180,29 @@ class StreamSession(
             )
         )
 
-        // 2. Initialize GPU compositor bound to encoder input surface (zero CPU copy)
-        compositor.initialize(encoder.inputSurface())
-        compositor.setOutputSize(config.width, config.height)
+        // 2. Initialize GPU compositor on its dedicated EGL render thread (zero CPU copy)
+        val thread = HandlerThread("livora-gl-render").apply { start() }
+        val handler = Handler(thread.looper)
+        glThread = thread
+        glHandler = handler
+
+        val initLatch = CountDownLatch(1)
+        var initError: Throwable? = null
+        handler.post {
+            try {
+                compositor.initialize(encoder.inputSurface())
+                compositor.setOutputSize(config.width, config.height)
+            } catch (t: Throwable) {
+                initError = t
+            } finally {
+                initLatch.countDown()
+            }
+        }
+        initLatch.await(3, TimeUnit.SECONDS)
+        initError?.let {
+            Log.e(TAG, "[FAIL] EGL compositor init failed: ${it.message}", it)
+            throw it
+        }
 
         // 3. Start Screen (MediaProjection) or Camera2 facecam capture -> compositor
         if (config.captureMode == CaptureMode.CAMERA || projection == null) {
@@ -233,8 +273,10 @@ class StreamSession(
             }
         })
 
-        // 5. Start encoder
+        // 5. Start encoder and begin GL frame-paced render loop into encoder Surface
         encoder.start()
+        glRunning = true
+        glHandler?.post(glRenderRunnable)
 
         // 6. Start AAC encoder (for RTMP / local MP4) and dual-track PCM capture
         if (!isLanMode || mp4Muxer != null) {
@@ -494,6 +536,8 @@ class StreamSession(
 
     private fun teardown() {
         Log.i(TAG, "[INFO] Session teardown")
+        glRunning = false
+        glHandler?.removeCallbacks(glRenderRunnable)
         thermalGovernor.stop()
         connectivityMonitor.stop()
         gameAudioCapture.stop()
@@ -508,7 +552,19 @@ class StreamSession(
             runCatching { rtmpMuxer?.disconnect() }
             runCatching { mp4Muxer?.disconnect() }
             replayBuffer.clear()
-            compositor.release()
+            val h = glHandler
+            val t = glThread
+            if (h != null && t != null) {
+                val relLatch = CountDownLatch(1)
+                h.post {
+                    runCatching { compositor.release() }
+                    relLatch.countDown()
+                }
+                relLatch.await(1, TimeUnit.SECONDS)
+                t.quitSafely()
+            }
+            glHandler = null
+            glThread = null
             encoder.release()
         }
     }

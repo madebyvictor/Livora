@@ -85,8 +85,10 @@ class OpenGLCompositorImpl : GpuCompositor {
         // Phase 3: draw facecam PiP here (separate GL pass)
         // Phase 3: draw overlay layers here (text, alerts, counters)
 
-        // Stamp presentation timestamp from the SurfaceTexture
-        eglCore.setPresentationTime(encoderSurface!!, screenRenderer.getTimestamp())
+        // Stamp monotonic presentation timestamp (never 0 on MediaTek/QTI encoders)
+        val rawTs = screenRenderer.getTimestamp()
+        val ptsNs = if (rawTs > 0L) rawTs else System.nanoTime()
+        eglCore.setPresentationTime(encoderSurface!!, ptsNs)
 
         // Present to encoder input surface
         eglCore.swapBuffers(encoderSurface!!)

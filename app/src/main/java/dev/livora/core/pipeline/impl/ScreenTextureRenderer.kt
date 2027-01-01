@@ -131,7 +131,7 @@ class ScreenTextureRenderer {
      */
     fun draw() {
         val st = surfaceTexture ?: return
-        st.updateTexImage()
+        runCatching { st.updateTexImage() }
         st.getTransformMatrix(transformMatrix)
 
         GLES20.glClearColor(0f, 0f, 0f, 1f)

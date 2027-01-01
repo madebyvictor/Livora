@@ -19,6 +19,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import dev.livora.R
 import dev.livora.ui.MainActivity
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 private const val TAG = "[LivoraService]"
 private const val NOTIFICATION_CHANNEL_ID = "livora_streaming"
@@ -83,6 +86,7 @@ class StreamingForegroundService : LifecycleService() {
                     startForeground(NOTIFICATION_ID, notif)
                 }
                 acquireWakeLock()
+                _isForegroundReady.value = true
             }
             ACTION_UPDATE_STATUS -> {
                 val status = intent.getStringExtra(EXTRA_STATUS) ?: "Live"
@@ -91,6 +95,7 @@ class StreamingForegroundService : LifecycleService() {
             }
             ACTION_STOP -> {
                 Log.i(TAG, "[INFO] Service STOP")
+                _isForegroundReady.value = false
                 releaseWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -106,6 +111,7 @@ class StreamingForegroundService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        _isForegroundReady.value = false
         releaseWakeLock()
         Log.i(TAG, "[INFO] Streaming foreground service destroyed")
         super.onDestroy()
@@ -182,6 +188,10 @@ class StreamingForegroundService : LifecycleService() {
         const val ACTION_UPDATE_STATUS = "dev.livora.action.UPDATE_STATUS"
         const val ACTION_STOP = "dev.livora.action.STOP_STREAM"
         const val EXTRA_STATUS = "status"
+
+        private val _isForegroundReady = MutableStateFlow(false)
+        /** True once `startForeground(..., MEDIA_PROJECTION)` has completed (Android 14/15 requirement). */
+        val isForegroundReady: StateFlow<Boolean> = _isForegroundReady.asStateFlow()
 
         fun startIntent(context: Context): Intent =
             Intent(context, StreamingForegroundService::class.java)
