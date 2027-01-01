@@ -102,12 +102,14 @@ class AudioMixer(
                     lastGameL = gL
                     lastGameR = gR
                 } else {
-                    // Wait to re-prime if game buffer truly ran empty; decay smoothly to avoid clicks.
-                    primed = false
-                    lastGameL *= 0.92f
-                    lastGameR *= 0.92f
+                    // Decay smoothly on brief underrun without forcing a full 40 ms silence dip.
+                    lastGameL *= 0.94f
+                    lastGameR *= 0.94f
                     gL = lastGameL
                     gR = lastGameR
+                    if (kotlin.math.abs(lastGameL) < 1f && kotlin.math.abs(lastGameR) < 1f) {
+                        primed = false
+                    }
                 }
 
                 val mixedL = (gL * gGain + mL * mGain).toInt()

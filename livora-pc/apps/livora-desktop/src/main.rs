@@ -248,6 +248,11 @@ impl eframe::App for LivoraDesktopApp {
 
         let snap = self.engine.telemetry();
         let audio = self.engine.audio_controls();
+        if let Some(ref caps) = snap.camera_caps {
+            if !caps.active_facing.is_empty() && caps.active_facing != self.cam_facing {
+                self.cam_facing = caps.active_facing.clone();
+            }
+        }
 
         if self.show_controls {
         egui::SidePanel::left("livora_controls")
@@ -844,7 +849,7 @@ impl eframe::App for LivoraDesktopApp {
                                     ),
                                     (
                                         "OBS & YOUTUBE LIVE",
-                                        "Use OBS Window Capture on the Livora window (or enable Spout2 in Menu). For direct streaming to YouTube, Twitch, Kick, or SRT, add targets under Multistream.",
+                                        "Use OBS Window Capture on the Livora window. (Spout2 DXGI texture sharing is pending.) To relay your phone stream to YouTube, Twitch, Kick, or SRT from PC, add targets under Menu -> Multistream.",
                                     ),
                                     (
                                         "PERFORMANCE & HEAT",
@@ -883,10 +888,10 @@ impl eframe::App for LivoraDesktopApp {
                         .fixed_pos(hud_pos)
                         .show(ctx, |ui| {
                             egui::Frame::none()
-                                .fill(egui::Color32::from_rgba_unmultiplied(10, 12, 16, 200))
+                                .fill(egui::Color32::from_rgba_unmultiplied(10, 10, 10, 220))
                                 .stroke(egui::Stroke::new(
                                     1.0_f32,
-                                    egui::Color32::from_rgba_unmultiplied(90, 110, 140, 110),
+                                    egui::Color32::from_rgb(36, 36, 36),
                                 ))
                                 .rounding(8.0)
                                 .inner_margin(10.0)

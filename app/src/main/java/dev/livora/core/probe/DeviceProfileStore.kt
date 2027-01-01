@@ -46,6 +46,8 @@ class DeviceProfileStore(private val context: Context) {
         val tierName = prefs[Keys.TIER] ?: return@map null
         val recordedAt = prefs[Keys.RECORDED_AT_MS] ?: return@map null
 
+        val tier = runCatching { DeviceTier.valueOf(tierName) }.getOrNull() ?: return@map null
+
         DeviceProfile(
             primaryCodecMime = mime,
             encoderName = encoder,
@@ -54,7 +56,7 @@ class DeviceProfileStore(private val context: Context) {
             maxValidatedBitrateBps = bitrate,
             supports60fps = supports60,
             thermalHeadroomAfterBenchmark = thermal,
-            tier = DeviceTier.valueOf(tierName),
+            tier = tier,
             recordedAtMs = recordedAt
         )
     }

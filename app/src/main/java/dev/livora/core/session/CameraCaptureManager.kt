@@ -61,7 +61,8 @@ class CameraCaptureManager(private val context: Context) {
     fun probeCapabilities(): CameraCapabilitiesInfo {
         var hasFront = false
         var hasBack = false
-        for (id in cameraManager.cameraIdList) {
+        val ids = runCatching { cameraManager.cameraIdList }.getOrDefault(emptyArray())
+        for (id in ids) {
             val chars = runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull() ?: continue
             when (chars.get(CameraCharacteristics.LENS_FACING)) {
                 CameraCharacteristics.LENS_FACING_FRONT -> hasFront = true
@@ -175,13 +176,14 @@ class CameraCaptureManager(private val context: Context) {
     }
 
     private fun findCameraId(lensFacing: Int): String? {
-        for (id in cameraManager.cameraIdList) {
+        val ids = runCatching { cameraManager.cameraIdList }.getOrDefault(emptyArray())
+        for (id in ids) {
             val chars = runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull() ?: continue
             if (chars.get(CameraCharacteristics.LENS_FACING) == lensFacing) {
                 return id
             }
         }
-        return cameraManager.cameraIdList.firstOrNull()
+        return ids.firstOrNull()
     }
 
     @SuppressLint("MissingPermission")
@@ -193,57 +195,73 @@ class CameraCaptureManager(private val context: Context) {
         activeCharacteristics = runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull()
         val handler = bgHandler ?: return
         val gen = ++openGeneration
-        cameraManager.openCamera(
-            id,
-            object : CameraDevice.StateCallback() {
-                override fun onOpened(camera: CameraDevice) {
-                    if (gen != openGeneration || targetSurface == null) {
-                        camera.close()
-                        return
+        runCatching {
+            cameraManager.openCamera(
+                id,
+                object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        if (gen != openGeneration || targetSurface == null) {
+                            camera.close()
+                            return
+                        }
+                        cameraDevice = camera
+                        createSession(camera, gen)
                     }
-                    cameraDevice = camera
-                    createSession(camera)
-                }
-                override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    cameraDevice = null
-                }
-                override fun onError(camera: CameraDevice, error: Int) {
-                    Log.e(TAG, "[FAIL] CameraDevice error=$error")
-                    camera.close()
-                    cameraDevice = null
-                }
-            },
-            handler
-        )
+                    override fun onDisconnected(camera: CameraDevice) {
+                        camera.close()
+                        if (cameraDevice === camera) cameraDevice = null
+                    }
+                    override fun onError(camera: CameraDevice, error: Int) {
+                        Log.e(TAG, "[FAIL] CameraDevice error=$error")
+                        camera.close()
+                        if (cameraDevice === camera) cameraDevice = null
+                    }
+                },
+                handler
+            )
+        }.onFailure { e ->
+            Log.e(TAG, "[FAIL] Failed to open camera $id: ${e.message}")
+        }
     }
 
     @Suppress("DEPRECATION")
-    private fun createSession(camera: CameraDevice) {
+    private fun createSession(camera: CameraDevice, gen: Long) {
         val surface = targetSurface ?: return
         val handler = bgHandler ?: return
-        val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-            addTarget(surface)
-            set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-            set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-            set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-        }
+        val builder = runCatching {
+            camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(surface)
+                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            }
+        }.onFailure { e ->
+            Log.e(TAG, "[FAIL] Failed to build capture request: ${e.message}")
+        }.getOrNull() ?: return
         requestBuilder = builder
 
-        camera.createCaptureSession(
-            listOf(surface),
-            object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    captureSession = session
-                    applyControlParameters()
-                    Log.i(TAG, "[INFO] Camera2 session active (facing=$activeFacing)")
-                }
-                override fun onConfigureFailed(session: CameraCaptureSession) {
-                    Log.e(TAG, "[FAIL] Camera2 session configuration failed")
-                }
-            },
-            handler
-        )
+        runCatching {
+            camera.createCaptureSession(
+                listOf(surface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (gen != openGeneration || targetSurface == null) {
+                            runCatching { session.close() }
+                            return
+                        }
+                        captureSession = session
+                        applyControlParameters()
+                        Log.i(TAG, "[INFO] Camera2 session active (facing=$activeFacing)")
+                    }
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        Log.e(TAG, "[FAIL] Camera2 session configuration failed")
+                    }
+                },
+                handler
+            )
+        }.onFailure { e ->
+            Log.e(TAG, "[FAIL] Failed to create camera session: ${e.message}")
+        }
     }
 
     private fun applyControlParameters() {

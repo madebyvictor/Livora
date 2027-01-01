@@ -15,10 +15,10 @@ Free, ad-free, watermark-free **Android + Windows** USB/LAN capture card and str
 | **YouTube Live via OBS** | **Works today** | Best setup for alerts, overlays, mic processing, and full Game+Mic audio |
 | **YouTube / Kick / Twitch direct from Android** | **Verified live (YouTube)** | Platform picker with real icons, encrypted per-platform keys, rebased zero-based A/V PTS, fixed 16:9 canvas, H.264 CBR + 48 kHz stereo AAC-LC + 2s keyframes |
 | **Floating Gaming Overlay (All 3 Phases)** | **Implemented** | Round movable Livora button, tap-outside dismiss, `Mic`/`Game Audio`/`Clip`/`Pause` (OLED slate)/`Stats`, touch-passthrough **YouTube/Kick/Twitch Live Chat**, live gain & bitrate `More` drawer, saved Profiles, Share-to-Livora, Quick Settings tile |
-| **YouTube / Twitch / SRT Multistream from PC** | **Implemented (video copy + AAC audio)** | `-c:v copy` (0% video re-encode) + mixed Game/Mic 192 kbps AAC-LC audio via loopback TCP |
-| **PC MP4 Recording & 60s Instant Replay** | **Implemented (video copy + AAC audio)** | Saves to `%USERPROFILE%\Videos\Livora\` with live Game/Mic gain & mute applied |
-| **Android Local MP4 Recording & Clips** | **Works today** | Includes mixed AAC-LC audio track |
-| **Windows 11 Virtual Camera (Zoom / Discord / Teams)** | Skeleton only | Requires MSVC + CMake build of `native/vcam-source/` + admin `regsvr32` |
+| **YouTube / Twitch / SRT Multistream from PC** | **Implemented (video copy + AAC audio)** | `-c:v copy` (0% video re-encode) + mixed Game/Mic 192 kbps AAC-LC software audio via loopback TCP (`ffmpeg` required; stream key passed via child process argv) |
+| **PC MP4 Recording & 60s Instant Replay** | **Implemented (video copy + AAC audio)** | Requires `ffmpeg`; saves to `%USERPROFILE%\Videos\Livora\` with live Game/Mic gain & mute applied |
+| **Android Local MP4 Recording & Clips** | **Works today** | Includes mixed AAC-LC audio track for full recordings (instant clips are video-only) |
+| **Windows 11 Virtual Camera (Zoom / Discord / Teams)** | Stub only | SHM bridge exists, but C++17 COM factory & registration (`native/vcam-source/`) return `E_NOTIMPL` until implemented |
 | **YouTube OAuth / Stream Key Auto-Fetch** | Not built yet | Use manual stream key from YouTube Studio |
 
 ---
@@ -71,7 +71,7 @@ Place these next to `livora-desktop.exe` so Livora finds them automatically with
    ```powershell
    cargo run --manifest-path livora-pc/Cargo.toml -p livora-desktop
    ```
-   It opens straight into clean **Capture Card Mode** showing: *"Plug in your phone"*.
+   It opens straight into clean **Capture Card Mode** showing: *"Connect your phone"*.
 2. Plug your phone in with a USB data cable.
 3. Livora automatically:
    - Detects the phone (`adb devices`)
@@ -80,7 +80,7 @@ Place these next to `livora-desktop.exe` so Livora finds them automatically with
    - Launches Livora on your phone in **USB Capture Card** mode at the highest sustained quality preset (up to **1080p60 @ 45 Mbps**, VBR, 0 B-frames)
 4. Tap **Start now** on your phone when Android asks to start casting.
 5. Your phone screen + separate **Game** and **Mic** audio appear on your PC immediately.
-6. Unplugging returns PC cleanly to *"Plug in your phone"*. Replugging reconnects automatically.
+6. Unplugging returns PC cleanly to *"Connect your phone"*. Replugging reconnects automatically.
 
 ---
 
@@ -98,12 +98,13 @@ Use this when you don't want a cable (expect ~25–45 ms latency vs ~15–25 ms 
 
 | Control / Key | Action |
 |---|---|
-| **`Tab`** | Show / hide the full Controls side panel |
-| **`H`** | Show / hide the live Latency / FPS / Bitrate / Audio HUD |
+| **`Tab`** | Show / hide the full Menu side panel |
+| **`H`** | Show / hide the live Latency / FPS / Bitrate / Audio Stats overlay |
 | **`F11`** | Toggle Fullscreen capture card view |
 | **`R`** | Rotate video 90° clockwise (0° / 90° / 180° / 270°) |
+| **`F1`** | Show / hide the built-in offline User Guide |
 | **`Ctrl + Shift + F9`** | Global hotkey — save last **60s Instant Replay** MP4 clip (works while a game is focused) |
-| **Top-right quick bar** | One-click `Controls`, `HUD`, `Game` mute, `Mic` mute |
+| **Top-right quick bar** | One-click `Menu`, `Stats`, `Rotate`, `Full`, `Game` mute, `Mic` mute, `Guide` |
 | **Audio Mixer (in panel)** | Independent `Game` and `Mic` gain sliders (`0x`–`2x`), mute toggles, and real peak meters |
 | **Camera2 Controls (in panel)** | Switch `Screen` / `Camera` mode, Flip Front/Back, Zoom, EV exposure, Torch, Autofocus |
 | **Request IDR Keyframe** | Force an immediate clean keyframe if you ever notice visual corruption |
@@ -117,9 +118,9 @@ Use this when you don't want a cable (expect ~25–45 ms latency vs ~15–25 ms 
 2. Press **`Tab`** to hide the side panel and **`H`** to hide the HUD so only clean phone video is visible.
 3. In **OBS Studio**:
    - Add **Sources -> + -> Window Capture** (or **Game Capture** -> Mode: *Capture specific window*).
-   - Select **`Livora 2.0 Receiver`**.
+   - Select **`Livora`**.
    - *(Optional, Windows 10/11)* In Window Capture, set **Capture Method** to *Windows 10 (1903 and up)* for crisp capture even behind other windows.
-   - *(Optional)* Add **Application Audio Capture (BETA)** targeting `Livora 2.0 Receiver` so phone audio gets its own OBS mixer fader (use the Game/Mic sliders in Livora to balance them).
+   - *(Optional)* Add **Application Audio Capture (BETA)** targeting `Livora` so phone audio gets its own OBS mixer fader (use the Game/Mic sliders in Livora to balance them).
 4. Arrange your phone feed inside your horizontal (16:9) or vertical (9:16) OBS canvas and click **Start Streaming** to YouTube / Twitch / Kick.
 
 ### About Spout2 (`obs-spout2-plugin`)
@@ -156,9 +157,9 @@ You can stream directly from your Android phone to **YouTube**, **Kick**, **Twit
 ### Method B — Phone -> PC Livora -> OBS -> YouTube / Kick / Twitch *(Best for Overlays)*
 - Best visual quality (up to **100 Mbps** into PC over USB, OBS encodes cleanly for your platform), full independent **Game + Mic** faders, alerts, overlays, chat, and webcam scenes.
 
-### Method C — PC Multistream Fan-Out (`Multistream Fan-Out` in panel)
-- Sends incoming H.264/HEVC straight to multiple RTMP/RTMPS/SRT URLs (e.g. YouTube + Kick + Twitch simultaneously) with **0% video re-encoding** (`-c:v copy`) plus mixed **Game + Mic 192 kbps AAC-LC audio** (respecting your live PC volume sliders and mute buttons).
-- Note: Falls back cleanly to video-only if neither Game nor Mic audio is active on the phone.
+### Method C — PC Multistream Fan-Out (`Multistream` in Menu)
+- Sends incoming H.264/HEVC straight to multiple RTMP/RTMPS/SRT URLs (e.g. YouTube + Kick + Twitch simultaneously) with **0% video re-encoding** (`-c:v copy`) plus mixed **Game + Mic 192 kbps AAC-LC software audio** (respecting your live PC volume sliders and mute buttons). Requires `ffmpeg` on `PATH`.
+- Note: Falls back cleanly to video-only if neither Game nor Mic audio is enabled on the phone. Stream keys are passed to the local `ffmpeg` child process via command-line arguments.
 
 ---
 
@@ -193,7 +194,7 @@ Keep total control during BGMI, Free Fire, CODM, or any mobile game without leav
   - **Record MP4 (0% CPU)**: Remuxes raw video stream (`-c:v copy`) + mixed Game/Mic 192 kbps AAC-LC audio directly to `%USERPROFILE%\Videos\Livora\`.
   - **Save 60s Clip (`Ctrl+Shift+F9`)**: Exports up to the last 60 seconds aligned to a clean keyframe with synchronized mixed Game/Mic audio (falls back to video-only if no audio arrived).
 - **Android Phone:**
-  - Toggle **Local Recording** on the config screen, or tap **`[CLIP] Replay`** while live to save clips to `Movies/Livora/Clips/` (**includes audio** for full recordings).
+  - Toggle **Local Recording** on the config screen, or tap **`Clip`** while live to save clips to `Movies/Livora/Clips/` (**includes audio** for full recordings; instant clips are video-only).
 
 ---
 
@@ -202,13 +203,13 @@ Keep total control during BGMI, Free Fire, CODM, or any mobile game without leav
 | Symptom | Cause | Fix |
 |---|---|---|
 | **PC says `adb.exe not found`** | `platform-tools` not installed or not beside exe | Run `winget install Google.PlatformTools` or place `adb.exe` next to `livora-desktop.exe` |
-| **PC says `Plug in your phone` while plugged in** | Charge-only cable, bad hub, or USB debugging OFF | Try a different data cable, plug into a rear motherboard port, verify **USB debugging** is ON |
+| **PC says `Connect your phone` while plugged in** | Charge-only cable, bad hub, or USB debugging OFF | Try a different data cable, plug into a rear motherboard port, verify **USB debugging** is ON |
 | **PC says `Tap 'Allow USB debugging'`** | First-time phone authorization prompt | Unlock your phone and tap **Always allow -> OK** |
 | **PC says `ffmpeg not found on PATH`** | Decoder binary missing | Run `winget install Gyan.FFmpeg` and restart Livora |
 | **No Game audio (Mic works)** | Phone below Android 10, or game blocks capture | `AudioPlaybackCapture` requires **Android 10+ (API 29+)**; some apps opt out via manifest |
 | **No Mic audio** | Permission denied or muted | Grant Microphone permission in Android app settings; check PC quick bar `Mic` isn't muted |
 | **Black preview on PC** | Capture stopped or IDR missed | Tap **Request IDR Keyframe** in Controls, or ensure `ffmpeg` is installed |
-| **Colors look washed out / crushed** | Old build mismatch | Confirm Android & PC are both updated to Livora 2.0 Chapter 07 (dynamic BT.709/601/2020 shader) |
+| **Colors look washed out / crushed** | Old build mismatch | Confirm Android & PC are both updated to Livora 2.0 (Chapter 15 hardening + dynamic BT.709/601/2020 shader) |
 | **Frame drops / stutter** | Phone overheating or USB hub | Plug straight into rear USB port; drop preset from `1080p60 Max (45 Mbps)` to `1080p60 High (30 Mbps)` or `720p60` |
 | **Battery drains while gaming** | Low-power USB-A port | Use a **USB-C to USB-C** port for higher charging current |
 | **Rust build fails: `link.exe not found`** | Missing MSVC Build Tools | Install `Microsoft.VisualStudio.2022.BuildTools` with the C++ workload (`VCTools`) |

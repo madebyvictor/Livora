@@ -46,7 +46,7 @@ interface DualAudioTrackListener {
  */
 class GameAudioCapture(private val listener: DualAudioTrackListener) {
 
-    private var audioRecord: AudioRecord? = null
+    @Volatile private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
     private val running = AtomicBoolean(false)
 
@@ -81,6 +81,7 @@ class GameAudioCapture(private val listener: DualAudioTrackListener) {
             val config = AudioPlaybackCaptureConfiguration.Builder(projection)
                 .addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                 .build()
 
             val format = AudioFormat.Builder()

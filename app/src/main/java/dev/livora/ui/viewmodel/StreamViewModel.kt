@@ -108,6 +108,7 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     private var bitrateJob: kotlinx.coroutines.Job? = null
     private var rttJob: kotlinx.coroutines.Job? = null
     private var errorJob: kotlinx.coroutines.Job? = null
+    private var micSilencedJob: kotlinx.coroutines.Job? = null
     private var notifJob: kotlinx.coroutines.Job? = null
 
     private fun cancelSessionJobs() {
@@ -115,11 +116,13 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         bitrateJob?.cancel()
         rttJob?.cancel()
         errorJob?.cancel()
+        micSilencedJob?.cancel()
         notifJob?.cancel()
         stateJob = null
         bitrateJob = null
         rttJob = null
         errorJob = null
+        micSilencedJob = null
         notifJob = null
     }
 
@@ -149,10 +152,13 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             if (profile != null) {
                 latestProfile = profile
                 val presets = StreamSessionConfig.presetsForMode(profile, _uiState.value.targetMode)
+                val first = presets.firstOrNull()
                 _uiState.update {
                     it.copy(
                         availablePresets = presets,
-                        selectedPreset = presets.firstOrNull()
+                        selectedPreset = first,
+                        selectedFps = first?.fps ?: it.selectedFps,
+                        customBitrateMbps = (first?.bitrateBps?.div(1_000_000) ?: it.customBitrateMbps).coerceIn(5, 100)
                     )
                 }
             }
@@ -194,6 +200,7 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 OverlayAction.TOGGLE_GAME -> {
                     session.toggleGameMute()
+                    pushLiveNotification(ctx)
                     pushOverlayTelemetry()
                 }
                 OverlayAction.SAVE_CLIP -> {
@@ -330,13 +337,16 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         val validPort = port.takeIf { it in 1..65535 } ?: DEFAULT_PC_PORT
         pcPrefs.edit().putInt(KEY_PC_PORT, validPort).apply()
         val usbPresets = StreamSessionConfig.availableUsbPresets(profile)
+        val first = usbPresets.firstOrNull()
         _uiState.update {
             it.copy(
                 targetMode = StreamTargetMode.PC_USB,
                 captureMode = CaptureMode.SCREEN,
                 pcPort = validPort,
                 availablePresets = usbPresets,
-                selectedPreset = usbPresets.firstOrNull(),
+                selectedPreset = first,
+                selectedFps = first?.fps ?: it.selectedFps,
+                customBitrateMbps = (first?.bitrateBps?.div(1_000_000) ?: it.customBitrateMbps).coerceIn(5, 100),
                 enableGameAudio = true,
                 enableMicAudio = true,
                 error = null
@@ -349,13 +359,14 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /** Start a Camera2 facecam session directly (no MediaProjection dialog required). */
-    fun startCameraSession(profile: DeviceProfile, context: Context) {
-        startSession(projection = null, profile = profile, context = context)
+    fun startCameraSession(profile: DeviceProfile, context: Context): Boolean {
+        return startSession(projection = null, profile = profile, context = context)
     }
 
     fun setPcEndpoint(host: String, portText: String) {
         val trimmedHost = host.trim()
-        val parsedPort = portText.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: DEFAULT_PC_PORT
+        val parsedPort = portText.trim().toIntOrNull()?.takeIf { it in 1..65535 }
+            ?: _uiState.value.pcPort
         pcPrefs.edit()
             .putString(KEY_PC_HOST, trimmedHost)
             .putInt(KEY_PC_PORT, parsedPort)
@@ -423,12 +434,41 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     fun applyProfile(profile: SavedStreamProfile) {
         setTargetMode(profile.targetMode)
         if (profile.targetMode == StreamTargetMode.RTMP_ONLY) {
-            selectPlatform(profile.platform)
+            val targetPlatform = profile.platform
+            _uiState.update { current ->
+                current.copy(
+                    selectedPlatform = targetPlatform,
+                    hasStreamKey = current.platformSaved[targetPlatform] == true,
+                    selectedFps = profile.fps.coerceAtMost(60),
+                    customBitrateMbps = profile.bitrateMbps.coerceIn(
+                        targetPlatform.minBitrateMbps,
+                        targetPlatform.maxBitrateMbps
+                    ),
+                    error = null
+                )
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { streamKeyStore.saveSelectedPlatform(targetPlatform) }
+                val savedUrl = runCatching { streamKeyStore.rtmpUrl(targetPlatform) }.getOrNull() ?: targetPlatform.defaultUrl
+                val hasCreds = runCatching { streamKeyStore.hasCredentials(targetPlatform) }.getOrDefault(false)
+                _uiState.update { current ->
+                    if (current.selectedPlatform == targetPlatform) {
+                        current.copy(
+                            rtmpUrl = savedUrl,
+                            hasStreamKey = hasCreds,
+                            platformSaved = current.platformSaved + (targetPlatform to hasCreds)
+                        )
+                    } else {
+                        current
+                    }
+                }
+            }
+        } else {
+            setSelectedFps(profile.fps)
+            setCustomBitrateMbps(profile.bitrateMbps)
         }
         setCaptureMode(profile.captureMode)
         setCodecChoice(profile.codecChoice)
-        setSelectedFps(profile.fps)
-        setCustomBitrateMbps(profile.bitrateMbps)
         setThermalMode(profile.thermalMode)
         setGameAudio(profile.enableGameAudio)
         setMicAudio(profile.enableMicAudio)
@@ -440,9 +480,9 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(savedProfiles = updated) }
     }
 
-    fun saveStreamKey(rtmpUrl: String, streamKey: String) {
+    fun saveStreamKey(rtmpUrl: String, streamKey: String): Boolean {
         val platform = _uiState.value.selectedPlatform
-        try {
+        return try {
             streamKeyStore.save(platform, rtmpUrl, streamKey)
             val cleanUrl = rtmpUrl.trim().trimEnd('/')
             _uiState.update { current ->
@@ -454,8 +494,10 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             Log.i(TAG, "[INFO] Saved stream credentials for ${platform.id}")
+            true
         } catch (e: IllegalArgumentException) {
             _uiState.update { it.copy(error = e.message) }
+            false
         }
     }
 
@@ -581,7 +623,16 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         activeSession = session
 
         stateJob = session.state.onEach { state ->
-            _uiState.update { it.copy(streamState = state) }
+            _uiState.update {
+                it.copy(
+                    streamState = state,
+                    thermalWarning = when (state) {
+                        is StreamState.Degraded -> state.reason
+                        is StreamState.Live, is StreamState.Resumed -> null
+                        else -> it.thermalWarning
+                    }
+                )
+            }
             forwardStateToService(state, context)
             if (state is StreamState.Ended) {
                 _uiState.update { it.copy(measuredBitrateKbps = 0L, rttMs = 0L, thermalWarning = null) }
@@ -589,7 +640,7 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 activeSession = null
                 OverlayControllerService.updateTelemetry(OverlayTelemetry(isLive = false))
                 runCatching { context.stopService(OverlayControllerService.stopIntent(context)) }
-                context.startService(StreamingForegroundService.stopIntent(context))
+                runCatching { context.startService(StreamingForegroundService.stopIntent(context)) }
             }
         }.launchIn(viewModelScope)
 
@@ -605,6 +656,15 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             if (msg != null) {
                 _uiState.update { it.copy(error = msg) }
             }
+        }.launchIn(viewModelScope)
+
+        micSilencedJob = session.micSilenced.onEach { silenced ->
+            if (silenced) {
+                _uiState.update {
+                    it.copy(thermalWarning = "Microphone silenced by another app (e.g. Discord or in-game VC)")
+                }
+            }
+            pushOverlayTelemetry()
         }.launchIn(viewModelScope)
 
         notifJob = viewModelScope.launch {
@@ -697,6 +757,7 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 fps = session.targetFps(),
                 batteryTempC = session.readBatteryTempC(),
                 micMuted = session.isMicMuted(),
+                micBlocked = session.micSilenced.value,
                 gameMuted = session.isGameMuted(),
                 micGainPercent = session.micGainPercent(),
                 gameGainPercent = session.gameGainPercent(),
@@ -707,22 +768,26 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun forwardStateToService(state: StreamState, context: Context) {
         when (state) {
-            is StreamState.Connecting -> context.startService(
-                StreamingForegroundService.updateStatusIntent(
-                    context = context,
-                    status = "Connecting...",
-                    startMs = _uiState.value.sessionStartMs
+            is StreamState.Connecting -> runCatching {
+                context.startService(
+                    StreamingForegroundService.updateStatusIntent(
+                        context = context,
+                        status = "Connecting...",
+                        startMs = _uiState.value.sessionStartMs
+                    )
                 )
-            )
+            }
             is StreamState.Live, is StreamState.Resumed -> pushLiveNotification(context)
             is StreamState.Degraded -> pushLiveNotification(context, prefix = "Reduced")
-            is StreamState.Reconnecting -> context.startService(
-                StreamingForegroundService.updateStatusIntent(
-                    context = context,
-                    status = "Reconnecting (attempt ${state.attempt})...",
-                    startMs = _uiState.value.sessionStartMs
+            is StreamState.Reconnecting -> runCatching {
+                context.startService(
+                    StreamingForegroundService.updateStatusIntent(
+                        context = context,
+                        status = "Reconnecting (attempt ${state.attempt})...",
+                        startMs = _uiState.value.sessionStartMs
+                    )
                 )
-            )
+            }
             is StreamState.Ended, is StreamState.Idle -> return
         }
     }
@@ -772,10 +837,6 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun clearError() {
-        _uiState.update { it.copy(error = null) }
-    }
-
     private fun buildRecordingPath(context: Context): String {
         val dir = context.getExternalFilesDir("recordings") ?: context.filesDir
         dir.mkdirs()
@@ -784,6 +845,12 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        val ctx = getApplication<Application>()
         activeSession?.stop()
+        activeSession = null
+        cancelSessionJobs()
+        OverlayControllerService.updateTelemetry(OverlayTelemetry(isLive = false))
+        runCatching { ctx.stopService(OverlayControllerService.stopIntent(ctx)) }
+        runCatching { ctx.startService(StreamingForegroundService.stopIntent(ctx)) }
     }
 }

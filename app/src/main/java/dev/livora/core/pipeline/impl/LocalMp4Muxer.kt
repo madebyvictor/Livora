@@ -10,6 +10,7 @@ import dev.livora.core.pipeline.StreamDestination
 import dev.livora.core.pipeline.StreamMuxer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "[LivoraMp4]"
@@ -28,8 +29,17 @@ private const val TAG = "[LivoraMp4]"
 class LocalMp4Muxer(private var expectAudio: Boolean = false) : StreamMuxer {
 
     private var muxer: MediaMuxer? = null
+    private var outputPath: String? = null
     private var videoTrack = -1
     private var audioTrack = -1
+    private var wroteAnySample = false
+    private var baseOriginWallUs = 0L
+    private var videoBaseRawUs = -1L
+    private var videoBaseOutUs = 0L
+    private var lastVideoPtsUs = -1L
+    private var audioBaseRawUs = -1L
+    private var audioBaseOutUs = 0L
+    private var lastAudioPtsUs = -1L
     private val _isConnected = AtomicBoolean(false)
     @Volatile private var started = false
     private val lock = Any()
@@ -48,8 +58,19 @@ class LocalMp4Muxer(private var expectAudio: Boolean = false) : StreamMuxer {
         val file = destination as? StreamDestination.LocalFile
             ?: throw MuxerConnectionException("LocalMp4Muxer requires a LocalFile destination")
 
-        muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        _isConnected.set(true)
+        synchronized(lock) {
+            muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            outputPath = file.absolutePath
+            wroteAnySample = false
+            baseOriginWallUs = 0L
+            videoBaseRawUs = -1L
+            videoBaseOutUs = 0L
+            lastVideoPtsUs = -1L
+            audioBaseRawUs = -1L
+            audioBaseOutUs = 0L
+            lastAudioPtsUs = -1L
+            _isConnected.set(true)
+        }
         Log.i(TAG, "[INFO] Local MP4 muxer opened: ${file.absolutePath}")
     }
 
@@ -58,47 +79,75 @@ class LocalMp4Muxer(private var expectAudio: Boolean = false) : StreamMuxer {
         presentationTimeUs: Long,
         isKeyFrame: Boolean
     ) = withContext(Dispatchers.IO) {
-        val m = muxer ?: return@withContext
-        if (!_isConnected.get()) return@withContext
-
-        // The first data we receive may be the codec config (SPS/PPS).
-        // MediaMuxer requires we call addTrack() with the output format before start().
-        // Since we use async MediaCodec, we get the format via onOutputFormatChanged.
-        // The session wires the format here via setVideoFormat().
-        if (!started) {
-            Log.w(TAG, "[WARN] MP4 muxer received frame before start — dropping")
-            return@withContext
-        }
-
-        try {
-            val buf = java.nio.ByteBuffer.wrap(data)
-            val info = MediaCodec.BufferInfo().apply {
-                offset = 0
-                size = data.size
-                this.presentationTimeUs = presentationTimeUs
-                flags = if (isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+        synchronized(lock) {
+            val m = muxer ?: return@withContext
+            if (!_isConnected.get()) return@withContext
+            if (!started) {
+                Log.w(TAG, "[WARN] MP4 muxer received frame before start -- dropping")
+                return@withContext
             }
-            m.writeSampleData(videoTrack, buf, info)
-        } catch (e: Exception) {
-            throw MuxerWriteException("MP4 video write failed", e)
+
+            try {
+                val rebased = rebasePtsLocked(isVideo = true, rawPtsUs = presentationTimeUs)
+                val buf = java.nio.ByteBuffer.wrap(data)
+                val info = MediaCodec.BufferInfo().apply {
+                    offset = 0
+                    size = data.size
+                    this.presentationTimeUs = rebased
+                    flags = if (isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                }
+                m.writeSampleData(videoTrack, buf, info)
+                wroteAnySample = true
+            } catch (e: Exception) {
+                throw MuxerWriteException("MP4 video write failed", e)
+            }
         }
     }
 
     override suspend fun writeAudio(data: ByteArray, presentationTimeUs: Long): Unit =
         withContext(Dispatchers.IO) {
-            val m = muxer ?: return@withContext
-            if (!started || audioTrack < 0) return@withContext
-            runCatching {
-                val buf = java.nio.ByteBuffer.wrap(data)
-                val info = MediaCodec.BufferInfo().apply {
-                    offset = 0
-                    size = data.size
-                    this.presentationTimeUs = presentationTimeUs
+            synchronized(lock) {
+                val m = muxer ?: return@withContext
+                if (!_isConnected.get() || !started || audioTrack < 0) return@withContext
+                runCatching {
+                    val rebased = rebasePtsLocked(isVideo = false, rawPtsUs = presentationTimeUs)
+                    val buf = java.nio.ByteBuffer.wrap(data)
+                    val info = MediaCodec.BufferInfo().apply {
+                        offset = 0
+                        size = data.size
+                        this.presentationTimeUs = rebased
+                    }
+                    m.writeSampleData(audioTrack, buf, info)
+                    wroteAnySample = true
                 }
-                m.writeSampleData(audioTrack, buf, info)
             }
             Unit
         }
+
+    private fun rebasePtsLocked(isVideo: Boolean, rawPtsUs: Long): Long {
+        val nowUs = System.nanoTime() / 1000L
+        if (baseOriginWallUs == 0L) baseOriginWallUs = nowUs
+        val wallRelUs = (nowUs - baseOriginWallUs).coerceAtLeast(0L)
+        return if (isVideo) {
+            if (videoBaseRawUs < 0L || rawPtsUs < videoBaseRawUs) {
+                videoBaseRawUs = rawPtsUs
+                videoBaseOutUs = if (lastVideoPtsUs >= 0L) lastVideoPtsUs + 16_667L else wallRelUs
+            }
+            var pts = (videoBaseOutUs + (rawPtsUs - videoBaseRawUs)).coerceAtLeast(0L)
+            if (lastVideoPtsUs >= 0L && pts <= lastVideoPtsUs) pts = lastVideoPtsUs + 1_000L
+            lastVideoPtsUs = pts
+            pts
+        } else {
+            if (audioBaseRawUs < 0L || rawPtsUs < audioBaseRawUs) {
+                audioBaseRawUs = rawPtsUs
+                audioBaseOutUs = if (lastAudioPtsUs >= 0L) lastAudioPtsUs + 21_333L else wallRelUs
+            }
+            var pts = (audioBaseOutUs + (rawPtsUs - audioBaseRawUs)).coerceAtLeast(0L)
+            if (lastAudioPtsUs >= 0L && pts <= lastAudioPtsUs) pts = lastAudioPtsUs + 1_000L
+            lastAudioPtsUs = pts
+            pts
+        }
+    }
 
     /** Register encoder video output format; starts muxer once all expected tracks are ready. */
     fun setVideoFormat(format: MediaFormat) {
@@ -133,16 +182,51 @@ class LocalMp4Muxer(private var expectAudio: Boolean = false) : StreamMuxer {
     }
 
     override suspend fun disconnect(): Unit = withContext(Dispatchers.IO) {
-        _isConnected.set(false)
-        val m = muxer ?: return@withContext
-        runCatching {
-            if (started) m.stop()
-            m.release()
+        var failedOrEmptyPath: String? = null
+        synchronized(lock) {
+            _isConnected.set(false)
+            val m = muxer
+            val wasStarted = started
+            val hadSamples = wroteAnySample
+            val path = outputPath
+            muxer = null
+            outputPath = null
+            started = false
+            wroteAnySample = false
+            videoTrack = -1
+            audioTrack = -1
+            baseOriginWallUs = 0L
+            videoBaseRawUs = -1L
+            videoBaseOutUs = 0L
+            lastVideoPtsUs = -1L
+            audioBaseRawUs = -1L
+            audioBaseOutUs = 0L
+            lastAudioPtsUs = -1L
+
+            if (m != null) {
+                val stopOk = if (wasStarted && hadSamples) {
+                    runCatching { m.stop() }.onFailure {
+                        Log.w(TAG, "[WARN] MP4 muxer stop failed: ${it.message}")
+                    }.isSuccess
+                } else {
+                    false
+                }
+                runCatching { m.release() }.onFailure {
+                    Log.w(TAG, "[WARN] MP4 muxer release failed: ${it.message}")
+                }
+                if (!stopOk && path != null) {
+                    failedOrEmptyPath = path
+                }
+            }
         }
-        muxer = null
-        started = false
-        videoTrack = -1
-        audioTrack = -1
+        failedOrEmptyPath?.let { path ->
+            runCatching {
+                val f = File(path)
+                if (f.exists() && f.delete()) {
+                    Log.i(TAG, "[INFO] Removed incomplete MP4 file: $path")
+                }
+            }
+        }
         Log.i(TAG, "[INFO] Local MP4 muxer closed")
     }
 }

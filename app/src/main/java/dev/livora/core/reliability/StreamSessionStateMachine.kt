@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,7 +20,7 @@ private const val TAG = "[LivoraStateMachine]"
  * Enforces valid state transitions for a streaming session.
  *
  * Design constraints:
- *   - Only transitions listed in [validTransitions] are allowed.
+ *   - Only transitions listed in each public API call are allowed.
  *     Any other transition is a programming error and logged as [WARN].
  *   - Reconnect backoff is exponential with a hard cap.
  *   - Application-layer rejections ([EndCause.AUTH_REJECTED], [EndCause.API_REJECTION])
@@ -50,57 +51,72 @@ class StreamSessionStateMachine(
     // Public transition API
     // -------------------------------------------------------------------------
 
+    @Synchronized
     fun startConnecting() = transition(from = StreamState.Idle::class, to = StreamState.Connecting)
 
-    fun onConnected() = transition(from = StreamState.Connecting::class, to = StreamState.Live)
+    @Synchronized
+    fun onConnected() {
+        val current = _state.value
+        if (current is StreamState.Reconnecting) {
+            reconnectJob?.cancel()
+            reconnectAttempt = 0
+            val elapsed = System.currentTimeMillis() - reconnectStartMs
+            Log.i(TAG, "[INFO] Reconnected after ${elapsed}ms")
+            transitionToLocked(StreamState.Resumed, allowedFrom = setOf(StreamState.Reconnecting::class))
+            transitionToLocked(StreamState.Live, allowedFrom = setOf(StreamState.Resumed::class))
+            return
+        }
+        transitionToLocked(StreamState.Live, allowedFrom = setOf(StreamState.Connecting::class))
+    }
 
-    fun onConnectionTimeout() = transitionTo(
+    @Synchronized
+    fun onConnectionTimeout() = transitionToLocked(
         StreamState.Ended(EndCause.CONNECTION_TIMEOUT),
         allowedFrom = setOf(StreamState.Connecting::class)
     )
 
-    fun onDegraded(reason: String) = transitionTo(
+    @Synchronized
+    fun onDegraded(reason: String) = transitionToLocked(
         StreamState.Degraded(reason),
         allowedFrom = setOf(StreamState.Live::class, StreamState.Degraded::class)
-    )
-
-    fun onConditionsRestored() = transitionTo(
-        StreamState.Live,
-        allowedFrom = setOf(StreamState.Degraded::class)
     )
 
     /**
      * Called when the socket closes or send failures pass the threshold.
      * Starts the exponential-backoff reconnect loop.
      */
+    @Synchronized
     fun onNetworkLost() {
         val current = _state.value
         if (current !is StreamState.Live &&
             current !is StreamState.Degraded &&
             current !is StreamState.Reconnecting
         ) {
-            Log.w(TAG, "[WARN] onNetworkLost ignored — current state: $current")
+            Log.w(TAG, "[WARN] onNetworkLost ignored -- current state: $current")
             return
         }
-        // If already reconnecting (e.g. write fail during reconnect window), reset the loop
+        // Ignore bursts of write errors while a reconnect attempt is already waiting.
         if (current is StreamState.Reconnecting) {
-            reconnectJob?.cancel()
+            if (reconnectJob?.isActive == true) {
+                return
+            }
         } else {
             reconnectAttempt = 0
             reconnectStartMs = System.currentTimeMillis()
         }
-        scheduleNextReconnect()
+        scheduleNextReconnectLocked()
     }
 
     /**
      * Called by [ConnectivityManager.NetworkCallback] when connectivity returns.
      * Skips the current backoff wait and tries immediately.
      */
+    @Synchronized
     fun onNetworkAvailable() {
-        reconnectJob?.cancel()
         if (_state.value is StreamState.Reconnecting) {
-            Log.i(TAG, "[INFO] Network available — immediate reconnect attempt")
-            scheduleNextReconnect(immediate = true)
+            reconnectJob?.cancel()
+            Log.i(TAG, "[INFO] Network available -- immediate reconnect attempt")
+            scheduleNextReconnectLocked(immediate = true)
         }
     }
 
@@ -109,29 +125,35 @@ class StreamSessionStateMachine(
      * response, or any application-layer rejection. This sets [EndCause] correctly
      * and bypasses the reconnect loop entirely.
      */
+    @Synchronized
     fun endWithApplicationRejection(cause: EndCause) {
         require(cause == EndCause.AUTH_REJECTED || cause == EndCause.API_REJECTION) {
             "Use this method only for application-layer rejections"
         }
         reconnectJob?.cancel()
-        transitionTo(StreamState.Ended(cause), allowedFrom = setOf(
+        transitionToLocked(StreamState.Ended(cause), allowedFrom = setOf(
             StreamState.Connecting::class,
+            StreamState.Live::class,
+            StreamState.Degraded::class,
             StreamState.Reconnecting::class
         ))
     }
 
+    @Synchronized
     fun onResumed() {
         val elapsed = System.currentTimeMillis() - reconnectStartMs
         val shouldFlushBuffer = elapsed < stalenessWindowMs
-        Log.i(TAG, "[INFO] Resumed after ${elapsed}ms — flush buffered frames: $shouldFlushBuffer")
-        transitionTo(StreamState.Resumed, allowedFrom = setOf(StreamState.Reconnecting::class))
-        // Immediately transition to Live after Resumed
-        transitionTo(StreamState.Live, allowedFrom = setOf(StreamState.Resumed::class))
+        Log.i(TAG, "[INFO] Resumed after ${elapsed}ms -- flush buffered frames: $shouldFlushBuffer")
+        reconnectJob?.cancel()
+        reconnectAttempt = 0
+        transitionToLocked(StreamState.Resumed, allowedFrom = setOf(StreamState.Reconnecting::class))
+        transitionToLocked(StreamState.Live, allowedFrom = setOf(StreamState.Resumed::class))
     }
 
+    @Synchronized
     fun onEncoderFatal() {
         reconnectJob?.cancel()
-        transitionTo(
+        transitionToLocked(
             StreamState.Ended(EndCause.ENCODER_FATAL),
             allowedFrom = setOf(
                 StreamState.Connecting::class,
@@ -142,9 +164,10 @@ class StreamSessionStateMachine(
         )
     }
 
+    @Synchronized
     fun stopByUser() {
         reconnectJob?.cancel()
-        transitionTo(
+        transitionToLocked(
             StreamState.Ended(EndCause.USER_STOPPED),
             allowedFrom = setOf(
                 StreamState.Connecting::class,
@@ -155,19 +178,24 @@ class StreamSessionStateMachine(
         )
     }
 
+    fun release() {
+        reconnectJob?.cancel()
+        scope.cancel()
+    }
+
     // -------------------------------------------------------------------------
     // Internal
     // -------------------------------------------------------------------------
 
-    private fun scheduleNextReconnect(immediate: Boolean = false) {
+    private fun scheduleNextReconnectLocked(immediate: Boolean = false) {
         reconnectJob?.cancel()
         reconnectAttempt++
 
         if (reconnectAttempt > maxReconnectAttempts) {
             Log.w(TAG, "[WARN] Max reconnect attempts ($maxReconnectAttempts) exhausted")
-            transitionTo(
+            transitionToLocked(
                 StreamState.Ended(EndCause.MAX_RETRIES_EXHAUSTED),
-                allowedFrom = setOf(StreamState.Reconnecting::class)
+                allowedFrom = setOf(StreamState.Reconnecting::class, StreamState.Live::class, StreamState.Degraded::class)
             )
             return
         }
@@ -175,16 +203,15 @@ class StreamSessionStateMachine(
         val backoffMs = if (immediate) 0L else calculateBackoff(reconnectAttempt)
         Log.i(TAG, "[INFO] Reconnect attempt $reconnectAttempt in ${backoffMs}ms")
 
-        _state.value = StreamState.Reconnecting(
+        val nextState = StreamState.Reconnecting(
             attempt = reconnectAttempt,
             nextAttemptInMs = backoffMs
         )
-        onStateChange(_state.value)
+        _state.value = nextState
+        onStateChange(nextState)
 
         reconnectJob = scope.launch {
             if (backoffMs > 0) delay(backoffMs)
-            // The actual reconnect attempt is delegated to the pipeline via onResumed()
-            // or endWithApplicationRejection(). This machine only manages timing.
         }
     }
 
@@ -194,10 +221,10 @@ class StreamSessionStateMachine(
     }
 
     private fun transition(from: kotlin.reflect.KClass<*>, to: StreamState) {
-        transitionTo(to, allowedFrom = setOf(from))
+        transitionToLocked(to, allowedFrom = setOf(from))
     }
 
-    private fun transitionTo(to: StreamState, allowedFrom: Set<kotlin.reflect.KClass<*>>) {
+    private fun transitionToLocked(to: StreamState, allowedFrom: Set<kotlin.reflect.KClass<*>>) {
         val current = _state.value
         val allowed = allowedFrom.any { it.isInstance(current) }
         if (!allowed) {

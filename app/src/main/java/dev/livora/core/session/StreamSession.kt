@@ -45,7 +45,9 @@ import dev.livora.core.thermal.DegradationStep
 import dev.livora.core.thermal.ThermalGovernor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -186,8 +188,27 @@ class StreamSession(
         }
     }
 
+    private val _micSilenced = MutableStateFlow(false)
+    val micSilenced: StateFlow<Boolean> = _micSilenced.asStateFlow()
+
     private val gameAudioCapture = GameAudioCapture(dualAudioListener)
-    private val micAudioCapture = MicAudioCapture(context, dualAudioListener)
+    private val micAudioCapture = MicAudioCapture(
+        context = context,
+        listener = dualAudioListener,
+        onSilencedChanged = { silenced ->
+            _micSilenced.value = silenced
+            if (silenced) {
+                Log.w(TAG, "[WARN] Mic silenced by another app (e.g. Discord or in-game VC)")
+            }
+        },
+        onCaptureStopped = {
+            micCaptureActive = false
+            audioMixer.clear()
+        }
+    )
+
+    private var reconnectAttemptJob: Job? = null
+    @Volatile private var pendingRtmpReconnectFlush: Boolean = false
 
     private val replayBuffer = ReplayBuffer()
     private val screenCaptureManager = ScreenCaptureManager(context)
@@ -285,9 +306,18 @@ class StreamSession(
                 initLatch.countDown()
             }
         }
-        initLatch.await(3, TimeUnit.SECONDS)
+        val initCompleted = initLatch.await(3, TimeUnit.SECONDS)
+        if (!initCompleted) {
+            runCatching { thread.quitSafely() }
+            glHandler = null
+            glThread = null
+            throw IllegalStateException("EGL compositor initialization timed out")
+        }
         initError?.let {
             Log.e(TAG, "[FAIL] EGL compositor init failed: ${it.message}", it)
+            runCatching { thread.quitSafely() }
+            glHandler = null
+            glThread = null
             throw it
         }
 
@@ -544,7 +574,8 @@ class StreamSession(
     }
 
     private fun reconnectTransport() {
-        scope.launch {
+        reconnectAttemptJob?.cancel()
+        reconnectAttemptJob = scope.launch {
             try {
                 when (destination) {
                     is StreamDestination.TcpLanEndpoint -> {
@@ -556,17 +587,15 @@ class StreamSession(
                     }
                     is StreamDestination.RtmpEndpoint -> {
                         val m = rtmpMuxer ?: return@launch
+                        pendingRtmpReconnectFlush = true
                         m.disconnect()
                         m.connect(destination)
-                        val buffered = replayBuffer.drainForFlush()
-                        for (frame in buffered) {
-                            m.writeVideo(frame.data, frame.presentationTimeUs, frame.isKeyFrame)
-                        }
-                        stateMachine.onResumed()
+                        // Actual replay flush and onResumed() happen inside RtmpConnectionEvent.Connected.
                     }
                     is StreamDestination.LocalFile -> {}
                 }
             } catch (e: Exception) {
+                pendingRtmpReconnectFlush = false
                 Log.w(TAG, "[WARN] Reconnect attempt failed: ${e.message}")
                 stateMachine.onNetworkLost()
             }
@@ -577,15 +606,29 @@ class StreamSession(
         when (event) {
             is RtmpConnectionEvent.Connected -> {
                 _lastError.value = null
+                if (pendingRtmpReconnectFlush) {
+                    pendingRtmpReconnectFlush = false
+                    val buffered = replayBuffer.drainForFlush()
+                    muxScope.launch {
+                        val m = rtmpMuxer ?: return@launch
+                        for (frame in buffered) {
+                            runCatching {
+                                m.writeVideo(frame.data, frame.presentationTimeUs, frame.isKeyFrame)
+                            }
+                        }
+                    }
+                }
                 encoder.requestKeyFrame()
                 stateMachine.onConnected()
             }
             is RtmpConnectionEvent.Disconnected -> stateMachine.onNetworkLost()
             is RtmpConnectionEvent.Failed -> {
+                pendingRtmpReconnectFlush = false
                 _lastError.value = "Connection failed: ${event.reason}"
                 stateMachine.onNetworkLost()
             }
             is RtmpConnectionEvent.AuthRejected -> {
+                pendingRtmpReconnectFlush = false
                 _lastError.value = "Stream key rejected. Check your URL and Stream Key in Setup."
                 stateMachine.endWithApplicationRejection(EndCause.AUTH_REJECTED)
             }
@@ -600,9 +643,10 @@ class StreamSession(
         Log.i(TAG, "[INFO] Session state -> ${state::class.simpleName}")
         when (state) {
             is StreamState.Reconnecting -> {
-                scope.launch {
+                reconnectAttemptJob?.cancel()
+                reconnectAttemptJob = scope.launch {
                     kotlinx.coroutines.delay(state.nextAttemptInMs)
-                    reconnectTransport()
+                    if (!tornDown) reconnectTransport()
                 }
             }
             is StreamState.Ended -> teardown()
@@ -699,7 +743,7 @@ class StreamSession(
 
     fun codecLabel(): String = if (config.codecMime.contains("hevc", ignoreCase = true)) "HEVC" else "H.264"
 
-    fun gameAudioEnabled(): Boolean = config.enableGameAudio
+    fun gameAudioEnabled(): Boolean = !isGameMuted()
 
     fun stop() {
         stateMachine.stopByUser()
@@ -719,10 +763,12 @@ class StreamSession(
                 }
             }
             DegradationStep.FPS_CAPPED_30 -> {
-                stateMachine.onDegraded("fps capped at 30")
+                // Note: dynamic surface FPS throttling is not yet applied mid-session;
+                // warn the user honestly so they can lower FPS or thermal mode if needed.
+                stateMachine.onDegraded("Thermal warning: consider switching to 30 fps or Cool mode")
             }
             DegradationStep.USER_ACTION_REQUIRED -> {
-                stateMachine.onDegraded("thermal critical -- user action required")
+                stateMachine.onDegraded("Device hot -- lower bitrate or pause stream to cool down")
             }
             DegradationStep.NONE -> {}
         }
@@ -976,10 +1022,17 @@ class StreamSession(
         }
     }
 
+    private val sessionLifecycleLock = Any()
+
     private fun teardown() {
-        if (tornDown) return
-        tornDown = true
+        synchronized(sessionLifecycleLock) {
+            if (tornDown) return
+            tornDown = true
+        }
         Log.i(TAG, "[INFO] Session teardown")
+        reconnectAttemptJob?.cancel()
+        reconnectAttemptJob = null
+        pendingRtmpReconnectFlush = false
         glRunning = false
         rotationPendingRunnable?.let { glHandler?.removeCallbacks(it) }
         contentResizePendingRunnable?.let { glHandler?.removeCallbacks(it) }
@@ -990,14 +1043,17 @@ class StreamSession(
         gameAudioCapture.stop()
         micAudioCapture.stop()
         micCaptureActive = false
+        _micSilenced.value = false
         audioMixer.clear()
         audioEncoder.release()
         encoder.signalEndOfInput()
         cameraCaptureManager.stop()
         screenCaptureManager.stop()
         activeProjection = null
-        scope.launch {
+        val cleanupScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        cleanupScope.launch {
             runCatching { tcpLanMuxer?.disconnect() }
+            runCatching { tcpLanMuxer?.release() }
             runCatching { rtmpMuxer?.disconnect() }
             runCatching { mp4Muxer?.disconnect() }
             replayBuffer.clear()
@@ -1015,6 +1071,10 @@ class StreamSession(
             glHandler = null
             glThread = null
             encoder.release()
+            stateMachine.release()
+            scope.cancel()
+            muxScope.cancel()
+            cleanupScope.cancel()
         }
     }
 }

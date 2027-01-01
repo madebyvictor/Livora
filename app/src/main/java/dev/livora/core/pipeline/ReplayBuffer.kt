@@ -1,8 +1,7 @@
 package dev.livora.core.pipeline
 
+import android.os.SystemClock
 import android.util.Log
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "[LivoraReplayBuf]"
 
@@ -27,21 +26,19 @@ class ReplayBuffer(
         val data: ByteArray,
         val presentationTimeUs: Long,
         val isKeyFrame: Boolean,
-        val capturedAtMs: Long = System.currentTimeMillis()
+        val capturedAtMs: Long = SystemClock.elapsedRealtime()
     )
 
     private val frames = ArrayDeque<EncodedFrame>()
     private var currentSizeBytes = 0L
-    private val draining = AtomicBoolean(false)
 
     @Synchronized
     fun push(frame: EncodedFrame) {
-        if (draining.get()) return
-
+        val nowMs = SystemClock.elapsedRealtime()
         // Evict oldest frames if over size or duration limit
         while (frames.isNotEmpty()) {
             val oldest = frames.first()
-            val oldestAgeMs = System.currentTimeMillis() - oldest.capturedAtMs
+            val oldestAgeMs = nowMs - oldest.capturedAtMs
             if (currentSizeBytes + frame.data.size > maxSizeBytes || oldestAgeMs > maxDurationMs) {
                 val evicted = frames.removeFirst()
                 currentSizeBytes -= evicted.data.size
@@ -60,24 +57,18 @@ class ReplayBuffer(
      */
     @Synchronized
     fun drainForFlush(stalenessWindowMs: Long = maxDurationMs): List<EncodedFrame> {
-        draining.set(true)
-        if (frames.isEmpty()) {
-            draining.set(false)
-            return emptyList()
-        }
+        if (frames.isEmpty()) return emptyList()
         val oldest = frames.first()
-        val age = System.currentTimeMillis() - oldest.capturedAtMs
+        val age = SystemClock.elapsedRealtime() - oldest.capturedAtMs
         return if (age > stalenessWindowMs) {
-            Log.w(TAG, "[WARN] Buffer too stale (${age}ms) — dropping all ${frames.size} frames")
+            Log.w(TAG, "[WARN] Buffer too stale (${age}ms) -- dropping all ${frames.size} frames")
             frames.clear()
             currentSizeBytes = 0L
-            draining.set(false)
             emptyList()
         } else {
             val result = frames.toList()
             frames.clear()
             currentSizeBytes = 0L
-            draining.set(false)
             Log.i(TAG, "[INFO] Flushing ${result.size} buffered frames")
             result
         }

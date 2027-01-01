@@ -125,7 +125,7 @@ impl RecordingAudioMixer {
     /// Drain mixed 48 kHz stereo PCM-16LE bytes ready to write into recording/replay/multistream.
     /// Aligns Game + Mic when both are active, or drains whichever track is arriving solo.
     pub fn drain_mixed_s16le(&mut self) -> Option<Vec<u8>> {
-        let count = if !self.pending_game.is_empty() && !self.pending_mic.is_empty() {
+        let mut count = if !self.pending_game.is_empty() && !self.pending_mic.is_empty() {
             let n = self.pending_game.len().min(self.pending_mic.len());
             n & !1 // keep L/R frame aligned
         } else if self.pending_game.len() >= 3840 && self.pending_mic.is_empty() {
@@ -137,6 +137,9 @@ impl RecordingAudioMixer {
         } else {
             0
         };
+        if count < 2 {
+            count = 0;
+        }
 
         if count == 0 {
             return None;
@@ -507,7 +510,14 @@ impl Mp4Recorder {
         let mut child = cmd
             .spawn()
             .map_err(|e| RecordError::Spawn(e.to_string()))?;
-        let stdin = child.stdin.take();
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(mut sink) = audio_sink {
+                sink.stop();
+            }
+            return Err(RecordError::Spawn("missing ffmpeg stdin pipe".to_string()));
+        };
 
         info!(
             "[INFO] MP4 recorder started (0% video re-encode, audio={}): {}",
@@ -515,7 +525,7 @@ impl Mp4Recorder {
             out_path.display()
         );
         self.child = Some(child);
-        self.stdin = stdin;
+        self.stdin = Some(stdin);
         self.audio_sink = audio_sink;
         self.output_path = Some(out_path.clone());
         self.codec = codec;
@@ -541,12 +551,28 @@ impl Mp4Recorder {
     }
 
     pub fn stop(&mut self) -> Option<PathBuf> {
-        self.stdin.take();
+        // Close video stdin first so ffmpeg receives EOF and begins finalizing the moov atom.
+        drop(self.stdin.take());
+        // Stop audio sender before waiting so ffmpeg also sees EOF on the loopback TCP audio input.
         if let Some(mut sink) = self.audio_sink.take() {
             sink.stop();
         }
         if let Some(mut child) = self.child.take() {
-            let _ = child.wait();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    _ => {
+                        warn!("[WARN] MP4 recorder finalize timed out; terminating ffmpeg");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
         }
         let path = self.output_path.take();
         if let Some(ref p) = path {
@@ -677,7 +703,7 @@ impl MultistreamEngine {
                 "-loglevel",
                 "error",
                 "-fflags",
-                "+genpts+nobuffer",
+                "+genpts",
                 "-r",
                 &fps.max(1).to_string(),
                 "-f",
@@ -724,10 +750,10 @@ impl MultistreamEngine {
             match cmd.spawn() {
                 Ok(mut child) => {
                     if let Some(stdin) = child.stdin.take() {
+                        let has_audio = audio_sink.is_some();
                         info!(
-                            "[INFO] Multistream target started: {} ({out_fmt}, -c:v copy, audio={})",
-                            t.name,
-                            audio_sink.is_some()
+                            "[INFO] Multistream target started: {} ({out_fmt}, -c:v copy, audio={has_audio})",
+                            t.name
                         );
                         self.targets.push(ActiveTarget {
                             id: t.id,
@@ -742,11 +768,24 @@ impl MultistreamEngine {
                             name: t.name.clone(),
                             live: true,
                             bytes_sent: 0,
-                            message: if include_audio {
+                            message: if has_audio {
                                 "Live (-c:v copy + AAC)".to_string()
                             } else {
                                 "Live (-c:v copy)".to_string()
                             },
+                        });
+                    } else {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(mut sink) = audio_sink {
+                            sink.stop();
+                        }
+                        status_list.push(TargetStatus {
+                            id: t.id,
+                            name: t.name.clone(),
+                            live: false,
+                            bytes_sent: 0,
+                            message: "Error: missing ffmpeg stdin pipe".to_string(),
                         });
                     }
                 }
@@ -953,16 +992,27 @@ fn remux_annexb_to_mp4(
         }
     };
 
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = err_pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(raw_annexb);
     }
-    let output = child.wait_with_output();
+    let status = child.wait();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     if let Some(p) = temp_pcm_path {
         let _ = std::fs::remove_file(p);
     }
-    let output = output?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
+    let status = status?;
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr_bytes);
         return Err(RecordError::Spawn(format!("ffmpeg remux failed: {}", err.trim())));
     }
     Ok(())

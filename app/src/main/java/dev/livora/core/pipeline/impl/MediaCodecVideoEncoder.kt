@@ -28,6 +28,7 @@ class MediaCodecVideoEncoder : VideoEncoder {
     private var _inputSurface: Surface? = null
     private var listener: EncoderOutputListener? = null
     private var config: EncoderConfig? = null
+    private val codecLock = Any()
     @Volatile private var started = false
 
     var outputFormat: MediaFormat? = null
@@ -145,38 +146,46 @@ class MediaCodecVideoEncoder : VideoEncoder {
     }
 
     override fun requestKeyFrame() {
-        if (!started) return
-        val bundle = Bundle().apply {
-            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+        synchronized(codecLock) {
+            if (!started) return
+            val bundle = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            }
+            runCatching { codec?.setParameters(bundle) }
+                .onSuccess { Log.i(TAG, "[INFO] Requested IDR sync frame") }
+                .onFailure { Log.w(TAG, "[WARN] Failed to request sync frame: ${it.message}") }
         }
-        runCatching { codec?.setParameters(bundle) }
-            .onSuccess { Log.i(TAG, "[INFO] Requested IDR sync frame") }
-            .onFailure { Log.w(TAG, "[WARN] Failed to request sync frame: ${it.message}") }
     }
 
     override fun signalEndOfInput() {
-        runCatching { codec?.signalEndOfInputStream() }
+        synchronized(codecLock) {
+            runCatching { codec?.signalEndOfInputStream() }
+        }
     }
 
     override fun release() {
-        started = false
-        runCatching { codec?.stop() }
-        runCatching { codec?.release() }
-        runCatching { _inputSurface?.release() }
-        codec = null
-        _inputSurface = null
-        listener = null
+        synchronized(codecLock) {
+            started = false
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { _inputSurface?.release() }
+            codec = null
+            _inputSurface = null
+            listener = null
+        }
         Log.i(TAG, "[INFO] Encoder released")
     }
 
     fun requestBitrateChange(newBitrateBps: Int) {
-        if (!started) return
-        val bundle = Bundle().apply {
-            putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, newBitrateBps)
+        synchronized(codecLock) {
+            if (!started) return
+            val bundle = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, newBitrateBps)
+            }
+            runCatching { codec?.setParameters(bundle) }
+                .onSuccess { Log.i(TAG, "[INFO] Encoder bitrate updated to ${newBitrateBps / 1000}kbps") }
+                .onFailure { Log.w(TAG, "[WARN] Bitrate update failed: ${it.message}") }
         }
-        runCatching { codec?.setParameters(bundle) }
-            .onSuccess { Log.i(TAG, "[INFO] Encoder bitrate updated to ${newBitrateBps / 1000}kbps") }
-            .onFailure { Log.w(TAG, "[WARN] Bitrate update failed: ${it.message}") }
     }
 
     private fun handleOutputBuffer(
@@ -184,31 +193,25 @@ class MediaCodecVideoEncoder : VideoEncoder {
         index: Int,
         info: MediaCodec.BufferInfo
     ) {
-        if (!started) {
-            runCatching { codec.releaseOutputBuffer(index, false) }
-            return
-        }
-        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-            val data = extractBuffer(codec, index, info)
-            runCatching { codec.releaseOutputBuffer(index, false) }
-            if (data.isNotEmpty()) listener?.onCodecConfig(data, info.presentationTimeUs)
-            return
-        }
-        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-            runCatching { codec.releaseOutputBuffer(index, false) }
-            listener?.onEndOfStream()
-            return
-        }
-        if (info.size == 0) {
-            runCatching { codec.releaseOutputBuffer(index, false) }
-            return
-        }
-
+        val outListener: EncoderOutputListener?
+        val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+        val isEos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
         val isKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-        val data = extractBuffer(codec, index, info)
-        runCatching { codec.releaseOutputBuffer(index, false) }
-        if (data.isNotEmpty()) {
-            listener?.onEncodedFrame(data, info.presentationTimeUs, isKey)
+        val data: ByteArray
+        synchronized(codecLock) {
+            if (!started || this.codec !== codec) {
+                runCatching { codec.releaseOutputBuffer(index, false) }
+                return
+            }
+            outListener = listener
+            data = if (!isEos && info.size > 0) extractBuffer(codec, index, info) else ByteArray(0)
+            runCatching { codec.releaseOutputBuffer(index, false) }
+        }
+        when {
+            isConfig -> if (data.isNotEmpty()) outListener?.onCodecConfig(data, info.presentationTimeUs)
+            isEos -> outListener?.onEndOfStream()
+            info.size == 0 -> Unit
+            data.isNotEmpty() -> outListener?.onEncodedFrame(data, info.presentationTimeUs, isKey)
         }
     }
 

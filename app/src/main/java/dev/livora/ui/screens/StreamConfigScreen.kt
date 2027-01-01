@@ -108,7 +108,7 @@ fun StreamConfigScreen(
     onPcEndpointChanged: (host: String, portText: String) -> Unit,
     onGameAudioToggle: (Boolean) -> Unit,
     onMicAudioToggle: (Boolean) -> Unit,
-    onStreamKeySubmit: (rtmpUrl: String, streamKey: String) -> Unit,
+    onStreamKeySubmit: (rtmpUrl: String, streamKey: String) -> Boolean,
     onStreamKeyClear: () -> Unit = {},
     onLocalRecordingToggle: (Boolean) -> Unit,
     onOverlayToggle: (Boolean) -> Unit = {},
@@ -129,13 +129,11 @@ fun StreamConfigScreen(
     var showKeyText by remember(selectedPlatform) { mutableStateOf(false) }
     var isEditingKey by remember(selectedPlatform, hasStreamKey) { mutableStateOf(!hasStreamKey) }
     var hostInput by remember(pcHost) { mutableStateOf(pcHost) }
-    var portInput by remember { mutableStateOf(pcPort.toString()) }
+    var portInput by remember(pcPort) { mutableStateOf(pcPort.toString()) }
 
     BackHandler { onBack() }
 
-    val draftReady = rtmpUrl.trim().let {
-        it.startsWith("rtmp://", ignoreCase = true) || it.startsWith("rtmps://", ignoreCase = true)
-    } && streamKey.trim().isNotEmpty()
+    val draftReady = dev.livora.data.prefs.StreamKeyStore.isValidRtmpUrl(rtmpUrl) && streamKey.trim().isNotEmpty()
 
     val canGoLive = selectedPreset != null && when (targetMode) {
         StreamTargetMode.PC_USB -> true
@@ -273,8 +271,13 @@ fun StreamConfigScreen(
                                         fontWeight = FontWeight.Medium
                                     )
                                 )
+                                val profileDest = when (profile.targetMode) {
+                                    StreamTargetMode.RTMP_ONLY -> profile.platform.label
+                                    StreamTargetMode.PC_USB -> "USB"
+                                    StreamTargetMode.PC_LAN -> "Wi-Fi"
+                                }
                                 Text(
-                                    text = "${if (profile.targetMode == StreamTargetMode.RTMP_ONLY) profile.platform.label else profile.targetMode.name}  /  ${profile.fps}fps  /  ${profile.bitrateMbps}M",
+                                    text = "$profileDest  /  ${profile.fps}fps  /  ${profile.bitrateMbps}M",
                                     style = MaterialTheme.typography.bodySmall.copy(
                                         color = TextSecondary,
                                         fontSize = 11.sp
@@ -563,9 +566,10 @@ fun StreamConfigScreen(
                                     text = "Save Key",
                                     enabled = draftReady,
                                     onClick = {
-                                        onStreamKeySubmit(rtmpUrl, streamKey)
-                                        isEditingKey = false
-                                        showKeyText = false
+                                        if (onStreamKeySubmit(rtmpUrl, streamKey)) {
+                                            isEditingKey = false
+                                            showKeyText = false
+                                        }
                                     }
                                 )
                             }
@@ -669,6 +673,7 @@ fun StreamConfigScreen(
                 options = if (targetMode == StreamTargetMode.RTMP_ONLY) listOf(30, 60) else listOf(30, 60, 90, 120),
                 selected = if (targetMode == StreamTargetMode.RTMP_ONLY) selectedFps.coerceAtMost(60) else selectedFps,
                 labelFor = { "$it" },
+                enabledFor = { fps -> fps <= 60 || fps <= maxDisplayFps },
                 onSelect = onFpsSelected
             )
 
@@ -908,18 +913,18 @@ fun StreamConfigScreen(
                 )
             }
 
-            if (error != null) {
-                Spacer(modifier = Modifier.height(14.dp))
-                Text(
-                    text = error,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        color = TextPrimary,
-                        fontSize = 13.sp
-                    )
-                )
-            }
-
             Spacer(modifier = Modifier.height(24.dp))
+        }
+
+        if (error != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = error,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    color = TextPrimary,
+                    fontSize = 13.sp
+                )
+            )
         }
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -934,9 +939,12 @@ fun StreamConfigScreen(
                     }
                     StreamTargetMode.RTMP_ONLY -> {
                         if (isEditingKey && draftReady) {
-                            onStreamKeySubmit(rtmpUrl, streamKey)
-                            isEditingKey = false
-                            showKeyText = false
+                            if (onStreamKeySubmit(rtmpUrl, streamKey)) {
+                                isEditingKey = false
+                                showKeyText = false
+                            } else {
+                                return@ObsidianPrimaryButton
+                            }
                         }
                     }
                 }

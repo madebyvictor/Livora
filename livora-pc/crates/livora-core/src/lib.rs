@@ -91,13 +91,14 @@ pub struct TelemetrySnapshot {
 
 impl Default for TelemetrySnapshot {
     fn default() -> Self {
+        let ffmpeg_ready = ffmpeg_available();
         Self {
             state: ConnectionState::Stopped,
             device_model: String::new(),
             transport_mode: String::new(),
             capture_mode: String::new(),
             codec: String::new(),
-            decoder_backend: if ffmpeg_available() {
+            decoder_backend: if ffmpeg_ready {
                 "D3D11VA (ready)".to_string()
             } else {
                 "NO FFMPEG".to_string()
@@ -124,7 +125,7 @@ impl Default for TelemetrySnapshot {
             color_standard: "bt709".to_string(),
             color_range: "limited".to_string(),
             audio_status: String::new(),
-            ffmpeg_ready: ffmpeg_available(),
+            ffmpeg_ready,
             camera_caps: None,
             spout: SpoutStatus::default(),
             is_recording: false,
@@ -673,6 +674,12 @@ impl ReceiverEngine {
                                         t.codec.clear();
                                         t.device_model.clear();
                                         t.transport_mode.clear();
+                                        t.capture_mode.clear();
+                                        t.game_audio_enabled = false;
+                                        t.mic_audio_enabled = false;
+                                        t.dropped_frames = 0;
+                                        t.color_standard = "bt709".to_string();
+                                        t.color_range = "limited".to_string();
                                         t.camera_caps = None;
                                     }
                                 }

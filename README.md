@@ -10,9 +10,9 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 |---|---|---|
 | Legacy Phases 0-5 | Done | Android probe, OpenGL ES zero-copy pipeline, state machine, thermal governor, RTMP, MP4, replay clips, multistream engine |
 | **Livora 2.0 M1** | Done (PC verified) | Android `AudioPlaybackCapture` (game + mic) + `TcpLanMuxer` (`LVR1`) + Rust Windows receiver (`wgpu` NV12->RGB preview, WASAPI audio, live HUD) |
-| **Livora 2.0 M2** | Implemented | Android `CameraCaptureManager` (Camera2 facecam + live PC controls) + `livora-spout` OBS Spout2 bridge + real Game/Mic peak meters |
-| **Livora 2.0 M3** | Implemented | `livora-record`: 0% CPU `-c:v copy` MP4 recording + mixed Game/Mic AAC audio, 60s keyframe-aligned replay buffer + `Ctrl+Shift+F9` global hotkey, RTMP/RTMPS/SRT multistream fan-out |
-| **Livora 2.0 M4** | Bridge Ready | `livora-vcam` SHM bridge + real Win11 build/COM probe + companion C++17 `native/vcam-source/` project (requires MSVC + CMake + admin `regsvr32` for system DLL registration) |
+| **Livora 2.0 M2** | Implemented | Android `CameraCaptureManager` (Camera2 facecam + live PC controls) + `livora-spout` SHM publisher (native DXGI shared handle pending) + real Game/Mic peak meters |
+| **Livora 2.0 M3** | Implemented | `livora-record`: `-c:v copy` (0% video re-encode) MP4 recording + mixed Game/Mic 192k AAC-LC software audio, 60s keyframe-aligned replay buffer + `Ctrl+Shift+F9` global hotkey, RTMP/RTMPS/SRT multistream fan-out (`ffmpeg` required) |
+| **Livora 2.0 M4** | Stub / Bridge Ready | `livora-vcam` SHM bridge + cached Win11 build/COM probe + companion C++17 `native/vcam-source/` stub (`DllGetClassObject`/`DllRegisterServer` return `E_NOTIMPL` until COM source is completed) |
 | **USB Plug-and-Play & Quality** | Done (Device verified) | `UsbAutoWatcher`, Capture Card view (`Tab` drawer, `H` HUD, `F11` Fullscreen, `R` Rotate), Android 14/15 single-app capture + live portrait/landscape rotation, SPS-locked decoder, stereo `AudioSource.MIC` + BT Hands-Free warning |
 | **Phase 4A -- Unlocked Perf** | Done (Build verified) | User-unlocked `30/60/90/120` FPS, **HEVC (H.265)** toggle + HEVC SPS parser, `5–100 Mbps` USB/LAN bitrate slider & PC chips, fixed `ThermalGovernor` scale + **Max / Balanced / Cool** modes |
 | **OLED Obsidian UI & Guide** | Implemented | Pure `#000000` monochrome redesign across Android & Windows, zero dots/pulsing animations/colored stamps/emojis, "The Bridge" emblem (Android adaptive icon + Windows titlebar/taskbar icon), hairline segmented controls & toggles, built-in offline **User Guide** (`F1` on PC, `Guide` on phone) |
@@ -20,6 +20,7 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **Floating Gaming Overlay (Phases 1–3)** | Done (device verified) | Round movable Livora button, tap-outside dismiss, `Mic`/`Game Audio`/`Clip`/`Pause` (`STREAM PAUSED` OLED slate)/`Stats`, native login-free **YouTube InnerTube Chat** + desktop-UA Kick/Twitch chat, live gain & bitrate `More` drawer, saved Profiles, Share-to-Livora, Quick Settings tile |
 | **Action-First Studio Home Screen** | Done (device verified) | Zero-duplicate OLED Obsidian **Go Live** launcher, single-row real-icon **Destinations** (`YouTube`, `Kick`, `Twitch`, `PC Capture`), Saved Profiles, live **System** checklist, and collapsible **Device** hardware details |
 | **Broadcast Audio Smoothness Fix** | Implemented | Eliminated rhythmic audio cutting ("railway track" stutter): sample-accurate AAC/video PTS rebasing (zero coroutine jitter), zero-alloc `ShortArray` ring-buffer `AudioMixer` with 40 ms pre-buffer + smooth underrun decay, dedicated `THREAD_PRIORITY_AUDIO` capture threads, 1024-frame AAC-aligned buffers, 192 kbps stereo AAC-LC, and `micCaptureActive` guard |
+| **Bug Hunt & Honesty Hardening** | Implemented | Fixed race conditions & leaks across `LocalMp4Muxer`, `RtmpStreamMuxer`, `MediaCodecVideoEncoder`, `MediaCodecAudioEncoder`, `TcpLanMuxer`, `StreamSession`, `OverlayControllerService`, `YouTubeLiveChatClient`, `CameraCaptureManager`, `Mp4Recorder`, `MultistreamEngine`, and `remux_annexb_to_mp4`; added OS mic-silenced detection (`MIC BLOCKED` overlay telemetry); removed dead code/deps/permissions; aligned docs & built-in guides with exact runtime behavior |
 
 ## Project Structure
 
@@ -27,10 +28,10 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 app/src/main/java/dev/livora/
   core/
     probe/        -- DeviceCapabilityProbe, DeviceProfile, DeviceProfileStore
-    pipeline/     -- GameAudioCapture, MicAudioCapture, AudioMixer, AudioCapture
+    pipeline/     -- GameAudioCapture, MicAudioCapture, AudioMixer
                   -- ClipExporter, ReplayBuffer, StreamMuxer (Rtmp/LocalFile/TcpLanEndpoint)
       impl/       -- MediaCodecVideoEncoder, MediaCodecAudioEncoder, OpenGLCompositorImpl
-                  -- TcpLanMuxer (LVR1), RtmpStreamMuxer, LocalMp4Muxer, MultiStreamMuxer
+                  -- TcpLanMuxer (LVR1), RtmpStreamMuxer, LocalMp4Muxer, PauseSlateRenderer
     reliability/  -- StreamState, StreamSessionStateMachine
     service/      -- StreamingForegroundService (API 34+ split types), OverlayControllerService
     session/      -- StreamSession, ScreenCaptureManager, CameraCaptureManager, StreamSessionConfig
@@ -94,6 +95,10 @@ Requires JDK 17 + Android SDK 35.
 - [Chapter 01 — Foundation](docs/chapter-01-foundation.md)
 - [Chapter 02 — Full Pipeline](docs/chapter-02-pipeline.md)
 - [Chapter 03 — Recording & Instant Clips](docs/chapter-03-clips-and-recording.md)
+- [Chapter 04 — AAC Audio Pipeline & Multistreaming Engine](docs/chapter-04-audio-and-multistreaming.md)
+- [Chapter 05 — Livora 2.0 M1: Dual-Track Audio, LVR1 Transport, and Rust Windows Receiver](docs/chapter-05-livora-2-dual-audio-and-lan-transport.md)
+- [Chapter 06 — Livora 2.0 M2, M3 & M4: Camera2, Spout2, Record/Replay, Multistream & Win11 Virtual Camera](docs/chapter-06-livora-2-m2-m3-m4.md)
+- [Chapter 07 — USB Plug-and-Play Engine & End-Limit Quality Tuning](docs/chapter-07-usb-plug-and-play.md)
 - [Chapter 08 — Live Dynamic Rotation, Multi-Agent Bug Hunt & Hardening](docs/chapter-08-live-rotation-and-hardening.md)
 - [Chapter 09 — Phase 4A: Unlocked FPS, HEVC, Power/Thermal Modes & SPS Safety](docs/chapter-09-phase4a-unlocked-fps-hevc-thermal.md)
 - [Chapter 10 — OLED Obsidian UI, The Bridge Emblem & Built-In User Guide](docs/chapter-10-oled-obsidian-ui-and-guide.md)
@@ -101,11 +106,7 @@ Requires JDK 17 + Android SDK 35.
 - [Chapter 12 — Floating Gaming Overlay (Phases 1–3): Controls, Live Chat & Instant Setup](docs/chapter-12-gaming-overlay.md)
 - [Chapter 13 — Action-First OLED Studio Home Screen](docs/chapter-13-flagship-home-screen.md)
 - [Chapter 14 — Broadcast Audio Smoothness Fix (Eliminating Rhythmic Cutting)](docs/chapter-14-audio-smoothness-fix.md)
-- [Chapter 04 — AAC Audio Pipeline & Multistreaming Engine](docs/chapter-04-audio-and-multistreaming.md)
-- [Chapter 05 — Livora 2.0 M1: Dual-Track Audio, LVR1 Transport, and Rust Windows Receiver](docs/chapter-05-livora-2-dual-audio-and-lan-transport.md)
-- [Chapter 06 — Livora 2.0 M2, M3 & M4: Camera2, Spout2, Record/Replay, Multistream & Win11 Virtual Camera](docs/chapter-06-livora-2-m2-m3-m4.md)
-- [Chapter 07 — USB Plug-and-Play Engine & End-Limit Quality Tuning](docs/chapter-07-usb-plug-and-play.md)
-- [Chapter 08 — Live Dynamic Rotation, Multi-Agent Bug Hunt & Hardening](docs/chapter-08-live-rotation-and-hardening.md)
+- [Chapter 15 — Full-Stack Bug Hunt, Dead-Code Cleanup & Honesty Hardening](docs/chapter-15-bug-hunt-and-hardening.md)
 
 ## License
 

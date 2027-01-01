@@ -110,7 +110,7 @@ fun UserGuideScreen(onBack: () -> Unit) {
             )
             GuideSection(
                 title = "5. Power Modes",
-                body = "Max keeps your exact chosen bitrate and frame rate and only warns if thermal limits are exceeded. Balanced gently reduces bitrate if the phone gets hot. Cool steps down earlier to prioritize low temperature on long streams."
+                body = "Max keeps your chosen bitrate and only warns if thermal limits are exceeded. Balanced reduces bitrate if the phone gets hot. Cool steps bitrate down earlier and warns you to drop to 30 fps if temperatures keep climbing."
             )
             GuideSection(
                 title = "6. Direct Live Streaming (YouTube, Kick, Twitch)",
@@ -122,15 +122,15 @@ fun UserGuideScreen(onBack: () -> Unit) {
             )
             GuideSection(
                 title = "8. OBS Studio & PC Multistream",
-                body = "On Windows, capture the Livora window with Window Capture (press Tab to hide Controls and H to hide Stats). You can also stream to multiple RTMP/RTMPS/SRT platforms at once from Controls -> Multistream on PC."
+                body = "On Windows, capture the Livora window with Window Capture (press Tab to hide Menu and H to hide Stats). You can also relay your phone stream to multiple RTMP/RTMPS/SRT platforms at once from Menu -> Multistream on PC."
             )
             GuideSection(
                 title = "9. Windows Keyboard Shortcuts",
-                body = "Tab: toggle Controls drawer\nH: toggle Stats overlay\nF11: toggle Fullscreen monitor mode\nR: rotate preview 90 degrees\nF1: toggle User Guide\nCtrl+Shift+F9: save 60-second Instant Replay clip"
+                body = "Tab: toggle Menu drawer\nH: toggle Stats overlay\nF11: toggle Fullscreen monitor mode\nR: rotate preview 90 degrees\nF1: toggle User Guide\nCtrl+Shift+F9: save 60-second Instant Replay clip"
             )
             GuideSection(
                 title = "10. Stopping Cleanly",
-                body = "Tap Stop inside Livora, from the Android notification shade, or double-tap Stop inside the floating overlay. All three stop encoding, release audio, remove the overlay, and close the connection cleanly."
+                body = "Tap Stop inside Livora, from the Android notification shade, or double-tap Stop inside the floating overlay. All three stop encoding, release audio, remove the overlay, and close the connection cleanly. Pressing Back while live keeps your stream running in the background."
             )
 
             Spacer(modifier = Modifier.height(24.dp))

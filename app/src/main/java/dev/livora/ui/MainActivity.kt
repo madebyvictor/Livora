@@ -21,8 +21,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -106,9 +106,9 @@ class MainActivity : ComponentActivity() {
                 val streamUiState by streamViewModel.uiState.collectAsState()
 
                 val coroutineScope = rememberCoroutineScope()
-                var showConfig by remember { mutableStateOf(false) }
-                var showStreaming by remember { mutableStateOf(false) }
-                var showGuide by remember { mutableStateOf(false) }
+                var showConfig by rememberSaveable { mutableStateOf(false) }
+                var showStreaming by rememberSaveable { mutableStateOf(false) }
+                var showGuide by rememberSaveable { mutableStateOf(false) }
 
                 val permissionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
@@ -134,7 +134,10 @@ class MainActivity : ComponentActivity() {
                     ActivityResultContracts.StartActivityForResult()
                 ) { result ->
                     if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-                        val profile = mainUiState.deviceProfile ?: return@rememberLauncherForActivityResult
+                        val profile = mainUiState.deviceProfile ?: run {
+                            runCatching { startService(StreamingForegroundService.stopIntent(this@MainActivity)) }
+                            return@rememberLauncherForActivityResult
+                        }
                         val dataIntent = result.data!!
                         startForegroundService(StreamingForegroundService.startIntent(this))
                         coroutineScope.launch {
@@ -302,12 +305,21 @@ class MainActivity : ComponentActivity() {
                                             }
                                             startForegroundService(StreamingForegroundService.startIntent(this@MainActivity, isCameraMode = true))
                                             coroutineScope.launch {
-                                                withTimeoutOrNull(3000L) {
+                                                val ready = withTimeoutOrNull(3000L) {
                                                     StreamingForegroundService.isForegroundReady.first { it }
+                                                } ?: false
+                                                if (!ready) {
+                                                    streamViewModel.reportError("Foreground service failed to start for camera capture")
+                                                    runCatching { startService(StreamingForegroundService.stopIntent(this@MainActivity)) }
+                                                    return@launch
                                                 }
-                                                streamViewModel.startCameraSession(profile, this@MainActivity)
-                                                showConfig = false
-                                                showStreaming = true
+                                                val started = streamViewModel.startCameraSession(profile, this@MainActivity)
+                                                if (started) {
+                                                    showConfig = false
+                                                    showStreaming = true
+                                                } else {
+                                                    runCatching { startService(StreamingForegroundService.stopIntent(this@MainActivity)) }
+                                                }
                                             }
                                         } else {
                                             val hasMic = ContextCompat.checkSelfPermission(
@@ -343,10 +355,6 @@ class MainActivity : ComponentActivity() {
                                     platformSaved = streamUiState.platformSaved,
                                     chatConfig = streamUiState.chatConfig,
                                     savedProfiles = streamUiState.savedProfiles,
-                                    resolutionLabel = streamUiState.selectedPreset?.displayResolution ?: "",
-                                    fpsLabel = streamUiState.selectedFps,
-                                    bitrateMbps = streamUiState.customBitrateMbps,
-                                    codecLabel = streamUiState.codecChoice.label,
                                     onGoLive = { showConfig = true },
                                     onQuickSelectPlatform = { platform ->
                                         streamViewModel.setTargetMode(dev.livora.core.session.StreamTargetMode.RTMP_ONLY)
@@ -354,7 +362,9 @@ class MainActivity : ComponentActivity() {
                                         showConfig = true
                                     },
                                     onQuickSelectUsb = {
-                                        streamViewModel.setTargetMode(dev.livora.core.session.StreamTargetMode.PC_USB)
+                                        if (streamUiState.targetMode == dev.livora.core.session.StreamTargetMode.RTMP_ONLY) {
+                                            streamViewModel.setTargetMode(dev.livora.core.session.StreamTargetMode.PC_USB)
+                                        }
                                         showConfig = true
                                     },
                                     onApplyProfile = { profile ->

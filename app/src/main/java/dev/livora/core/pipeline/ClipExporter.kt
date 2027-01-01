@@ -70,11 +70,16 @@ class ClipExporter(private val context: Context) {
         var pfd: ParcelFileDescriptor? = null
         var muxer: MediaMuxer? = null
         var started = false
+        var failed = false
         return try {
             pfd = resolver.openFileDescriptor(uri, "rw")
                 ?: throw IllegalStateException("Failed to open clip descriptor")
             muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             writeSamples(muxer, format, validFrames) { started = true }
+            if (started) {
+                muxer.stop()
+                started = false
+            }
 
             val doneValues = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
             resolver.update(uri, doneValues, null, null)
@@ -82,11 +87,15 @@ class ClipExporter(private val context: Context) {
             Log.i(TAG, "[INFO] Instant clip saved via MediaStore: $fileName (${validFrames.size} frames)")
             Result.success(File(fileName))
         } catch (e: Exception) {
+            failed = true
             runCatching { resolver.delete(uri, null, null) }
             Log.e(TAG, "[FAIL] Clip export failed: ${e.message}", e)
             Result.failure(e)
         } finally {
-            if (started) runCatching { muxer?.stop() }
+            if (started) {
+                val stopOk = runCatching { muxer?.stop() }.isSuccess
+                if (!stopOk && !failed) runCatching { resolver.delete(uri, null, null) }
+            }
             runCatching { muxer?.release() }
             runCatching { pfd?.close() }
         }

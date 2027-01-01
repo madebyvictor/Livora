@@ -25,8 +25,10 @@ class ConnectivityMonitor(context: Context) {
 
     private var callback: ConnectivityManager.NetworkCallback? = null
     private var listener: NetworkEventListener? = null
+    @Volatile private var lastDegradedAtMs: Long = 0L
 
     fun start(listener: NetworkEventListener) {
+        stop()
         this.listener = listener
 
         val request = NetworkRequest.Builder()
@@ -34,7 +36,7 @@ class ConnectivityMonitor(context: Context) {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             .build()
 
-        callback = object : ConnectivityManager.NetworkCallback() {
+        val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val type = getNetworkType(network)
                 Log.i(TAG, "[INFO] Network available: $type")
@@ -53,14 +55,24 @@ class ConnectivityMonitor(context: Context) {
                 val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 val isValidated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                 if (!hasInternet || !isValidated) {
-                    Log.w(TAG, "[WARN] Network capabilities degraded")
-                    listener.onNetworkDegraded()
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastDegradedAtMs >= 5_000L) {
+                        lastDegradedAtMs = now
+                        Log.w(TAG, "[WARN] Network capabilities degraded")
+                        listener.onNetworkDegraded()
+                    }
                 }
             }
-        }.also { cb ->
-            connectivityManager.registerNetworkCallback(request, cb)
         }
-        Log.i(TAG, "[INFO] Connectivity monitor started")
+        val registered = runCatching {
+            connectivityManager.registerNetworkCallback(request, cb)
+        }.onFailure { e ->
+            Log.w(TAG, "[WARN] Failed to register network callback: ${e.message}")
+        }.isSuccess
+        if (registered) {
+            callback = cb
+            Log.i(TAG, "[INFO] Connectivity monitor started")
+        }
     }
 
     fun stop() {

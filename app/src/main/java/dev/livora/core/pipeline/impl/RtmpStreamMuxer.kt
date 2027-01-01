@@ -33,7 +33,7 @@ class RtmpStreamMuxer(
     private val onConnectionEvent: (RtmpConnectionEvent) -> Unit
 ) : StreamMuxer {
 
-    private var rtmpClient: RtmpClient? = null
+    @Volatile private var rtmpClient: RtmpClient? = null
     private val _isConnected = AtomicBoolean(false)
     private val videoInfoSet = AtomicBoolean(false)
     private val audioInfoSet = AtomicBoolean(false)
@@ -41,6 +41,7 @@ class RtmpStreamMuxer(
     private val loggedFirstVideo = AtomicBoolean(false)
     private val loggedFirstAudio = AtomicBoolean(false)
     private val configLock = Any()
+    private val clientLock = Any()
     private val ptsLock = Any()
     private var sessionOriginWallUs: Long = 0L
     private var videoBaseRawUs: Long = -1L
@@ -116,47 +117,53 @@ class RtmpStreamMuxer(
 
         val fullUrl = "$cleanBase/$cleanKey"
         val client = RtmpClient(checker)
-        rtmpClient = client
-        videoInfoSet.set(false)
-        audioInfoSet.set(false)
-        sentFirstKeyframe.set(false)
-        loggedFirstVideo.set(false)
-        loggedFirstAudio.set(false)
-        synchronized(ptsLock) {
-            sessionOriginWallUs = 0L
-            videoBaseRawUs = -1L
-            videoBaseOutUs = 0L
-            lastVideoPtsUs = -1L
-            audioBaseRawUs = -1L
-            audioBaseOutUs = 0L
-            lastAudioPtsUs = -1L
+        synchronized(clientLock) {
+            rtmpClient = client
+            videoInfoSet.set(false)
+            audioInfoSet.set(false)
+            sentFirstKeyframe.set(false)
+            loggedFirstVideo.set(false)
+            loggedFirstAudio.set(false)
+            synchronized(ptsLock) {
+                sessionOriginWallUs = 0L
+                videoBaseRawUs = -1L
+                videoBaseOutUs = 0L
+                lastVideoPtsUs = -1L
+                audioBaseRawUs = -1L
+                audioBaseOutUs = 0L
+                lastAudioPtsUs = -1L
+            }
+            applyCachedConfig(client)
         }
-        applyCachedConfig(client)
 
         Log.i(TAG, "[INFO] Connecting to $cleanBase/[REDACTED]")
         client.connect(fullUrl)
     }
 
     fun setVideoResolution(width: Int, height: Int, fps: Int) {
-        synchronized(configLock) {
-            pendingWidth = width
-            pendingHeight = height
-            pendingFps = fps
-            rtmpClient?.let { client ->
-                client.setVideoResolution(width, height)
-                client.setFps(fps)
+        synchronized(clientLock) {
+            synchronized(configLock) {
+                pendingWidth = width
+                pendingHeight = height
+                pendingFps = fps
+                rtmpClient?.let { client ->
+                    client.setVideoResolution(width, height)
+                    client.setFps(fps)
+                }
             }
         }
         Log.i(TAG, "[INFO] RTMP video resolution set: ${width}x${height} @ ${fps}fps")
     }
 
     fun setAudioInfo(sampleRate: Int, isStereo: Boolean) {
-        synchronized(configLock) {
-            pendingSampleRate = sampleRate
-            pendingIsStereo = isStereo
-            rtmpClient?.let { client ->
-                client.setAudioInfo(sampleRate, isStereo)
-                audioInfoSet.set(true)
+        synchronized(clientLock) {
+            synchronized(configLock) {
+                pendingSampleRate = sampleRate
+                pendingIsStereo = isStereo
+                rtmpClient?.let { client ->
+                    client.setAudioInfo(sampleRate, isStereo)
+                    audioInfoSet.set(true)
+                }
             }
         }
         Log.i(TAG, "[INFO] RTMP audio info set: ${sampleRate}Hz stereo=$isStereo")
@@ -169,16 +176,18 @@ class RtmpStreamMuxer(
         val cleanSps = stripStartCode(sps)
         val cleanPps = stripStartCode(pps)
         if (cleanSps.isEmpty() || cleanPps.isEmpty()) return
-        synchronized(configLock) {
-            pendingSps = cleanSps.copyOf()
-            pendingPps = cleanPps.copyOf()
-            rtmpClient?.let { client ->
-                client.setVideoInfo(
-                    ByteBuffer.wrap(cleanSps.copyOf()),
-                    ByteBuffer.wrap(cleanPps.copyOf()),
-                    ByteBuffer.allocate(0)
-                )
-                videoInfoSet.set(true)
+        synchronized(clientLock) {
+            synchronized(configLock) {
+                pendingSps = cleanSps.copyOf()
+                pendingPps = cleanPps.copyOf()
+                rtmpClient?.let { client ->
+                    client.setVideoInfo(
+                        ByteBuffer.wrap(cleanSps.copyOf()),
+                        ByteBuffer.wrap(cleanPps.copyOf()),
+                        ByteBuffer.allocate(0)
+                    )
+                    videoInfoSet.set(true)
+                }
             }
         }
         Log.i(TAG, "[INFO] RTMP H.264 SPS/PPS set (sps=${cleanSps.size}B pps=${cleanPps.size}B)")
@@ -247,7 +256,7 @@ class RtmpStreamMuxer(
         presentationTimeUs: Long,
         isKeyFrame: Boolean
     ) {
-        val client = rtmpClient ?: return
+        val client = synchronized(clientLock) { rtmpClient } ?: return
         if (!_isConnected.get() || !videoInfoSet.get()) return
         // Always start YouTube/Kick/Twitch FLV ingest cleanly on an IDR keyframe.
         if (!sentFirstKeyframe.get()) {
@@ -266,7 +275,9 @@ class RtmpStreamMuxer(
             if (loggedFirstVideo.compareAndSet(false, true)) {
                 Log.i(TAG, "[PASS] First RTMP video IDR sent: size=${data.size}B ptsUs=$rebasedPtsUs (rawPtsUs=$presentationTimeUs)")
             }
-            client.sendVideo(buf, info)
+            synchronized(clientLock) {
+                if (rtmpClient === client) client.sendVideo(buf, info)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "[WARN] RTMP video write error: ${e.message}")
             throw MuxerWriteException("RTMP video write failed", e)
@@ -274,8 +285,10 @@ class RtmpStreamMuxer(
     }
 
     override suspend fun writeAudio(data: ByteArray, presentationTimeUs: Long) {
-        val client = rtmpClient ?: return
+        val client = synchronized(clientLock) { rtmpClient } ?: return
         if (!_isConnected.get() || !audioInfoSet.get()) return
+        // Hold initial audio until the first video IDR arrives so A/V start together at ~0 ms.
+        if (!sentFirstKeyframe.get()) return
         val rebasedPtsUs = rebasePtsUs(isVideo = false, rawPtsUs = presentationTimeUs)
         runCatching {
             val buf = ByteBuffer.wrap(data)
@@ -287,7 +300,9 @@ class RtmpStreamMuxer(
             if (loggedFirstAudio.compareAndSet(false, true)) {
                 Log.i(TAG, "[PASS] First RTMP audio frame sent: size=${data.size}B ptsUs=$rebasedPtsUs (rawPtsUs=$presentationTimeUs)")
             }
-            client.sendAudio(buf, info)
+            synchronized(clientLock) {
+                if (rtmpClient === client) client.sendAudio(buf, info)
+            }
         }
     }
 
@@ -349,8 +364,12 @@ class RtmpStreamMuxer(
             audioBaseOutUs = 0L
             lastAudioPtsUs = -1L
         }
-        rtmpClient?.disconnect()
-        rtmpClient = null
+        val oldClient = synchronized(clientLock) {
+            val c = rtmpClient
+            rtmpClient = null
+            c
+        }
+        runCatching { oldClient?.disconnect() }
         Log.i(TAG, "[INFO] RTMP disconnected cleanly")
     }
 

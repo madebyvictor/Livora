@@ -8,7 +8,6 @@
     <!-- Network -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
 
     <!-- Screen capture + media projection (runtime permission granted by intent) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -29,8 +28,7 @@
     <!-- Post-session notification -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- Storage (for local recording / clip export) -->
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <!-- Legacy storage (API 26-28 clip export; API 29+ uses MediaStore Scoped Storage) -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 

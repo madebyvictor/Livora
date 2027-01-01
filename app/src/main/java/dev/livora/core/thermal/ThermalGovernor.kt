@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -60,7 +61,7 @@ class ThermalGovernor(
     private val mode: ThermalMode = ThermalMode.BALANCED
 ) {
     companion object {
-        private const val POLL_INTERVAL_MS = 5_000L
+        private const val POLL_INTERVAL_MS = 10_000L
 
         // Android API 30+ `getThermalHeadroom()` scale:
         //   0.0 = cool, ~0.8 = warm, 1.0 = throttling threshold, >1.0 = actively throttling.
@@ -106,6 +107,8 @@ class ThermalGovernor(
     /** Stop polling. Call when the stream session ends. */
     fun stop() {
         pollJob?.cancel()
+        pollJob = null
+        scope.cancel()
         _currentStep.value = DegradationStep.NONE
         Log.i(TAG, "[INFO] Thermal governor stopped")
     }
@@ -115,7 +118,7 @@ class ThermalGovernor(
         Log.i(TAG, "[INFO] Thermal headroom: $headroom (mode=$mode)")
 
         val newStep = when {
-            headroom < 0f -> DegradationStep.NONE
+            !headroom.isFinite() || headroom < 0f -> DegradationStep.NONE
             mode == ThermalMode.MAX_PERFORMANCE -> {
                 // Respect user's unlocked power choice: never throttle automatically, only warn.
                 if (headroom >= MAX_WARN_AT) DegradationStep.USER_ACTION_REQUIRED

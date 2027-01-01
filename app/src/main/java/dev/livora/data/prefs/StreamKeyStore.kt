@@ -59,6 +59,11 @@ class StreamKeyStore(context: Context) {
                 .remove(LEGACY_KEY_STREAM_KEY)
                 .apply()
             Log.i(TAG, "[INFO] Migrated legacy stream key to ${inferred.id}")
+        } else {
+            sp.edit()
+                .remove(LEGACY_KEY_RTMP_URL)
+                .remove(LEGACY_KEY_STREAM_KEY)
+                .apply()
         }
     }
 
@@ -80,18 +85,14 @@ class StreamKeyStore(context: Context) {
         return !url.isNullOrBlank() && !key.isNullOrBlank()
     }
 
-    /** Backwards-compatible check for the currently selected platform. */
-    val hasStreamKey: Boolean
-        get() = hasCredentials(selectedPlatform())
-
     /**
      * Save the ingest URL and stream key for [platform]. Both are encrypted at rest.
      */
     fun save(platform: StreamPlatform, rtmpUrl: String, streamKey: String) {
         val cleanUrl = rtmpUrl.trim().trimEnd('/')
         val cleanKey = streamKey.trim().trimStart('/')
-        require(cleanUrl.startsWith("rtmp://", ignoreCase = true) || cleanUrl.startsWith("rtmps://", ignoreCase = true)) {
-            "URL must start with rtmp:// or rtmps://"
+        require(isValidRtmpUrl(cleanUrl)) {
+            "Enter a valid rtmp:// or rtmps:// URL with a server host"
         }
         require(cleanKey.isNotBlank()) { "Stream key must not be blank" }
         prefs.edit()
@@ -124,9 +125,16 @@ class StreamKeyStore(context: Context) {
         Log.i(TAG, "[INFO] Cleared credentials for ${platform.id}")
     }
 
-    /** Remove all saved credentials. */
-    fun clear() {
-        prefs.edit().clear().apply()
-        Log.i(TAG, "[INFO] All stream keys cleared")
+    companion object {
+        fun isValidRtmpUrl(url: String): Boolean {
+            val trimmed = url.trim().trimEnd('/')
+            val rest = when {
+                trimmed.startsWith("rtmps://", ignoreCase = true) -> trimmed.substring(8)
+                trimmed.startsWith("rtmp://", ignoreCase = true) -> trimmed.substring(7)
+                else -> return false
+            }
+            val host = rest.substringBefore('/').substringBefore(':').trim()
+            return host.isNotEmpty()
+        }
     }
 }

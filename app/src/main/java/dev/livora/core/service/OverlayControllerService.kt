@@ -84,6 +84,7 @@ data class OverlayTelemetry(
     val fps: Int = 0,
     val batteryTempC: Float? = null,
     val micMuted: Boolean = false,
+    val micBlocked: Boolean = false,
     val gameMuted: Boolean = false,
     val micGainPercent: Int = 100,
     val gameGainPercent: Int = 100,
@@ -158,6 +159,7 @@ class OverlayControllerService : Service() {
         stopConfirmArmed = false
         updateButtonStates(currentTelemetry)
     }
+    private var cssRetryRunnable: Runnable? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -197,12 +199,19 @@ class OverlayControllerService : Service() {
                 chatConfig = chatStore.load()
                 if (chatVisible) {
                     applyChatOpacity()
-                    if (chatConfig.platform == ChatPlatform.YOUTUBE) {
-                        val vid = ChatOverlayConfig.extractYouTubeVideoId(chatConfig.youtubeInput)
-                        if (vid != null) attachNativeYouTubeChatWindow(vid)
-                    } else {
-                        val url = chatConfig.activeUrl
-                        if (url != null) attachWebChatWindow(url)
+                    when (chatConfig.platform) {
+                        ChatPlatform.NONE -> {
+                            destroyChatWindow()
+                            updateButtonStates(currentTelemetry)
+                        }
+                        ChatPlatform.YOUTUBE -> {
+                            val vid = ChatOverlayConfig.extractYouTubeVideoId(chatConfig.youtubeInput)
+                            if (vid != null) attachNativeYouTubeChatWindow(vid) else destroyChatWindow()
+                        }
+                        else -> {
+                            val url = chatConfig.activeUrl
+                            if (url != null) attachWebChatWindow(url) else destroyChatWindow()
+                        }
                     }
                 }
             }
@@ -327,6 +336,12 @@ class OverlayControllerService : Service() {
                     if (!moved) {
                         expandPanel()
                     } else {
+                        saveAnchorPosition(params.x, params.y)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (moved) {
                         saveAnchorPosition(params.x, params.y)
                     }
                     true
@@ -833,7 +848,7 @@ class OverlayControllerService : Service() {
                     runCatching { wm.updateViewLayout(root, params) }
                     true
                 }
-                MotionEvent.ACTION_UP -> { saveChatBounds(params.x, params.y, params.width, params.height); true }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { saveChatBounds(params.x, params.y, params.width, params.height); true }
                 else -> false
             }
         }
@@ -848,7 +863,7 @@ class OverlayControllerService : Service() {
                     runCatching { wm.updateViewLayout(root, params) }
                     true
                 }
-                MotionEvent.ACTION_UP -> { saveChatBounds(params.x, params.y, params.width, params.height); true }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { saveChatBounds(params.x, params.y, params.width, params.height); true }
                 else -> false
             }
         }
@@ -877,7 +892,24 @@ class OverlayControllerService : Service() {
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, loadedUrl: String?) {
                     injectOledChatCss(view)
-                    mainHandler.postDelayed({ injectOledChatCss(view) }, 1600L)
+                    cssRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val r = Runnable {
+                        if (chatWebView === view) injectOledChatCss(view)
+                    }
+                    cssRetryRunnable = r
+                    mainHandler.postDelayed(r, 1600L)
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: android.webkit.RenderProcessGoneDetail?
+                ): Boolean {
+                    Log.w(TAG, "[WARN] Chat WebView renderer exited; closing chat overlay cleanly")
+                    mainHandler.post {
+                        destroyChatWindow()
+                        updateButtonStates(currentTelemetry)
+                    }
+                    return true
                 }
             }
             loadUrl(url)
@@ -959,6 +991,8 @@ class OverlayControllerService : Service() {
 
     private fun destroyChatWindow() {
         chatVisible = false
+        cssRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        cssRetryRunnable = null
         ytChatJob?.cancel()
         ytChatJob = null
         val container = chatContainer
@@ -1125,6 +1159,7 @@ class OverlayControllerService : Service() {
         }
         val parts = mutableListOf<String>()
         parts += if (data.paused) "PAUSED" else timeStr
+        if (data.micBlocked) parts += "MIC BLOCKED"
         if (data.bitrateKbps > 0L) parts += "%.1fM".format(data.bitrateKbps / 1000f)
         if (data.fps > 0) parts += "${data.fps}f"
         data.batteryTempC?.let { parts += "%.0fC".format(it) }

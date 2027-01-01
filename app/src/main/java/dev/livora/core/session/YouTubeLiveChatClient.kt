@@ -38,8 +38,10 @@ class YouTubeLiveChatClient(
     private val onMessages: (List<LiveChatMessage>) -> Unit
 ) {
     private val seenIds = LinkedHashSet<String>()
+    @Volatile private var activeConnection: HttpURLConnection? = null
 
     suspend fun run() = withContext(Dispatchers.IO) {
+        try {
         onStatus("Connecting to YouTube chat...")
         val init = fetchInitSession(videoId)
         if (init == null) {
@@ -88,6 +90,10 @@ class YouTubeLiveChatClient(
                 delay((consecutiveFailures * 1500L).coerceAtMost(5000L))
             }
         }
+        } finally {
+            runCatching { activeConnection?.disconnect() }
+            activeConnection = null
+        }
     }
 
     private fun filterNew(items: List<LiveChatMessage>): List<LiveChatMessage> {
@@ -130,8 +136,8 @@ class YouTubeLiveChatClient(
         for (url in urls) {
             val html = httpGet(url) ?: continue
             if (html.contains("\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\"") ||
-                html.contains("This video is private", ignoreCase = true) ||
-                html.contains("Private video", ignoreCase = true)
+                html.contains("\"reason\":\"Private video\"") ||
+                html.contains("This video is private", ignoreCase = true)
             ) {
                 return InitResult(
                     errorMessage = "Stream is Private. Set YouTube visibility to Unlisted or Public for no-login chat."
@@ -362,6 +368,7 @@ class YouTubeLiveChatClient(
             setRequestProperty("Accept-Language", "en-US,en;q=0.9")
             setRequestProperty("Cookie", "CONSENT=YES+1")
         }
+        activeConnection = conn
         return try {
             val stream = if (conn.responseCode in 200..299) conn.inputStream else return null
             stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -369,6 +376,7 @@ class YouTubeLiveChatClient(
             Log.w(TAG, "[WARN] GET failed for $urlStr: ${e.message}")
             null
         } finally {
+            if (activeConnection === conn) activeConnection = null
             conn.disconnect()
         }
     }
@@ -384,6 +392,7 @@ class YouTubeLiveChatClient(
             setRequestProperty("Origin", "https://www.youtube.com")
             setRequestProperty("Accept-Language", "en-US,en;q=0.9")
         }
+        activeConnection = conn
         return try {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
             val code = conn.responseCode
@@ -392,6 +401,7 @@ class YouTubeLiveChatClient(
             }
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         } finally {
+            if (activeConnection === conn) activeConnection = null
             conn.disconnect()
         }
     }

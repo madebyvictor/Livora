@@ -178,6 +178,7 @@ pub struct VirtualCamPublisher {
     ptr: *mut u8,
     #[cfg(windows)]
     cap: usize,
+    cached_status: VcamStatus,
     seq: u64,
     width: u32,
     height: u32,
@@ -196,6 +197,7 @@ impl VirtualCamPublisher {
             ptr: ptr::null_mut(),
             #[cfg(windows)]
             cap: 0,
+            cached_status: probe_status(),
             seq: 0,
             width: 0,
             height: 0,
@@ -271,7 +273,7 @@ impl VirtualCamPublisher {
     }
 
     pub fn status(&self) -> VcamStatus {
-        let mut st = probe_status();
+        let mut st = self.cached_status.clone();
         st.bridge_active = self.active;
         st.frames_published = self.seq;
         st.width = self.width;

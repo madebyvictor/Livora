@@ -13,7 +13,7 @@ private const val TAG = "[LivoraEGL]"
 /**
  * Manages an EGL display, context, and one or more window surfaces.
  *
- * Used exclusively by [OpenGLCompositorImpl] to establish an OpenGL ES 3.0
+ * Used exclusively by [OpenGLCompositorImpl] to establish an OpenGL ES 2.0
  * context bound to the encoder's input surface.
  *
  * Lifecycle: create once per streaming session, release when session ends.
@@ -27,7 +27,7 @@ class EglCore {
     private var eglConfig: EGLConfig? = null
 
     /**
-     * Initialize EGL. Creates display + context with OpenGL ES 3.0.
+     * Initialize EGL. Creates display + context with OpenGL ES 2.0.
      * Call once before creating any surfaces.
      */
     fun init() {
@@ -116,7 +116,9 @@ class EglCore {
                 EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE,
                 EGL14.EGL_NO_CONTEXT
             )
-            EGL14.eglDestroyContext(eglDisplay, eglContext)
+            if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                EGL14.eglDestroyContext(eglDisplay, eglContext)
+            }
             EGL14.eglTerminate(eglDisplay)
         }
         eglDisplay = EGL14.EGL_NO_DISPLAY

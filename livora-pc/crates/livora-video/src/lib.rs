@@ -544,8 +544,8 @@ impl<'a> BitReader<'a> {
 
     fn read_se(&mut self) -> Option<i32> {
         let code = self.read_ue()?;
-        let val = ((code + 1) / 2) as i32;
-        Some(if code % 2 == 1 { val } else { -val })
+        let val = i32::try_from(code.checked_add(1)? / 2).ok()?;
+        Some(if code % 2 == 1 { val } else { val.checked_neg()? })
     }
 }
 
@@ -618,10 +618,11 @@ fn decode_sps_rbsp(rbsp: &[u8]) -> Option<(u32, u32)> {
     }
     r.skip_bits(1)?; // direct_8x8_inference_flag
 
-    let mut width = (pic_width_in_mbs_minus1 + 1).checked_mul(16)?;
-    let mut height = (pic_height_in_map_units_minus1 + 1)
+    let mut width = pic_width_in_mbs_minus1.checked_add(1)?.checked_mul(16)?;
+    let mut height = pic_height_in_map_units_minus1
+        .checked_add(1)?
         .checked_mul(16)?
-        .checked_mul(2 - frame_mbs_only_flag)?;
+        .checked_mul(2u32.checked_sub(frame_mbs_only_flag)?)?;
 
     if r.read_bit()? == 1 {
         let crop_left = r.read_ue()?;
@@ -635,8 +636,8 @@ fn decode_sps_rbsp(rbsp: &[u8]) -> Option<(u32, u32)> {
             3 => (1u32, 2 - frame_mbs_only_flag),
             _ => return None,
         };
-        width = width.checked_sub((crop_left + crop_right).checked_mul(sub_w)?)?;
-        height = height.checked_sub((crop_top + crop_bottom).checked_mul(sub_h)?)?;
+        width = width.checked_sub(crop_left.checked_add(crop_right)?.checked_mul(sub_w)?)?;
+        height = height.checked_sub(crop_top.checked_add(crop_bottom)?.checked_mul(sub_h)?)?;
     }
 
     if width == 0 || height == 0 || width > 8192 || height > 8192 {
@@ -740,8 +741,8 @@ fn decode_hevc_sps_rbsp(rbsp: &[u8]) -> Option<(u32, u32)> {
             3 => (1u32, 1u32),
             _ => return None,
         };
-        width = width.checked_sub((conf_win_left + conf_win_right).checked_mul(sub_w)?)?;
-        height = height.checked_sub((conf_win_top + conf_win_bottom).checked_mul(sub_h)?)?;
+        width = width.checked_sub(conf_win_left.checked_add(conf_win_right)?.checked_mul(sub_w)?)?;
+        height = height.checked_sub(conf_win_top.checked_add(conf_win_bottom)?.checked_mul(sub_h)?)?;
     }
 
     if width == 0 || height == 0 || width > 8192 || height > 8192 {

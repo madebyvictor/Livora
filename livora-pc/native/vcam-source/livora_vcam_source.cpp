@@ -72,11 +72,11 @@ extern "C" HRESULT __stdcall DllGetClassObject(REFCLSID rclsid, REFIID riid, voi
 }
 
 extern "C" HRESULT __stdcall DllRegisterServer(void) {
-    // Registration writes HKLM\Software\Classes\CLSID\{8F42B910-7C4E-4A12-9B31-5D1A8E2C60F4}
-    // for MFCreateVirtualCamera (handled by register.ps1 after Release build).
-    return S_OK;
+    // Registration will write HKLM\Software\Classes\CLSID\{8F42B910-7C4E-4A12-9B31-5D1A8E2C60F4}
+    // once the IMFMediaSource COM factory is implemented.
+    return E_NOTIMPL;
 }
 
 extern "C" HRESULT __stdcall DllUnregisterServer(void) {
-    return S_OK;
+    return E_NOTIMPL;
 }

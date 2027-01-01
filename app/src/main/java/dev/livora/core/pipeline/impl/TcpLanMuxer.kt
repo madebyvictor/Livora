@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -105,28 +106,26 @@ class TcpLanMuxer(
     )
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val socketLock = Any()
     private val connectedFlag = AtomicBoolean(false)
     private val bytesSent = AtomicLong(0L)
     private val droppedCount = AtomicLong(0L)
     private val waitingForKeyFrame = AtomicBoolean(false)
 
-    private var socket: Socket? = null
-    private var outStream: DataOutputStream? = null
-    private var inStream: DataInputStream? = null
-    private var txChannel: Channel<OutPacket>? = null
+    @Volatile private var socket: Socket? = null
+    @Volatile private var outStream: DataOutputStream? = null
+    @Volatile private var inStream: DataInputStream? = null
+    @Volatile private var txChannel: Channel<OutPacket>? = null
     private var writerJob: Job? = null
     private var readerJob: Job? = null
     private var statsJob: Job? = null
-    private var cachedVideoConfig: ByteArray? = null
+    @Volatile private var cachedVideoConfig: ByteArray? = null
 
     private val _measuredBitrateBps = MutableStateFlow(0L)
     val measuredBitrateBps: StateFlow<Long> = _measuredBitrateBps.asStateFlow()
 
     private val _rttMs = MutableStateFlow(0L)
     val rttMs: StateFlow<Long> = _rttMs.asStateFlow()
-
-    private val _droppedFrames = MutableStateFlow(0L)
-    val droppedFrames: StateFlow<Long> = _droppedFrames.asStateFlow()
 
     override val isConnected: Boolean
         get() = connectedFlag.get()
@@ -148,20 +147,22 @@ class TcpLanMuxer(
             val output = DataOutputStream(BufferedOutputStream(s.getOutputStream(), 64 * 1024))
             val input = DataInputStream(BufferedInputStream(s.getInputStream(), 16 * 1024))
 
-            socket = s
-            outStream = output
-            inStream = input
-            bytesSent.set(0L)
-            droppedCount.set(0L)
-            waitingForKeyFrame.set(false)
+            synchronized(socketLock) {
+                socket = s
+                outStream = output
+                inStream = input
+                bytesSent.set(0L)
+                droppedCount.set(0L)
+                waitingForKeyFrame.set(false)
 
-            val channel = Channel<OutPacket>(capacity = 128)
-            txChannel = channel
-            connectedFlag.set(true)
+                val channel = Channel<OutPacket>(capacity = 128)
+                txChannel = channel
+                connectedFlag.set(true)
 
-            writerJob = scope.launch { runWriterLoop(channel, output) }
-            readerJob = scope.launch { runReaderLoop(input) }
-            statsJob = scope.launch { runStatsLoop() }
+                writerJob = scope.launch { runWriterLoop(channel, output) }
+                readerJob = scope.launch { runReaderLoop(input) }
+                statsJob = scope.launch { runStatsLoop() }
+            }
 
             sendHello()
             Log.i(TAG, "[INFO] Connected to LVR1 receiver at ${target.host}:${target.port} (usb=${target.isUsbTunnel})")
@@ -244,6 +245,13 @@ class TcpLanMuxer(
         }
     }
 
+    /** Release coroutine scope permanently after the session ends. */
+    fun release() {
+        connectedFlag.set(false)
+        cleanupSocket()
+        scope.cancel()
+    }
+
     private fun enqueueReliable(packet: OutPacket) {
         val ch = txChannel ?: return
         if (!ch.trySend(packet).isSuccess) {
@@ -259,8 +267,9 @@ class TcpLanMuxer(
         if (!sent.isSuccess) {
             droppedCount.incrementAndGet()
             if (packet.isVideoNonKey || packet.type == PKT_VIDEO_FRAME) {
-                waitingForKeyFrame.set(true)
-                controlListener?.onRequestKeyFrame()
+                if (waitingForKeyFrame.compareAndSet(false, true)) {
+                    controlListener?.onRequestKeyFrame()
+                }
             }
         }
     }
@@ -380,8 +389,8 @@ class TcpLanMuxer(
 
                 when (type) {
                     PKT_PING -> {
-                        // Echo exact 8-byte timestamp back as PONG so PC measures real RTT.
-                        enqueue(OutPacket(PKT_PONG, 0, 0L, payload))
+                        // Echo exact 8-byte timestamp back as PONG reliably so PC measures real RTT.
+                        enqueueReliable(OutPacket(PKT_PONG, 0, 0L, payload))
                     }
                     PKT_PONG -> {
                         if (payload.size == 8) {
@@ -444,6 +453,8 @@ class TcpLanMuxer(
     private suspend fun runStatsLoop() {
         var lastBytes = 0L
         var lastTimeNs = System.nanoTime()
+        var pingTick = 0
+        val pingBuf = ByteBuffer.allocate(8)
         while (connectedFlag.get() && scope.isActive) {
             kotlinx.coroutines.delay(500L)
             val nowNs = System.nanoTime()
@@ -453,25 +464,31 @@ class TcpLanMuxer(
             lastBytes = curBytes
             lastTimeNs = nowNs
             _measuredBitrateBps.value = ((delta * 8.0) / dtSec).toLong()
-            _droppedFrames.value = droppedCount.get()
+            if (++pingTick % 2 == 0) {
+                pingBuf.clear()
+                pingBuf.putLong(nowNs / 1000L)
+                enqueue(OutPacket(PKT_PING, 0, 0L, pingBuf.array().copyOf()))
+            }
         }
     }
 
     private fun cleanupSocket() {
-        txChannel?.close()
-        txChannel = null
-        statsJob?.cancel()
-        statsJob = null
-        writerJob?.cancel()
-        writerJob = null
-        readerJob?.cancel()
-        readerJob = null
-        runCatching { outStream?.close() }
-        runCatching { inStream?.close() }
-        runCatching { socket?.close() }
-        outStream = null
-        inStream = null
-        socket = null
-        _measuredBitrateBps.value = 0L
+        synchronized(socketLock) {
+            txChannel?.close()
+            txChannel = null
+            statsJob?.cancel()
+            statsJob = null
+            writerJob?.cancel()
+            writerJob = null
+            readerJob?.cancel()
+            readerJob = null
+            runCatching { outStream?.close() }
+            runCatching { inStream?.close() }
+            runCatching { socket?.close() }
+            outStream = null
+            inStream = null
+            socket = null
+            _measuredBitrateBps.value = 0L
+        }
     }
 }

@@ -14,11 +14,12 @@ import kotlinx.coroutines.withContext
 private const val TAG = "[LivoraProbe]"
 
 /**
- * Probes real-world hardware encoder capability without blocking app startup.
+ * Probes encoder capability without blocking app startup.
  *
- * Reads real `MediaCodecInfo.VideoCapabilities` first (< 5 ms), then validates
- * candidate tiers with a short, continuously drained, bounded encode check so
- * hardware encoders can never deadlock on a full output buffer queue.
+ * Reads real `MediaCodecInfo.VideoCapabilities` first (< 5 ms), then runs a short,
+ * continuously drained encode check. For hardware encoders, the highest advertised
+ * tier is selected because MediaTek/Exynos encoders often throttle synthetic CPU
+ * `lockHardwareCanvas()` loops even when real GPU Surface encoding runs at 60 fps.
  */
 class DeviceCapabilityProbe(private val powerManager: PowerManager?) {
 
@@ -103,7 +104,7 @@ class DeviceCapabilityProbe(private val powerManager: PowerManager?) {
         // MediaTek/Exynos encoders often throttle synthetic CPU lockHardwareCanvas() loops
         // even when real GPU Surface encoding sustains full 1080p60 easily.
         // Prefer the real advertised hardware tier when the encoder is hardware-accelerated.
-        val isHardwareEncoder = !codecInfo.isSoftwareOnly
+        val isHardwareEncoder = !codecInfo.isSoftwareOnlyCompat
         val best = if (isHardwareEncoder && highestAdvertised != null) {
             highestAdvertised
         } else {
@@ -141,8 +142,8 @@ class DeviceCapabilityProbe(private val powerManager: PowerManager?) {
 
     private fun selectBestHardwareEncoder(): MediaCodecInfo? {
         val codecs = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
-        val hevcHw = codecs.firstOrNull { it.isEncoder && !it.isSoftwareOnly && it.supportsType("video/hevc") }
-        val avcHw = codecs.firstOrNull { it.isEncoder && !it.isSoftwareOnly && it.supportsType("video/avc") }
+        val hevcHw = codecs.firstOrNull { it.isEncoder && !it.isSoftwareOnlyCompat && it.supportsType("video/hevc") }
+        val avcHw = codecs.firstOrNull { it.isEncoder && !it.isSoftwareOnlyCompat && it.supportsType("video/avc") }
         // Prefer H.264/AVC first for maximum Windows decoder compatibility, fallback to HEVC.
         return avcHw ?: hevcHw
     }
@@ -287,5 +288,9 @@ class ProbeFailedException(message: String) : Exception(message)
 private fun MediaCodecInfo.supportsType(mime: String): Boolean =
     supportedTypes.any { it.equals(mime, ignoreCase = true) }
 
-private val MediaCodecInfo.isSoftwareOnly: Boolean
-    get() = name.startsWith("OMX.google") || name.startsWith("c2.android")
+private val MediaCodecInfo.isSoftwareOnlyCompat: Boolean
+    get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        this.isSoftwareOnly
+    } else {
+        name.startsWith("OMX.google") || name.startsWith("c2.android")
+    }

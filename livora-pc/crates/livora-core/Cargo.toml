@@ -13,6 +13,5 @@ livora-spout = { path = "../livora-spout" }
 livora-vcam = { path = "../livora-vcam" }
 livora-video = { path = "../livora-video" }
 parking_lot.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

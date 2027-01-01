@@ -328,17 +328,11 @@ impl Nv12GpuState {
     }
 
     pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &Nv12Upload) {
-        if frame.width == 0 || frame.height == 0 || frame.generation == self.last_generation {
+        if frame.width == 0 || frame.height == 0 {
             return;
         }
-        let expected_y = (frame.width as usize) * (frame.height as usize);
-        let expected_uv = expected_y / 2;
-        if frame.y.len() < expected_y || frame.uv.len() < expected_uv {
-            return;
-        }
-
-        self.ensure_textures(device, frame.width, frame.height);
-
+        // Always update color/rotation uniform even on a paused or static frame
+        // so pressing R rotates the preview immediately.
         let next_color = (frame.matrix_mode, frame.full_range, frame.rotation_steps);
         if next_color != self.last_color {
             let uniform = ColorUniform {
@@ -350,6 +344,16 @@ impl Nv12GpuState {
             queue.write_buffer(&self.color_buf, 0, bytemuck::bytes_of(&uniform));
             self.last_color = next_color;
         }
+        if frame.generation == self.last_generation {
+            return;
+        }
+        let expected_y = (frame.width as usize) * (frame.height as usize);
+        let expected_uv = expected_y / 2;
+        if frame.y.len() < expected_y || frame.uv.len() < expected_uv {
+            return;
+        }
+
+        self.ensure_textures(device, frame.width, frame.height);
 
         if let (Some(y_tex), Some(uv_tex)) = (&self.y_tex, &self.uv_tex) {
             queue.write_texture(

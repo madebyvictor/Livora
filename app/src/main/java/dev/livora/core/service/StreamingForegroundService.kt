@@ -126,6 +126,9 @@ class StreamingForegroundService : LifecycleService() {
                 _isForegroundReady.value = true
             }
             ACTION_UPDATE_STATUS -> {
+                if (!_isForegroundReady.value) {
+                    return START_NOT_STICKY
+                }
                 lastBody = intent.getStringExtra(EXTRA_STATUS) ?: "Live"
                 intent.getStringExtra(EXTRA_SUBTEXT)?.let { lastSubText = it }
                 intent.getStringExtra(EXTRA_DETAIL)?.let { lastDetail = it }

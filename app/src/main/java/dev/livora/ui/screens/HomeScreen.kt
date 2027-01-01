@@ -81,10 +81,6 @@ fun HomeScreen(
     platformSaved: Map<StreamPlatform, Boolean> = emptyMap(),
     chatConfig: ChatOverlayConfig = ChatOverlayConfig(),
     savedProfiles: List<SavedStreamProfile> = emptyList(),
-    resolutionLabel: String = "",
-    fpsLabel: Int = 60,
-    bitrateMbps: Int = 45,
-    codecLabel: String = "H.264",
     onGoLive: () -> Unit = {},
     onQuickSelectPlatform: (StreamPlatform) -> Unit = {},
     onQuickSelectUsb: () -> Unit = {},
@@ -152,7 +148,7 @@ fun HomeScreen(
     val bottomCtaText = when {
         targetMode == StreamTargetMode.RTMP_ONLY && !activeKeyReady -> "Set Up ${selectedPlatform.label}"
         targetMode == StreamTargetMode.RTMP_ONLY -> "Continue to ${selectedPlatform.label}"
-        targetMode == StreamTargetMode.PC_USB -> "Start USB Capture"
+        targetMode == StreamTargetMode.PC_USB -> "Open USB Setup"
         else -> "Open Setup"
     }
 
@@ -342,7 +338,7 @@ fun HomeScreen(
                     else -> "$clipCount clips"
                 },
                 emphasize = false,
-                onClick = {}
+                onClick = null
             )
             ObsidianHairlineDivider()
 
@@ -500,13 +496,12 @@ private fun StatusRow(
     label: String,
     value: String,
     emphasize: Boolean,
-    onClick: () -> Unit
+    onClick: (() -> Unit)?
 ) {
+    val baseMod = Modifier.fillMaxWidth()
+    val rowMod = if (onClick != null) baseMod.clickable(onClick = onClick) else baseMod
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(vertical = 13.dp),
+        modifier = rowMod.padding(vertical = 13.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -545,7 +540,12 @@ private fun querySavedClipCount(context: Context): Int {
                 null
             )?.use { it.count } ?: 0
         } else {
-            val dir = context.getExternalFilesDir("clips") ?: return 0
+            @Suppress("DEPRECATION")
+            val dir = java.io.File(
+                android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MOVIES),
+                "Livora/Clips"
+            )
+            if (!dir.exists()) return 0
             dir.listFiles { f -> f.extension.equals("mp4", ignoreCase = true) }?.size ?: 0
         }
     }.getOrDefault(0)
