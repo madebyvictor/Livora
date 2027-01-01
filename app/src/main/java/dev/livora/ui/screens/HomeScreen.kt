@@ -70,8 +70,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Action-first OLED Obsidian Home Screen launcher.
- * All statuses, counts, and specs are derived from live system APIs and real user prefs.
+ * Clean, zero-duplicate OLED Obsidian Home Screen.
+ * Every destination appears exactly once with honest live credential status.
  */
 @Composable
 fun HomeScreen(
@@ -104,7 +104,6 @@ fun HomeScreen(
     var clipCount by remember { mutableIntStateOf(0) }
     var showHardware by remember { mutableStateOf(false) }
 
-    // Refresh real permissions on resume (after returning from Android Settings)
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -134,17 +133,6 @@ fun HomeScreen(
     }
     val maxBitrateText = "%.1f Mbps".format(deviceProfile.maxValidatedBitrateBps / 1_000_000f)
 
-    val activeTitle = when (targetMode) {
-        StreamTargetMode.PC_USB -> "USB Capture Card"
-        StreamTargetMode.PC_LAN -> "Wi-Fi PC Link"
-        StreamTargetMode.RTMP_ONLY -> "${selectedPlatform.label} Live"
-    }
-    val effectiveRes = resolutionLabel.ifBlank {
-        "${deviceProfile.maxValidatedWidth}x${deviceProfile.maxValidatedHeight}"
-    }
-    val effectiveCodec = if (targetMode == StreamTargetMode.RTMP_ONLY) "H.264" else codecLabel
-    val configSummary = "$effectiveRes  /  ${fpsLabel} fps  /  ${bitrateMbps} Mbps  /  $effectiveCodec"
-
     val chatSummary = when (chatConfig.platform) {
         ChatPlatform.NONE -> "Off"
         ChatPlatform.YOUTUBE -> {
@@ -153,6 +141,19 @@ fun HomeScreen(
         }
         ChatPlatform.KICK -> "Kick  ${chatConfig.displayTarget}"
         ChatPlatform.TWITCH -> "Twitch  ${chatConfig.displayTarget}"
+    }
+
+    // Bottom CTA strictly reflects whether the active target is truly ready (no contradiction!)
+    val activeKeyReady = when (targetMode) {
+        StreamTargetMode.PC_USB -> true
+        StreamTargetMode.PC_LAN -> true
+        StreamTargetMode.RTMP_ONLY -> platformSaved[selectedPlatform] == true
+    }
+    val bottomCtaText = when {
+        targetMode == StreamTargetMode.RTMP_ONLY && !activeKeyReady -> "Set Up ${selectedPlatform.label}"
+        targetMode == StreamTargetMode.RTMP_ONLY -> "Continue to ${selectedPlatform.label}"
+        targetMode == StreamTargetMode.PC_USB -> "Start USB Capture"
+        else -> "Open Setup"
     }
 
     Column(
@@ -192,106 +193,81 @@ fun HomeScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(22.dp))
+        Spacer(modifier = Modifier.height(26.dp))
 
         Column(
             modifier = Modifier
                 .weight(1f)
                 .verticalScroll(rememberScrollState())
         ) {
-            // Hero Studio Launch Card (action-first, zero clutter)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(BackgroundCard)
-                    .border(1.dp, SurfaceStroke, RoundedCornerShape(12.dp))
-                    .padding(20.dp)
-            ) {
-                ObsidianSectionLabel("Ready")
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = activeTitle,
-                    style = MaterialTheme.typography.displayLarge.copy(
-                        color = TextPrimary,
-                        fontSize = 28.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = (-0.5).sp
-                    )
+            // Single clean headline (zero duplicated target card)
+            Text(
+                text = "Go Live",
+                style = MaterialTheme.typography.displayLarge.copy(
+                    color = TextPrimary,
+                    fontSize = 32.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.6).sp
                 )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = configSummary,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        color = TextSecondary,
-                        fontSize = 13.sp,
-                        fontFeatureSettings = "tnum"
-                    )
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Choose where to stream. No login, no watermarks.",
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    color = TextSecondary,
+                    fontSize = 13.5.sp
                 )
-                Spacer(modifier = Modifier.height(18.dp))
-                ObsidianPrimaryButton(
-                    text = "Open Setup",
-                    onClick = onGoLive
-                )
-            }
+            )
 
             Spacer(modifier = Modifier.height(24.dp))
 
-            // Quick Launch Destinations (2x2 real-icon grid)
+            // Single source of truth: each destination appears exactly once
             ObsidianSectionLabel("Destinations")
             Spacer(modifier = Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                QuickDestinationTile(
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                DestinationRow(
                     title = "YouTube",
-                    subtitle = if (platformSaved[StreamPlatform.YOUTUBE] == true) "Key saved" else "Set up key",
+                    status = if (platformSaved[StreamPlatform.YOUTUBE] == true) "Ready" else "Set up key",
+                    isReady = platformSaved[StreamPlatform.YOUTUBE] == true,
+                    isSelected = targetMode == StreamTargetMode.RTMP_ONLY && selectedPlatform == StreamPlatform.YOUTUBE,
                     iconRes = R.drawable.ic_platform_youtube,
-                    modifier = Modifier.weight(1f),
                     onClick = { onQuickSelectPlatform(StreamPlatform.YOUTUBE) }
                 )
-                QuickDestinationTile(
+                DestinationRow(
                     title = "Kick",
-                    subtitle = if (platformSaved[StreamPlatform.KICK] == true) "Key saved" else "Set up key",
+                    status = if (platformSaved[StreamPlatform.KICK] == true) "Ready" else "Set up key",
+                    isReady = platformSaved[StreamPlatform.KICK] == true,
+                    isSelected = targetMode == StreamTargetMode.RTMP_ONLY && selectedPlatform == StreamPlatform.KICK,
                     iconRes = R.drawable.ic_platform_kick,
-                    modifier = Modifier.weight(1f),
                     onClick = { onQuickSelectPlatform(StreamPlatform.KICK) }
                 )
-            }
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                QuickDestinationTile(
+                DestinationRow(
                     title = "Twitch",
-                    subtitle = if (platformSaved[StreamPlatform.TWITCH] == true) "Key saved" else "Set up key",
+                    status = if (platformSaved[StreamPlatform.TWITCH] == true) "Ready" else "Set up key",
+                    isReady = platformSaved[StreamPlatform.TWITCH] == true,
+                    isSelected = targetMode == StreamTargetMode.RTMP_ONLY && selectedPlatform == StreamPlatform.TWITCH,
                     iconRes = R.drawable.ic_platform_twitch,
-                    modifier = Modifier.weight(1f),
                     onClick = { onQuickSelectPlatform(StreamPlatform.TWITCH) }
                 )
-                QuickPcCaptureTile(
+                PcCaptureRow(
                     title = "PC Capture",
-                    subtitle = "USB / Wi-Fi",
-                    modifier = Modifier.weight(1f),
+                    status = "USB / Wi-Fi",
+                    isSelected = targetMode != StreamTargetMode.RTMP_ONLY,
                     onClick = onQuickSelectUsb
                 )
             }
 
-            // Saved Profiles (only shown when user has saved at least one)
+            // Saved Profiles (shown only when user has saved at least one)
             if (savedProfiles.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(24.dp))
-                ObsidianSectionLabel("Saved Profiles")
+                ObsidianSectionLabel("Profiles")
                 Spacer(modifier = Modifier.height(8.dp))
                 ObsidianHairlineDivider()
                 savedProfiles.forEach { profile ->
-                    val dest = if (profile.targetMode == StreamTargetMode.RTMP_ONLY) {
-                        profile.platform.label
-                    } else if (profile.targetMode == StreamTargetMode.PC_USB) {
-                        "USB"
-                    } else {
-                        "Wi-Fi"
+                    val dest = when (profile.targetMode) {
+                        StreamTargetMode.RTMP_ONLY -> profile.platform.label
+                        StreamTargetMode.PC_USB -> "USB"
+                        StreamTargetMode.PC_LAN -> "Wi-Fi"
                     }
                     Row(
                         modifier = Modifier
@@ -327,14 +303,14 @@ fun HomeScreen(
 
             Spacer(modifier = Modifier.height(24.dp))
 
-            // Real System Readiness Checklist
-            ObsidianSectionLabel("Readiness")
-            Spacer(modifier = Modifier.height(8.dp))
+            // Real System Status
+            ObsidianSectionLabel("System")
+            Spacer(modifier = Modifier.height(6.dp))
             ObsidianHairlineDivider()
-            ReadinessRow(
+            StatusRow(
                 label = "Floating Overlay",
                 value = if (canDrawOverlay) "Ready" else "Allow",
-                actionable = !canDrawOverlay,
+                emphasize = !canDrawOverlay,
                 onClick = {
                     val intent = Intent(
                         Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -344,78 +320,65 @@ fun HomeScreen(
                 }
             )
             ObsidianHairlineDivider()
-            ReadinessRow(
+            StatusRow(
                 label = "Microphone",
                 value = if (hasMicPermission) "Ready" else "Allow",
-                actionable = !hasMicPermission,
+                emphasize = !hasMicPermission,
                 onClick = onRequestMicPermission
             )
             ObsidianHairlineDivider()
-            ReadinessRow(
+            StatusRow(
                 label = "Live Chat",
                 value = chatSummary,
-                actionable = false,
+                emphasize = false,
                 onClick = onGoLive
             )
             ObsidianHairlineDivider()
-            ReadinessRow(
+            StatusRow(
                 label = "Saved Clips",
                 value = when (clipCount) {
                     0 -> "None yet"
                     1 -> "1 clip"
                     else -> "$clipCount clips"
                 },
-                actionable = false,
+                emphasize = false,
                 onClick = {}
             )
             ObsidianHairlineDivider()
 
-            Spacer(modifier = Modifier.height(20.dp))
-
-            // Collapsible Hardware Profile (moved out of the hero spotlight!)
+            // Collapsible Device row
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable { showHardware = !showHardware }
-                    .padding(vertical = 10.dp),
+                    .padding(vertical = 13.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    ObsidianSectionLabel("Device")
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "$tierText  /  ${deviceProfile.maxValidatedWidth}x${deviceProfile.maxValidatedHeight}  /  ${if (deviceProfile.supports60fps) "60 fps" else "30 fps"}",
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            color = TextSecondary,
-                            fontSize = 12.sp,
-                            fontFeatureSettings = "tnum"
-                        )
-                    )
-                }
                 Text(
-                    text = if (showHardware) "Hide" else "Details",
-                    style = MaterialTheme.typography.bodySmall.copy(
+                    text = "Device",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        color = TextSecondary,
+                        fontSize = 14.sp
+                    )
+                )
+                Text(
+                    text = if (showHardware) "Hide" else "$tierText  /  ${if (deviceProfile.supports60fps) "60 fps" else "30 fps"}",
+                    style = MaterialTheme.typography.bodyMedium.copy(
                         color = TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
+                        fontSize = 13.sp,
+                        fontFeatureSettings = "tnum"
                     )
                 )
             }
 
             if (showHardware) {
-                Spacer(modifier = Modifier.height(4.dp))
                 ObsidianHairlineDivider()
                 ObsidianKeyValueRow(label = "Class", value = tierText)
                 ObsidianHairlineDivider()
                 ObsidianKeyValueRow(
                     label = "Validated Size",
                     value = "${deviceProfile.maxValidatedWidth} x ${deviceProfile.maxValidatedHeight}"
-                )
-                ObsidianHairlineDivider()
-                ObsidianKeyValueRow(
-                    label = "60 fps Support",
-                    value = if (deviceProfile.supports60fps) "Yes" else "No"
                 )
                 ObsidianHairlineDivider()
                 ObsidianKeyValueRow(label = "Max Bitrate", value = maxBitrateText)
@@ -426,35 +389,50 @@ fun HomeScreen(
                 ObsidianHairlineDivider()
                 ObsidianKeyValueRow(label = "Thermal Baseline", value = thermalText)
                 ObsidianHairlineDivider()
+            } else {
+                ObsidianHairlineDivider()
             }
 
             Spacer(modifier = Modifier.height(16.dp))
         }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        ObsidianPrimaryButton(
+            text = bottomCtaText,
+            onClick = onGoLive
+        )
     }
 }
 
 @Composable
-private fun QuickDestinationTile(
+private fun DestinationRow(
     title: String,
-    subtitle: String,
+    status: String,
+    isReady: Boolean,
+    isSelected: Boolean,
     iconRes: Int,
-    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    Column(
-        modifier = modifier
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(BackgroundCard)
-            .border(1.dp, SurfaceStroke, RoundedCornerShape(10.dp))
+            .border(
+                width = 1.dp,
+                color = if (isSelected) TextPrimary else SurfaceStroke,
+                shape = RoundedCornerShape(10.dp)
+            )
             .clickable(onClick = onClick)
-            .padding(14.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
         Image(
             painter = painterResource(id = iconRes),
             contentDescription = title,
-            modifier = Modifier.size(22.dp)
+            modifier = Modifier.size(24.dp)
         )
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.width(14.dp))
         Text(
             text = title,
             style = MaterialTheme.typography.titleMedium.copy(
@@ -462,39 +440,42 @@ private fun QuickDestinationTile(
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold
             ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            modifier = Modifier.weight(1f)
         )
-        Spacer(modifier = Modifier.height(2.dp))
         Text(
-            text = subtitle,
+            text = status,
             style = MaterialTheme.typography.bodySmall.copy(
-                color = TextSecondary,
-                fontSize = 12.sp
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+                color = if (isReady) TextPrimary else TextSecondary,
+                fontSize = 12.5.sp,
+                fontWeight = if (isReady) FontWeight.Medium else FontWeight.Normal
+            )
         )
     }
 }
 
 @Composable
-private fun QuickPcCaptureTile(
+private fun PcCaptureRow(
     title: String,
-    subtitle: String,
-    modifier: Modifier = Modifier,
+    status: String,
+    isSelected: Boolean,
     onClick: () -> Unit
 ) {
-    Column(
-        modifier = modifier
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(BackgroundCard)
-            .border(1.dp, SurfaceStroke, RoundedCornerShape(10.dp))
+            .border(
+                width = 1.dp,
+                color = if (isSelected) TextPrimary else SurfaceStroke,
+                shape = RoundedCornerShape(10.dp)
+            )
             .clickable(onClick = onClick)
-            .padding(14.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        LivoraEmblem(size = 22.dp, tint = TextPrimary)
-        Spacer(modifier = Modifier.height(12.dp))
+        LivoraEmblem(size = 24.dp, tint = TextPrimary)
+        Spacer(modifier = Modifier.width(14.dp))
         Text(
             text = title,
             style = MaterialTheme.typography.titleMedium.copy(
@@ -502,27 +483,23 @@ private fun QuickPcCaptureTile(
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold
             ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            modifier = Modifier.weight(1f)
         )
-        Spacer(modifier = Modifier.height(2.dp))
         Text(
-            text = subtitle,
+            text = status,
             style = MaterialTheme.typography.bodySmall.copy(
                 color = TextSecondary,
-                fontSize = 12.sp
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+                fontSize = 12.5.sp
+            )
         )
     }
 }
 
 @Composable
-private fun ReadinessRow(
+private fun StatusRow(
     label: String,
     value: String,
-    actionable: Boolean,
+    emphasize: Boolean,
     onClick: () -> Unit
 ) {
     Row(
@@ -544,8 +521,8 @@ private fun ReadinessRow(
             text = value,
             style = MaterialTheme.typography.bodyMedium.copy(
                 color = TextPrimary,
-                fontSize = 14.sp,
-                fontWeight = if (actionable) FontWeight.SemiBold else FontWeight.Normal,
+                fontSize = 13.5.sp,
+                fontWeight = if (emphasize) FontWeight.SemiBold else FontWeight.Normal,
                 fontFeatureSettings = "tnum"
             ),
             maxLines = 1,
