@@ -75,7 +75,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             LivoraTheme {
                 val mainViewModel: MainViewModel = viewModel(
-                    factory = MainViewModelFactory(app.deviceProfileStore)
+                    factory = MainViewModelFactory(app.deviceProfileStore, app.probeError)
                 )
                 val streamViewModel: StreamViewModel = viewModel()
                 val mainUiState by mainViewModel.uiState.collectAsState()

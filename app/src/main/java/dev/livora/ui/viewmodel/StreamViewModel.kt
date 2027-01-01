@@ -19,12 +19,14 @@ import dev.livora.core.session.StreamSession
 import dev.livora.core.session.StreamSessionConfig
 import dev.livora.core.session.StreamTargetMode
 import dev.livora.data.prefs.StreamKeyStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 private const val TAG = "[LivoraStreamVM]"
 private const val PREFS_PC_LINK = "livora_pc_link"
@@ -73,6 +75,12 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     private var latestProfile: DeviceProfile? = null
 
     init {
+        // Load EncryptedSharedPreferences off the main thread to avoid Keystore ANRs on startup.
+        viewModelScope.launch(Dispatchers.IO) {
+            val savedKey = runCatching { streamKeyStore.hasStreamKey }.getOrDefault(false)
+            _uiState.update { it.copy(hasStreamKey = savedKey) }
+        }
+
         app.deviceProfileStore.profile.onEach { profile ->
             if (profile != null) {
                 latestProfile = profile
@@ -80,8 +88,7 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         availablePresets = presets,
-                        selectedPreset = presets.firstOrNull(),
-                        hasStreamKey = streamKeyStore.hasStreamKey
+                        selectedPreset = presets.firstOrNull()
                     )
                 }
             }
