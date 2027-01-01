@@ -783,6 +783,13 @@ impl eframe::App for LivoraDesktopApp {
 }
 
 fn main() -> eframe::Result<()> {
+    // Some Windows Vulkan ICD drivers access-violate (0xC0000005) during wgpu instance init.
+    // Default to OpenGL on Windows unless the user explicitly overrides WGPU_BACKEND.
+    #[cfg(windows)]
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        std::env::set_var("WGPU_BACKEND", "gl");
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
