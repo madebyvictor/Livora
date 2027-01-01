@@ -88,7 +88,8 @@ class StreamSession(
     @Volatile private var resizing: Boolean = false
     private var lastDisplayPortrait: Boolean = config.height >= config.width
     private val displayManager: DisplayManager? =
-        context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        context.applicationContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+    private var glFrameTick: Int = 0
     private var rotationPendingRunnable: Runnable? = null
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
@@ -187,6 +188,17 @@ class StreamSession(
     private val glRenderRunnable = object : Runnable {
         override fun run() {
             if (!glRunning) return
+            // Poll real physical display rotation every ~20 frames (~330ms).
+            // Needed on Android 14/15 because OEMs may throttle DisplayListener for background apps during games.
+            if (activeCaptureMode == CaptureMode.SCREEN && !resizing && (++glFrameTick % 20 == 0)) {
+                val nowPortrait = isDisplayPortrait()
+                if (nowPortrait != lastDisplayPortrait) {
+                    Log.i(TAG, "[INFO] Orientation change detected via poll: portrait=$nowPortrait")
+                    lastDisplayPortrait = nowPortrait
+                    handleOrientationChange(nowPortrait)
+                    return
+                }
+            }
             runCatching { compositor.renderFrame() }
                 .onFailure { e -> Log.w(TAG, "[WARN] GL render frame skipped: ${e.message}") }
             if (glRunning) {
@@ -260,6 +272,9 @@ class StreamSession(
         } else {
             activeCaptureMode = CaptureMode.SCREEN
             lastDisplayPortrait = isDisplayPortrait()
+            // Check current rotation on start (in case game was already landscape) and notify PC
+            val currentDispPortrait = isDisplayPortrait()
+            Log.i(TAG, "[INFO] Starting screen capture: ${currentWidth}x${currentHeight} (portrait=$currentDispPortrait)")
             screenCaptureManager.start(
                 projection = projection,
                 outputSurface = compositor.screenInputSurface(),
@@ -546,33 +561,38 @@ class StreamSession(
 
     private fun isDisplayPortrait(): Boolean {
         return try {
-            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                wm.defaultDisplay.rotation
-            } else {
+            val defaultDisplay = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+            val rotation = defaultDisplay?.rotation ?: run {
+                val wm = context.applicationContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                 @Suppress("DEPRECATION")
                 wm.defaultDisplay.rotation
             }
             rotation == Surface.ROTATION_0 || rotation == Surface.ROTATION_180
         } catch (_: Exception) {
-            context.resources.displayMetrics.heightPixels >= context.resources.displayMetrics.widthPixels
+            val dm = context.applicationContext.resources.displayMetrics
+            dm.heightPixels >= dm.widthPixels
         }
     }
 
     private fun readRealDisplaySize(): Pair<Int, Int> {
         return try {
-            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val b = wm.currentWindowMetrics.bounds
-                b.width() to b.height()
-            } else {
+            val defaultDisplay = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+            if (defaultDisplay != null) {
+                val mode = defaultDisplay.mode
+                if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                    return mode.physicalWidth to mode.physicalHeight
+                }
                 val dm = DisplayMetrics()
                 @Suppress("DEPRECATION")
-                wm.defaultDisplay.getRealMetrics(dm)
-                dm.widthPixels to dm.heightPixels
+                defaultDisplay.getRealMetrics(dm)
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                    return dm.widthPixels to dm.heightPixels
+                }
             }
+            val dm = context.applicationContext.resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
         } catch (_: Exception) {
-            val dm = context.resources.displayMetrics
+            val dm = context.applicationContext.resources.displayMetrics
             dm.widthPixels to dm.heightPixels
         }
     }
