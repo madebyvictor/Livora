@@ -98,7 +98,15 @@ class MicAudioCapture(
 
         channelCount = chosenChannels
         audioRecord = initialized
-        initialized.startRecording()
+        try {
+            initialized.startRecording()
+        } catch (e: Exception) {
+            Log.w(TAG, "[WARN] Mic startRecording failed (background/contention): ${e.message}")
+            runCatching { initialized.release() }
+            audioRecord = null
+            listener.onTrackError(AudioTrackId.MIC, e)
+            return false
+        }
         Log.i(TAG, "[INFO] Mic capture started (${MIC_SAMPLE_RATE}Hz, ${chosenChannels}ch, chunkBytes=$chosenChunkBytes)")
 
         captureJob = scope.launch {
@@ -106,7 +114,12 @@ class MicAudioCapture(
             val readBuf = ByteArray(chosenChunkBytes)
             var totalFrames = 0L
             while (isActive) {
-                val read = audioRecord?.read(readBuf, 0, readBuf.size) ?: break
+                val read = try {
+                    audioRecord?.read(readBuf, 0, readBuf.size) ?: break
+                } catch (e: Exception) {
+                    Log.w(TAG, "[WARN] Mic AudioRecord read error: ${e.message}")
+                    break
+                }
                 if (read > 0) {
                     val ptsUs = (totalFrames * 1_000_000L) / MIC_SAMPLE_RATE
                     totalFrames += (read / bytesPerFrame)

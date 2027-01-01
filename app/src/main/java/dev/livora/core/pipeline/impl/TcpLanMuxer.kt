@@ -190,7 +190,7 @@ class TcpLanMuxer(
 
     override suspend fun writeVideoConfig(data: ByteArray, presentationTimeUs: Long) {
         cachedVideoConfig = data.copyOf()
-        enqueue(OutPacket(PKT_VIDEO_CONFIG, 0, presentationTimeUs, data))
+        enqueueReliable(OutPacket(PKT_VIDEO_CONFIG, 0, presentationTimeUs, data))
     }
 
     override suspend fun writeVideo(data: ByteArray, presentationTimeUs: Long, isKeyFrame: Boolean) {
@@ -241,6 +241,15 @@ class TcpLanMuxer(
             }
             cleanupSocket()
             Log.i(TAG, "[INFO] Disconnected from LVR1 receiver")
+        }
+    }
+
+    private fun enqueueReliable(packet: OutPacket) {
+        val ch = txChannel ?: return
+        if (!ch.trySend(packet).isSuccess) {
+            scope.launch {
+                runCatching { ch.send(packet) }
+            }
         }
     }
 
@@ -304,7 +313,7 @@ class TcpLanMuxer(
             }
         }
         val bytes = json.toString().toByteArray(StandardCharsets.UTF_8)
-        enqueue(OutPacket(PKT_SESSION_HELLO, 0, 0L, bytes))
+        enqueueReliable(OutPacket(PKT_SESSION_HELLO, 0, 0L, bytes))
     }
 
     private suspend fun runWriterLoop(channel: Channel<OutPacket>, out: DataOutputStream) {

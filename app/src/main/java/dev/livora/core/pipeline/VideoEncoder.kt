@@ -53,6 +53,9 @@ interface EncoderOutputListener {
     /** Optional codec configuration data (SPS/PPS for H.264, VPS/SPS/PPS for HEVC). */
     fun onCodecConfig(data: ByteArray, presentationTimeUs: Long) {}
 
+    /** Called when encoder reports its final output MediaFormat (needed for MP4 muxing). */
+    fun onOutputFormatChanged(format: android.media.MediaFormat) {}
+
     /** Called for each encoded video access unit ready to be muxed. */
     fun onEncodedFrame(data: ByteArray, presentationTimeUs: Long, isKeyFrame: Boolean)
 

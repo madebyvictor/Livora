@@ -116,7 +116,12 @@ class GameAudioCapture(private val listener: DualAudioTrackListener) {
                 val readBuf = ByteArray(chunkBytes)
                 var totalFrames = 0L
                 while (isActive) {
-                    val read = audioRecord?.read(readBuf, 0, readBuf.size) ?: break
+                    val read = try {
+                        audioRecord?.read(readBuf, 0, readBuf.size) ?: break
+                    } catch (e: Exception) {
+                        Log.w(TAG, "[WARN] Game AudioRecord read error: ${e.message}")
+                        break
+                    }
                     if (read > 0) {
                         val ptsUs = (totalFrames * 1_000_000L) / GAME_SAMPLE_RATE
                         totalFrames += (read / BYTES_PER_FRAME)

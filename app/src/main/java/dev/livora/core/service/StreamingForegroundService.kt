@@ -19,8 +19,11 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import dev.livora.R
 import dev.livora.ui.MainActivity
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 private const val TAG = "[LivoraService]"
@@ -69,26 +72,41 @@ class StreamingForegroundService : LifecycleService() {
         super.onStartCommand(intent, flags, startId)
 
         when (intent?.action) {
+            ACTION_PREWARM_MIC -> {
+                // Called while MainActivity is still in the foreground right before launching
+                // the MediaProjection dialog so Android 14/15 grants microphone FGS eligibility
+                // even if the user selects "Share a single app" (which auto-backgrounds Livora).
+                val notif = buildNotification("Waiting for screen share permission...")
+                val hasMic = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMic) {
+                    try {
+                        startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                        _hasMicForegroundType.value = true
+                        Log.i(TAG, "[INFO] Mic foreground service pre-warmed")
+                    } catch (e: SecurityException) {
+                        _hasMicForegroundType.value = false
+                        Log.w(TAG, "[WARN] Mic pre-warm denied: ${e.message}")
+                    } catch (e: IllegalStateException) {
+                        _hasMicForegroundType.value = false
+                        Log.w(TAG, "[WARN] Mic pre-warm unavailable: ${e.message}")
+                    }
+                }
+            }
             ACTION_START -> {
                 val isCameraMode = intent.getBooleanExtra(EXTRA_CAMERA_MODE, false)
                 Log.i(TAG, "[INFO] Service START (camera=$isCameraMode) -- acquiring wake lock and foreground")
                 val notif = buildNotification("Connecting...")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    var type = if (isCameraMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                    } else {
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                    }
-                    val hasMic = ContextCompat.checkSelfPermission(
-                        this,
-                        Manifest.permission.RECORD_AUDIO
-                    ) == PackageManager.PERMISSION_GRANTED
-                    if (hasMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    }
-                    startForeground(NOTIFICATION_ID, notif, type)
-                } else {
-                    startForeground(NOTIFICATION_ID, notif)
+                val started = startForegroundSafely(notif, isCameraMode)
+                if (!started) {
+                    Log.w(TAG, "[WARN] Unable to promote service to foreground (stale/background restart); stopping cleanly")
+                    _isForegroundReady.value = false
+                    _hasMicForegroundType.value = false
+                    releaseWakeLock()
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
                 acquireWakeLock()
                 _isForegroundReady.value = true
@@ -98,9 +116,19 @@ class StreamingForegroundService : LifecycleService() {
                 Log.i(TAG, "[INFO] Notification update: $status")
                 updateNotification(status)
             }
+            ACTION_STOP_FROM_NOTIFICATION -> {
+                Log.i(TAG, "[INFO] Stop requested from notification")
+                _stopRequests.tryEmit(Unit)
+                _isForegroundReady.value = false
+                _hasMicForegroundType.value = false
+                releaseWakeLock()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
             ACTION_STOP -> {
                 Log.i(TAG, "[INFO] Service STOP")
                 _isForegroundReady.value = false
+                _hasMicForegroundType.value = false
                 releaseWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -115,8 +143,66 @@ class StreamingForegroundService : LifecycleService() {
         return binder
     }
 
+    /**
+     * Promote to foreground without crashing on Android 14/15 single-app MediaProjection.
+     *
+     * When the user picks "Share a single app", Android immediately brings that app to the
+     * foreground before returning RESULT_OK. In that state, `mediaProjection` is exempted
+     * but starting `microphone` from background throws SecurityException unless pre-warmed.
+     * Always fall back cleanly to the primary FGS type instead of crashing the app.
+     */
+    private fun startForegroundSafely(notif: Notification, isCameraMode: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return runCatching {
+                startForeground(NOTIFICATION_ID, notif)
+                _hasMicForegroundType.value = true
+            }.isSuccess
+        }
+
+        val primaryType = if (isCameraMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        }
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (hasMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notif,
+                    primaryType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+                _hasMicForegroundType.value = true
+                return true
+            } catch (e: SecurityException) {
+                Log.w(TAG, "[WARN] Combined FGS type rejected (retrying without mic): ${e.message}")
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "[WARN] Combined FGS start rejected (retrying without mic): ${e.message}")
+            }
+        }
+
+        return try {
+            startForeground(NOTIFICATION_ID, notif, primaryType)
+            _hasMicForegroundType.value = false
+            true
+        } catch (e: SecurityException) {
+            Log.e(TAG, "[FAIL] Primary FGS type rejected: ${e.message}")
+            _hasMicForegroundType.value = false
+            false
+        } catch (e: IllegalStateException) {
+            Log.e(TAG, "[FAIL] Primary FGS start failed: ${e.message}")
+            _hasMicForegroundType.value = false
+            false
+        }
+    }
+
     override fun onDestroy() {
         _isForegroundReady.value = false
+        _hasMicForegroundType.value = false
         releaseWakeLock()
         Log.i(TAG, "[INFO] Streaming foreground service destroyed")
         super.onDestroy()
@@ -147,7 +233,9 @@ class StreamingForegroundService : LifecycleService() {
         )
         val stopIntent = PendingIntent.getService(
             this, 1,
-            stopIntent(this),
+            Intent(this, StreamingForegroundService::class.java).apply {
+                action = ACTION_STOP_FROM_NOTIFICATION
+            },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -189,15 +277,30 @@ class StreamingForegroundService : LifecycleService() {
     // -------------------------------------------------------------------------
 
     companion object {
+        const val ACTION_PREWARM_MIC = "dev.livora.action.PREWARM_MIC"
         const val ACTION_START = "dev.livora.action.START_STREAM"
         const val ACTION_UPDATE_STATUS = "dev.livora.action.UPDATE_STATUS"
         const val ACTION_STOP = "dev.livora.action.STOP_STREAM"
+        const val ACTION_STOP_FROM_NOTIFICATION = "dev.livora.action.STOP_STREAM_FROM_NOTIFICATION"
         const val EXTRA_STATUS = "status"
         const val EXTRA_CAMERA_MODE = "camera_mode"
 
         private val _isForegroundReady = MutableStateFlow(false)
         /** True once `startForeground(...)` has completed (Android 14/15 requirement). */
         val isForegroundReady: StateFlow<Boolean> = _isForegroundReady.asStateFlow()
+
+        private val _hasMicForegroundType = MutableStateFlow(false)
+        /** True if the active foreground service holds `FOREGROUND_SERVICE_TYPE_MICROPHONE`. */
+        val hasMicForegroundType: StateFlow<Boolean> = _hasMicForegroundType.asStateFlow()
+
+        private val _stopRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        /** Emitted when the user taps Stop in the foreground notification. */
+        val stopRequests: SharedFlow<Unit> = _stopRequests.asSharedFlow()
+
+        fun prewarmMicIntent(context: Context): Intent =
+            Intent(context, StreamingForegroundService::class.java).apply {
+                action = ACTION_PREWARM_MIC
+            }
 
         fun startIntent(context: Context, isCameraMode: Boolean = false): Intent =
             Intent(context, StreamingForegroundService::class.java).apply {

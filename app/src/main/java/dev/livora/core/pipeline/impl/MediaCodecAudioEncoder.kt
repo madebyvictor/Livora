@@ -11,6 +11,7 @@ private const val TAG = "[LivoraAudioEnc]"
 interface AudioEncoderOutputListener {
     /** Optional AAC AudioSpecificConfig (CSD) buffer. */
     fun onAudioCodecConfig(data: ByteArray) {}
+    fun onAudioOutputFormatChanged(format: MediaFormat) {}
     fun onAudioEncodedFrame(data: ByteArray, presentationTimeUs: Long)
     fun onAudioEncoderError(cause: Throwable)
 }
@@ -25,6 +26,7 @@ interface AudioEncoderOutputListener {
 class MediaCodecAudioEncoder {
 
     private var codec: MediaCodec? = null
+    private val codecLock = Any()
     private var listener: AudioEncoderOutputListener? = null
     @Volatile private var started = false
     private val freeInputBuffers = ConcurrentLinkedQueue<Int>()
@@ -68,12 +70,18 @@ class MediaCodecAudioEncoder {
                         index: Int,
                         info: MediaCodec.BufferInfo
                     ) {
-                        val outBuf = codec.getOutputBuffer(index)
-                        if (outBuf != null && info.size > 0) {
+                        if (!started) {
+                            runCatching { codec.releaseOutputBuffer(index, false) }
+                            return
+                        }
+                        val data = runCatching {
+                            val outBuf = codec.getOutputBuffer(index) ?: return@runCatching null
+                            if (info.size <= 0) return@runCatching null
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
-                            val data = ByteArray(info.size)
-                            outBuf.get(data)
+                            ByteArray(info.size).also { outBuf.get(it) }
+                        }.getOrNull()
+                        if (data != null) {
                             if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                                 listener.onAudioCodecConfig(data)
                             } else {
@@ -91,6 +99,7 @@ class MediaCodecAudioEncoder {
                     override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
                         Log.i(TAG, "[INFO] Audio encoder output format: $format")
                         outputFormat = format
+                        listener.onAudioOutputFormatChanged(format)
                     }
                 })
                 mc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -115,43 +124,47 @@ class MediaCodecAudioEncoder {
      * Drops silently if the encoder temporarily falls behind rather than blocking capture.
      */
     fun encodePcm(pcmData: ByteArray) {
-        val c = codec ?: return
-        if (!started || pcmData.isEmpty()) return
+        synchronized(codecLock) {
+            val c = codec ?: return
+            if (!started || pcmData.isEmpty()) return
 
-        val bytesPerFrame = configuredChannelCount * 2
-        var offset = 0
+            val bytesPerFrame = configuredChannelCount * 2
+            var offset = 0
 
-        while (offset < pcmData.size) {
-            val inputIndex = freeInputBuffers.poll() ?: return
-            try {
-                val inputBuffer = c.getInputBuffer(inputIndex) ?: continue
-                inputBuffer.clear()
-                val chunk = minOf(inputBuffer.remaining(), pcmData.size - offset)
-                // Keep frame alignment for 16-bit PCM.
-                val alignedChunk = chunk - (chunk % bytesPerFrame)
-                if (alignedChunk <= 0) {
-                    freeInputBuffers.offer(inputIndex)
+            while (offset < pcmData.size) {
+                val inputIndex = freeInputBuffers.poll() ?: return
+                try {
+                    val inputBuffer = c.getInputBuffer(inputIndex) ?: continue
+                    inputBuffer.clear()
+                    val chunk = minOf(inputBuffer.remaining(), pcmData.size - offset)
+                    // Keep frame alignment for 16-bit PCM.
+                    val alignedChunk = chunk - (chunk % bytesPerFrame)
+                    if (alignedChunk <= 0) {
+                        freeInputBuffers.offer(inputIndex)
+                        return
+                    }
+                    inputBuffer.put(pcmData, offset, alignedChunk)
+                    val ptsUs = (totalInputFrames * 1_000_000L) / configuredSampleRate
+                    totalInputFrames += (alignedChunk / bytesPerFrame)
+                    c.queueInputBuffer(inputIndex, 0, alignedChunk, ptsUs, 0)
+                    offset += alignedChunk
+                } catch (e: Exception) {
+                    Log.w(TAG, "[WARN] Error queuing audio PCM: ${e.message}")
                     return
                 }
-                inputBuffer.put(pcmData, offset, alignedChunk)
-                val ptsUs = (totalInputFrames * 1_000_000L) / configuredSampleRate
-                totalInputFrames += (alignedChunk / bytesPerFrame)
-                c.queueInputBuffer(inputIndex, 0, alignedChunk, ptsUs, 0)
-                offset += alignedChunk
-            } catch (e: Exception) {
-                Log.w(TAG, "[WARN] Error queuing audio PCM: ${e.message}")
-                return
             }
         }
     }
 
     fun release() {
-        started = false
-        freeInputBuffers.clear()
-        runCatching { codec?.stop() }
-        runCatching { codec?.release() }
-        codec = null
-        listener = null
+        synchronized(codecLock) {
+            started = false
+            freeInputBuffers.clear()
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            codec = null
+            listener = null
+        }
         Log.i(TAG, "[INFO] Audio encoder released")
     }
 }

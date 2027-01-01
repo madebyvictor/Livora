@@ -25,16 +25,22 @@ private const val TAG = "[LivoraMp4]"
  * Note: [MediaMuxer] requires that we receive the SPS/PPS (codec config frame)
  * before starting to mux — handled in [writeVideo] by deferring start.
  */
-class LocalMp4Muxer : StreamMuxer {
+class LocalMp4Muxer(private var expectAudio: Boolean = false) : StreamMuxer {
 
     private var muxer: MediaMuxer? = null
     private var videoTrack = -1
     private var audioTrack = -1
     private val _isConnected = AtomicBoolean(false)
-    private var started = false
+    @Volatile private var started = false
+    private val lock = Any()
 
-    // Deferred until we receive the first codec config frame which carries SPS/PPS
-    private var pendingVideoFormat: MediaFormat? = null
+    fun setExpectAudio(expect: Boolean) {
+        synchronized(lock) {
+            expectAudio = expect
+            val m = muxer ?: return
+            tryStartLocked(m)
+        }
+    }
 
     override val isConnected: Boolean get() = _isConnected.get()
 
@@ -94,20 +100,36 @@ class LocalMp4Muxer : StreamMuxer {
             Unit
         }
 
-    /** Call this with the encoder's output format before writing any frames. */
+    /** Register encoder video output format; starts muxer once all expected tracks are ready. */
     fun setVideoFormat(format: MediaFormat) {
-        val m = muxer ?: return
-        if (started) return
-        videoTrack = m.addTrack(format)
-        m.start()
-        started = true
-        Log.i(TAG, "[INFO] MP4 muxer started, video track: $videoTrack")
+        synchronized(lock) {
+            val m = muxer ?: return
+            if (started || videoTrack >= 0) return
+            videoTrack = m.addTrack(format)
+            tryStartLocked(m)
+        }
     }
 
+    /** Register encoder audio output format; starts muxer once all expected tracks are ready. */
     fun setAudioFormat(format: MediaFormat) {
-        val m = muxer ?: return
-        if (started) return
-        audioTrack = m.addTrack(format)
+        synchronized(lock) {
+            val m = muxer ?: return
+            if (started || audioTrack >= 0) return
+            audioTrack = m.addTrack(format)
+            tryStartLocked(m)
+        }
+    }
+
+    private fun tryStartLocked(m: MediaMuxer) {
+        if (started || videoTrack < 0) return
+        if (expectAudio && audioTrack < 0) return
+        runCatching {
+            m.start()
+            started = true
+            Log.i(TAG, "[INFO] MP4 muxer started (video=$videoTrack audio=$audioTrack)")
+        }.onFailure { e ->
+            Log.e(TAG, "[FAIL] MP4 muxer start failed: ${e.message}", e)
+        }
     }
 
     override suspend fun disconnect(): Unit = withContext(Dispatchers.IO) {

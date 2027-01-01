@@ -85,6 +85,7 @@ class MediaCodecVideoEncoder : VideoEncoder {
                     override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
                         Log.i(TAG, "[INFO] Encoder output format changed: $format")
                         outputFormat = format
+                        listener?.onOutputFormatChanged(format)
                     }
                 })
                 mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -183,25 +184,29 @@ class MediaCodecVideoEncoder : VideoEncoder {
         index: Int,
         info: MediaCodec.BufferInfo
     ) {
+        if (!started) {
+            runCatching { codec.releaseOutputBuffer(index, false) }
+            return
+        }
         if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
             val data = extractBuffer(codec, index, info)
-            codec.releaseOutputBuffer(index, false)
-            listener?.onCodecConfig(data, info.presentationTimeUs)
+            runCatching { codec.releaseOutputBuffer(index, false) }
+            if (data.isNotEmpty()) listener?.onCodecConfig(data, info.presentationTimeUs)
             return
         }
         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-            codec.releaseOutputBuffer(index, false)
+            runCatching { codec.releaseOutputBuffer(index, false) }
             listener?.onEndOfStream()
             return
         }
         if (info.size == 0) {
-            codec.releaseOutputBuffer(index, false)
+            runCatching { codec.releaseOutputBuffer(index, false) }
             return
         }
 
         val isKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
         val data = extractBuffer(codec, index, info)
-        codec.releaseOutputBuffer(index, false)
+        runCatching { codec.releaseOutputBuffer(index, false) }
         if (data.isNotEmpty()) {
             listener?.onEncodedFrame(data, info.presentationTimeUs, isKey)
         }
@@ -212,12 +217,12 @@ class MediaCodecVideoEncoder : VideoEncoder {
         index: Int,
         info: MediaCodec.BufferInfo
     ): ByteArray {
-        val buffer: ByteBuffer = codec.getOutputBuffer(index) ?: return ByteArray(0)
-        buffer.position(info.offset)
-        buffer.limit(info.offset + info.size)
-        val data = ByteArray(info.size)
-        buffer.get(data)
-        return data
+        return runCatching {
+            val buffer: ByteBuffer = codec.getOutputBuffer(index) ?: return@runCatching ByteArray(0)
+            buffer.position(info.offset)
+            buffer.limit(info.offset + info.size)
+            ByteArray(info.size).also { buffer.get(it) }
+        }.getOrDefault(ByteArray(0))
     }
 
     private fun buildMediaFormat(

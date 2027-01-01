@@ -77,7 +77,11 @@ class StreamSession(
     private var compositor = OpenGLCompositorImpl()
     private var encoder = MediaCodecVideoEncoder()
     private val mp4Muxer: LocalMp4Muxer? =
-        if (config.enableLocalRecording) LocalMp4Muxer() else null
+        if (config.enableLocalRecording) {
+            LocalMp4Muxer(expectAudio = config.enableGameAudio || config.enableMicAudio)
+        } else {
+            null
+        }
     private val audioEncoder = MediaCodecAudioEncoder()
     private val audioMixer = AudioMixer()
 
@@ -86,6 +90,7 @@ class StreamSession(
     @Volatile private var currentHeight: Int = config.height
     @Volatile private var tornDown: Boolean = false
     @Volatile private var resizing: Boolean = false
+    @Volatile private var hasExplicitContentSize: Boolean = false
     private var lastDisplayPortrait: Boolean = config.height >= config.width
     private val displayManager: DisplayManager? =
         context.applicationContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
@@ -95,7 +100,7 @@ class StreamSession(
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
         override fun onDisplayChanged(displayId: Int) {
-            if (displayId != Display.DEFAULT_DISPLAY || tornDown || activeCaptureMode != CaptureMode.SCREEN) return
+            if (displayId != Display.DEFAULT_DISPLAY || tornDown || activeCaptureMode != CaptureMode.SCREEN || hasExplicitContentSize) return
             val portrait = isDisplayPortrait()
             if (portrait == lastDisplayPortrait) return
             // Debounce rotation animation jitter so we reconfigure once per real orientation flip.
@@ -190,7 +195,8 @@ class StreamSession(
             if (!glRunning) return
             // Poll real physical display rotation every ~20 frames (~330ms).
             // Needed on Android 14/15 because OEMs may throttle DisplayListener for background apps during games.
-            if (activeCaptureMode == CaptureMode.SCREEN && !resizing && (++glFrameTick % 20 == 0)) {
+            // Skipped once Android 14/15 single-app onCapturedContentResize drives sizing explicitly.
+            if (activeCaptureMode == CaptureMode.SCREEN && !resizing && !hasExplicitContentSize && (++glFrameTick % 20 == 0)) {
                 val nowPortrait = isDisplayPortrait()
                 if (nowPortrait != lastDisplayPortrait) {
                     Log.i(TAG, "[INFO] Orientation change detected via poll: portrait=$nowPortrait")
@@ -266,12 +272,17 @@ class StreamSession(
         }
 
         // 3. Start Screen (MediaProjection) or Camera2 facecam capture -> compositor
-        if (config.captureMode == CaptureMode.CAMERA || projection == null) {
+        if (config.captureMode == CaptureMode.CAMERA) {
             activeCaptureMode = CaptureMode.CAMERA
             cameraCaptureManager.start(compositor.screenInputSurface(), preferFront = true)
         } else {
+            if (projection == null) {
+                Log.e(TAG, "[FAIL] SCREEN mode requires non-null MediaProjection")
+                throw IllegalStateException("MediaProjection token missing for screen capture")
+            }
             activeCaptureMode = CaptureMode.SCREEN
             lastDisplayPortrait = isDisplayPortrait()
+            hasExplicitContentSize = false
             // Check current rotation on start (in case game was already landscape) and notify PC
             val currentDispPortrait = isDisplayPortrait()
             Log.i(TAG, "[INFO] Starting screen capture: ${currentWidth}x${currentHeight} (portrait=$currentDispPortrait)")
@@ -280,6 +291,18 @@ class StreamSession(
                 outputSurface = compositor.screenInputSurface(),
                 width = currentWidth,
                 height = currentHeight,
+                callbackHandler = glHandler,
+                onContentResize = { contentW, contentH ->
+                    if (!tornDown && activeCaptureMode == CaptureMode.SCREEN) {
+                        hasExplicitContentSize = true
+                        glHandler?.post {
+                            handleContentResize(contentW, contentH)
+                        }
+                    }
+                },
+                onContentVisibilityChanged = { visible ->
+                    Log.i(TAG, "[INFO] Single-app capture visible=$visible")
+                },
                 onExternalStop = {
                     if (!tornDown) {
                         stateMachine.stopByUser()
@@ -304,10 +327,13 @@ class StreamSession(
                 channelCount = 2,
                 bitrateBps = 128_000,
                 listener = object : AudioEncoderOutputListener {
+                    override fun onAudioOutputFormatChanged(format: android.media.MediaFormat) {
+                        mp4Muxer?.setAudioFormat(format)
+                    }
                     override fun onAudioEncodedFrame(data: ByteArray, presentationTimeUs: Long) {
                         when (stateMachine.state.value) {
                             is StreamState.Live, is StreamState.Degraded -> {
-                                scope.launch {
+                                muxScope.launch {
                                     runCatching { rtmpMuxer?.writeAudio(data, presentationTimeUs) }
                                     runCatching { mp4Muxer?.writeAudio(data, presentationTimeUs) }
                                 }
@@ -333,6 +359,7 @@ class StreamSession(
         } else {
             false
         }
+        mp4Muxer?.setExpectAudio(gameStarted || micStarted)
 
         // 7. Build TCP LAN muxer with real captured audio & camera descriptors
         if (destination is StreamDestination.TcpLanEndpoint) {
@@ -403,14 +430,37 @@ class StreamSession(
                         if (target == activeCaptureMode) return
                         if (target == CaptureMode.CAMERA) {
                             screenCaptureManager.stop()
+                            activeProjection = null
                             if (cameraCaptureManager.start(compositor.screenInputSurface(), preferFront = true)) {
                                 activeCaptureMode = CaptureMode.CAMERA
                             }
                         } else {
-                            val proj = activeProjection ?: return
+                            val proj = activeProjection ?: run {
+                                Log.w(TAG, "[WARN] Cannot switch back to screen: MediaProjection token unavailable")
+                                return
+                            }
                             cameraCaptureManager.stop()
-                            screenCaptureManager.start(proj, compositor.screenInputSurface(), config.width, config.height)
-                            activeCaptureMode = CaptureMode.SCREEN
+                            runCatching {
+                                screenCaptureManager.start(
+                                    projection = proj,
+                                    outputSurface = compositor.screenInputSurface(),
+                                    width = currentWidth,
+                                    height = currentHeight,
+                                    callbackHandler = glHandler,
+                                    onContentResize = { contentW, contentH ->
+                                        if (!tornDown && activeCaptureMode == CaptureMode.SCREEN) {
+                                            hasExplicitContentSize = true
+                                            glHandler?.post { handleContentResize(contentW, contentH) }
+                                        }
+                                    },
+                                    onExternalStop = {
+                                        if (!tornDown) stateMachine.stopByUser()
+                                    }
+                                )
+                                activeCaptureMode = CaptureMode.SCREEN
+                            }.onFailure { e ->
+                                Log.w(TAG, "[WARN] Failed to re-enable screen capture: ${e.message}")
+                            }
                         }
                         encoder.requestKeyFrame()
                     }
@@ -599,6 +649,10 @@ class StreamSession(
 
     private fun attachEncoderOutputListener(targetEncoder: MediaCodecVideoEncoder) {
         targetEncoder.setOutputListener(object : EncoderOutputListener {
+            override fun onOutputFormatChanged(format: android.media.MediaFormat) {
+                mp4Muxer?.setVideoFormat(format)
+            }
+
             override fun onCodecConfig(data: ByteArray, presentationTimeUs: Long) {
                 lastCodecConfig = data.copyOf()
                 muxScope.launch {
@@ -656,6 +710,19 @@ class StreamSession(
     }
 
     /**
+     * Handle Android 14/15 single-app `onCapturedContentResize(width, height)` directly.
+     * Ensures BGMI / landscape apps / split-screen windows fit accurately with zero black borders.
+     */
+    private fun handleContentResize(contentW: Int, contentH: Int) {
+        if (tornDown || resizing || contentW <= 0 || contentH <= 0) return
+        lastDisplayPortrait = contentH >= contentW
+        val (newW, newH) = StreamSessionConfig.fitDisplayAspect(
+            config.width, config.height, contentW, contentH
+        )
+        resizeCaptureLocked(newW, newH, reason = "content resize ${contentW}x${contentH}")
+    }
+
+    /**
      * Seamlessly reconfigures VirtualDisplay, OpenGL ES compositor, and MediaCodec encoder
      * when the phone rotates between portrait and landscape (e.g. launching BGMI/PUBG).
      * Runs on `glHandler` so EGL context affinity is strictly preserved.
@@ -669,12 +736,16 @@ class StreamSession(
         val (newW, newH) = StreamSessionConfig.fitDisplayAspect(
             config.width, config.height, dispW, dispH
         )
-        if (newW == currentWidth && newH == currentHeight) return
+        resizeCaptureLocked(newW, newH, reason = "orientation portrait=$isPortrait")
+    }
+
+    private fun resizeCaptureLocked(newW: Int, newH: Int, reason: String) {
+        if (tornDown || resizing || (newW == currentWidth && newH == currentHeight)) return
 
         resizing = true
         glRunning = false
         glHandler?.removeCallbacks(glRenderRunnable)
-        Log.i(TAG, "[INFO] Rotating live capture: ${currentWidth}x${currentHeight} -> ${newW}x${newH}")
+        Log.i(TAG, "[INFO] Rotating live capture ($reason): ${currentWidth}x${currentHeight} -> ${newW}x${newH}")
 
         try {
             val oldEncoder = encoder

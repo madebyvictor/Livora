@@ -121,17 +121,30 @@ class MainActivity : ComponentActivity() {
                         val dataIntent = result.data!!
                         startForegroundService(StreamingForegroundService.startIntent(this))
                         coroutineScope.launch {
-                            withTimeoutOrNull(3000L) {
+                            val ready = withTimeoutOrNull(3000L) {
                                 StreamingForegroundService.isForegroundReady.first { it }
+                            } ?: false
+                            if (!ready) {
+                                streamViewModel.reportError("Foreground service failed to start for screen capture")
+                                return@launch
                             }
-                            streamViewModel.onProjectionGranted(
+                            val started = streamViewModel.onProjectionGranted(
                                 resultCode = result.resultCode,
                                 data = dataIntent,
                                 profile = profile,
                                 context = this@MainActivity
                             )
-                            showConfig = false
-                            showStreaming = true
+                            if (started) {
+                                showConfig = false
+                                showStreaming = true
+                            } else {
+                                startService(StreamingForegroundService.stopIntent(this@MainActivity))
+                            }
+                        }
+                    } else {
+                        // User cancelled the capture dialog — stop any mic pre-warm service.
+                        runCatching {
+                            startService(StreamingForegroundService.stopIntent(this@MainActivity))
                         }
                     }
                 }
@@ -144,6 +157,15 @@ class MainActivity : ComponentActivity() {
                         pendingUsbAutoLaunch = null
                         if (!showStreaming) {
                             streamViewModel.prepareUsbAutoLaunch(autoPort, readyProfile)
+                            val hasMic = ContextCompat.checkSelfPermission(
+                                this@MainActivity,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (hasMic) {
+                                runCatching {
+                                    startForegroundService(StreamingForegroundService.prewarmMicIntent(this@MainActivity))
+                                }
+                            }
                             val captureIntent = streamViewModel.buildProjectionIntent(this@MainActivity)
                             projectionLauncher.launch(captureIntent)
                         }
@@ -221,6 +243,15 @@ class MainActivity : ComponentActivity() {
                                                 showStreaming = true
                                             }
                                         } else {
+                                            val hasMic = ContextCompat.checkSelfPermission(
+                                                this@MainActivity,
+                                                Manifest.permission.RECORD_AUDIO
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (hasMic && streamUiState.enableMicAudio) {
+                                                runCatching {
+                                                    startForegroundService(StreamingForegroundService.prewarmMicIntent(this@MainActivity))
+                                                }
+                                            }
                                             val intent = streamViewModel.buildProjectionIntent(this@MainActivity)
                                             projectionLauncher.launch(intent)
                                         }

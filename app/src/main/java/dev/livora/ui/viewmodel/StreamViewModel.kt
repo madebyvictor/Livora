@@ -105,6 +105,13 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }.launchIn(viewModelScope)
+
+        StreamingForegroundService.stopRequests.onEach {
+            if (activeSession != null) {
+                Log.i(TAG, "[INFO] Stopping active session from notification action")
+                stopStream(getApplication())
+            }
+        }.launchIn(viewModelScope)
     }
 
     fun selectPreset(preset: StreamPreset) {
@@ -202,21 +209,41 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         data: Intent,
         profile: DeviceProfile,
         context: Context
-    ) {
-        val pm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val projection = pm.getMediaProjection(resultCode, data)
-        startSession(projection, profile, context)
+    ): Boolean {
+        val projection = try {
+            val pm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            pm.getMediaProjection(resultCode, data)
+        } catch (e: Exception) {
+            Log.e(TAG, "[FAIL] getMediaProjection failed: ${e.message}", e)
+            _uiState.update { it.copy(error = "Screen capture permission failed: ${e.message}") }
+            return false
+        }
+        if (projection == null) {
+            Log.e(TAG, "[FAIL] getMediaProjection returned null")
+            _uiState.update { it.copy(error = "Screen capture could not be initialized. Try again.") }
+            return false
+        }
+        return startSession(projection, profile, context)
+    }
+
+    fun reportError(message: String) {
+        _uiState.update { it.copy(error = message) }
     }
 
     private fun startSession(
         projection: MediaProjection?,
         profile: DeviceProfile,
         context: Context
-    ) {
+    ): Boolean {
         val ui = _uiState.value
         val preset = ui.selectedPreset ?: run {
             _uiState.update { it.copy(error = "No preset selected") }
-            return
+            return false
+        }
+
+        if (ui.captureMode == CaptureMode.SCREEN && projection == null) {
+            _uiState.update { it.copy(error = "Screen capture permission required") }
+            return false
         }
 
         val destination: StreamDestination = when (ui.targetMode) {
@@ -228,7 +255,7 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             StreamTargetMode.PC_LAN -> {
                 if (ui.pcHost.isBlank()) {
                     _uiState.update { it.copy(error = "Enter your Windows PC LAN IP address") }
-                    return
+                    return false
                 }
                 StreamDestination.TcpLanEndpoint(
                     host = ui.pcHost,
@@ -239,11 +266,11 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             StreamTargetMode.RTMP_ONLY -> {
                 val rtmpUrl = streamKeyStore.rtmpUrl() ?: run {
                     _uiState.update { it.copy(error = "Stream destination not configured") }
-                    return
+                    return false
                 }
                 val streamKey = streamKeyStore.streamKey() ?: run {
                     _uiState.update { it.copy(error = "Stream key not set") }
-                    return
+                    return false
                 }
                 StreamDestination.RtmpEndpoint(url = rtmpUrl, streamKey = streamKey)
             }
@@ -294,9 +321,19 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         }.launchIn(viewModelScope)
 
         val startMs = System.currentTimeMillis()
-        _uiState.update { it.copy(sessionStartMs = startMs, rttMs = 0L, measuredBitrateKbps = 0L) }
-        session.start(projection)
-        Log.i(TAG, "[INFO] Stream session started (mode=${ui.targetMode})")
+        _uiState.update { it.copy(sessionStartMs = startMs, rttMs = 0L, measuredBitrateKbps = 0L, error = null) }
+        return try {
+            session.start(projection)
+            Log.i(TAG, "[INFO] Stream session started (mode=${ui.targetMode})")
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "[FAIL] Stream session failed to start: ${t.message}", t)
+            cancelSessionJobs()
+            activeSession = null
+            runCatching { session.stop() }
+            _uiState.update { it.copy(error = "Failed to start capture: ${t.message}") }
+            false
+        }
     }
 
     fun triggerInstantClip(onResult: (String) -> Unit) {
