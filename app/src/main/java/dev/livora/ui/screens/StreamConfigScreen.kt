@@ -50,6 +50,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.livora.R
 import dev.livora.core.session.CaptureMode
+import dev.livora.core.session.ChatFontSize
+import dev.livora.core.session.ChatOverlayConfig
+import dev.livora.core.session.ChatPlatform
+import dev.livora.core.session.SavedStreamProfile
 import dev.livora.core.session.StreamPlatform
 import dev.livora.core.session.StreamPreset
 import dev.livora.core.session.StreamTargetMode
@@ -85,6 +89,8 @@ fun StreamConfigScreen(
     savedRtmpUrl: String = StreamPlatform.YOUTUBE.defaultUrl,
     enableLocalRecording: Boolean,
     enableOverlay: Boolean = true,
+    chatConfig: ChatOverlayConfig = ChatOverlayConfig(),
+    savedProfiles: List<SavedStreamProfile> = emptyList(),
     codecChoice: VideoCodecChoice = VideoCodecChoice.H264,
     hevcSupported: Boolean = false,
     selectedFps: Int = 60,
@@ -106,6 +112,10 @@ fun StreamConfigScreen(
     onStreamKeyClear: () -> Unit = {},
     onLocalRecordingToggle: (Boolean) -> Unit,
     onOverlayToggle: (Boolean) -> Unit = {},
+    onChatConfigChanged: (ChatOverlayConfig) -> Unit = {},
+    onSaveProfile: (String) -> Unit = {},
+    onApplyProfile: (SavedStreamProfile) -> Unit = {},
+    onDeleteProfile: (String) -> Unit = {},
     onGoLive: () -> Unit,
     onOpenGuide: () -> Unit = {},
     onBack: () -> Unit,
@@ -183,7 +193,109 @@ fun StreamConfigScreen(
                     letterSpacing = (-0.5).sp
                 )
             )
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Quick Saved Profiles (1-tap Instant Setup)
+            var showSaveProfile by remember { mutableStateOf(false) }
+            var profileNameInput by remember { mutableStateOf("") }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ObsidianSectionLabel("Profiles")
+                Text(
+                    text = if (showSaveProfile) "Cancel" else "Save current",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    ),
+                    modifier = Modifier.clickable { showSaveProfile = !showSaveProfile }
+                )
+            }
+            if (showSaveProfile) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = profileNameInput,
+                        onValueChange = { profileNameInput = it },
+                        label = { Text("Profile name") },
+                        placeholder = { Text("BGMI YouTube 1080p", fontSize = 12.sp) },
+                        modifier = Modifier.weight(1f),
+                        colors = textFieldColors(),
+                        shape = RoundedCornerShape(8.dp),
+                        singleLine = true
+                    )
+                    Text(
+                        text = "Save",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            color = if (profileNameInput.isNotBlank()) BackgroundDeep else TextSecondary,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (profileNameInput.isNotBlank()) TextPrimary else BackgroundCard)
+                            .border(1.dp, SurfaceStroke, RoundedCornerShape(8.dp))
+                            .clickable(enabled = profileNameInput.isNotBlank()) {
+                                onSaveProfile(profileNameInput)
+                                profileNameInput = ""
+                                showSaveProfile = false
+                            }
+                            .padding(horizontal = 14.dp, vertical = 14.dp)
+                    )
+                }
+            }
+            if (savedProfiles.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    savedProfiles.forEach { profile ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(BackgroundCard)
+                                .border(1.dp, SurfaceStroke, RoundedCornerShape(8.dp))
+                                .clickable { onApplyProfile(profile) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = profile.name,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        color = TextPrimary,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                )
+                                Text(
+                                    text = "${if (profile.targetMode == StreamTargetMode.RTMP_ONLY) profile.platform.label else profile.targetMode.name}  /  ${profile.fps}fps  /  ${profile.bitrateMbps}M",
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                )
+                            }
+                            Text(
+                                text = "Remove",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = TextSecondary,
+                                    fontSize = 11.sp
+                                ),
+                                modifier = Modifier
+                                    .clickable { onDeleteProfile(profile.id) }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(22.dp))
 
             // Link target
             ObsidianSectionLabel("Link")
@@ -654,7 +766,7 @@ fun StreamConfigScreen(
             }
             ObsidianToggleRow(
                 title = "Floating Overlay",
-                subtitle = "Edge controls for Mic, Game, Clip, Pause, Stats, and Stop",
+                subtitle = "Movable logo button for Mic, Game Audio, Clip, Pause, Stats, and Stop",
                 checked = enableOverlay,
                 onCheckedChange = onOverlayToggle
             )
@@ -692,6 +804,109 @@ fun StreamConfigScreen(
             }
             Spacer(modifier = Modifier.height(6.dp))
             ObsidianHairlineDivider()
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+            // Live Chat Overlay (Phase 2: YouTube, Kick, Twitch)
+            ObsidianSectionLabel("Live Chat Overlay")
+            Spacer(modifier = Modifier.height(10.dp))
+            ObsidianSegmentedControl(
+                options = listOf(
+                    ChatPlatform.NONE,
+                    ChatPlatform.YOUTUBE,
+                    ChatPlatform.KICK,
+                    ChatPlatform.TWITCH
+                ),
+                selected = chatConfig.platform,
+                labelFor = { it.label },
+                onSelect = { onChatConfigChanged(chatConfig.copy(platform = it)) }
+            )
+            if (chatConfig.platform != ChatPlatform.NONE) {
+                Spacer(modifier = Modifier.height(10.dp))
+                val chatInputValue = when (chatConfig.platform) {
+                    ChatPlatform.YOUTUBE -> chatConfig.youtubeInput
+                    ChatPlatform.KICK -> chatConfig.kickUsername
+                    ChatPlatform.TWITCH -> chatConfig.twitchUsername
+                    ChatPlatform.NONE -> ""
+                }
+                val chatLabel = when (chatConfig.platform) {
+                    ChatPlatform.YOUTUBE -> "YouTube live URL or Video ID"
+                    ChatPlatform.KICK -> "Kick username"
+                    ChatPlatform.TWITCH -> "Twitch username"
+                    ChatPlatform.NONE -> ""
+                }
+                OutlinedTextField(
+                    value = chatInputValue,
+                    onValueChange = { v ->
+                        val next = when (chatConfig.platform) {
+                            ChatPlatform.YOUTUBE -> chatConfig.copy(youtubeInput = v)
+                            ChatPlatform.KICK -> chatConfig.copy(kickUsername = v)
+                            ChatPlatform.TWITCH -> chatConfig.copy(twitchUsername = v)
+                            ChatPlatform.NONE -> chatConfig
+                        }
+                        onChatConfigChanged(next)
+                    },
+                    label = { Text(chatLabel) },
+                    trailingIcon = {
+                        Text(
+                            text = "Paste",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            modifier = Modifier
+                                .clickable {
+                                    readClipboardText(context)?.trim()?.let { pasted ->
+                                        val next = when (chatConfig.platform) {
+                                            ChatPlatform.YOUTUBE -> chatConfig.copy(youtubeInput = pasted)
+                                            ChatPlatform.KICK -> chatConfig.copy(kickUsername = pasted)
+                                            ChatPlatform.TWITCH -> chatConfig.copy(twitchUsername = pasted)
+                                            ChatPlatform.NONE -> chatConfig
+                                        }
+                                        onChatConfigChanged(next)
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = textFieldColors(),
+                    shape = RoundedCornerShape(8.dp),
+                    singleLine = true
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (chatConfig.platform == ChatPlatform.YOUTUBE) {
+                        val id = ChatOverlayConfig.extractYouTubeVideoId(chatConfig.youtubeInput)
+                        if (id != null) "Linked Video ID: $id  (Tip: share a YouTube link to Livora anytime)"
+                        else "Paste a YouTube Live link or 11-char Video ID from YouTube Studio."
+                    } else {
+                        "Target: ${chatConfig.displayTarget}  -- tap Chat in overlay to open; use Chat Lock for touch-through."
+                    },
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = TextSecondary,
+                        fontSize = 11.sp
+                    )
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                ObsidianSliderRow(
+                    label = "Chat Opacity",
+                    valueText = "${chatConfig.opacityPercent}%",
+                    value = chatConfig.opacityPercent.toFloat(),
+                    valueRange = 25f..95f,
+                    onValueChange = { onChatConfigChanged(chatConfig.copy(opacityPercent = it.toInt())) }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                ObsidianSectionLabel("Chat Text Size")
+                Spacer(modifier = Modifier.height(6.dp))
+                ObsidianSegmentedControl(
+                    options = listOf(ChatFontSize.SMALL, ChatFontSize.MEDIUM, ChatFontSize.LARGE),
+                    selected = chatConfig.fontSize,
+                    labelFor = { it.label },
+                    onSelect = { onChatConfigChanged(chatConfig.copy(fontSize = it)) }
+                )
+            }
 
             if (error != null) {
                 Spacer(modifier = Modifier.height(14.dp))

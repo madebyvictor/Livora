@@ -5,6 +5,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -19,9 +20,18 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import dev.livora.R
+import dev.livora.core.session.ChatOverlayConfig
+import dev.livora.core.session.ChatOverlayStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,25 +44,29 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import kotlin.math.abs
 
 private const val TAG = "[LivoraOverlay]"
 private const val PREFS_OVERLAY = "livora_overlay_prefs"
 private const val COLOR_BG_PANEL = 0xEB000000.toInt()
-private const val COLOR_BG_TAB = 0xBF000000.toInt()
+private const val COLOR_BG_BUTTON_FLOAT = 0xCC000000.toInt()
 private const val COLOR_BG_STATS = 0xB3000000.toInt()
 private const val COLOR_BG_BTN = 0xFF141414.toInt()
-private const val COLOR_STROKE = 0xFF242424.toInt()
+private const val COLOR_STROKE = 0xFF2E2E2E.toInt()
 private const val COLOR_MARBLE = 0xFFF5F3EE.toInt()
 private const val COLOR_STONE = 0xFF8F8B84.toInt()
 private const val COLOR_BLACK = 0xFF000000.toInt()
 
-enum class OverlayAction {
-    TOGGLE_MIC,
-    TOGGLE_GAME,
-    SAVE_CLIP,
-    TOGGLE_PAUSE,
-    STOP_STREAM
+sealed class OverlayAction {
+    data object TOGGLE_MIC : OverlayAction()
+    data object TOGGLE_GAME : OverlayAction()
+    data object SAVE_CLIP : OverlayAction()
+    data object TOGGLE_PAUSE : OverlayAction()
+    data object STOP_STREAM : OverlayAction()
+    data class SET_MIC_GAIN(val percent: Int) : OverlayAction()
+    data class SET_GAME_GAIN(val percent: Int) : OverlayAction()
+    data class SET_LIVE_BITRATE_MBPS(val mbps: Int) : OverlayAction()
 }
 
 data class OverlayTelemetry(
@@ -60,19 +74,26 @@ data class OverlayTelemetry(
     val statusLabel: String = "LIVE",
     val sessionStartMs: Long = 0L,
     val bitrateKbps: Long = 0L,
+    val targetBitrateMbps: Int = 8,
+    val isUsbOrLan: Boolean = false,
     val fps: Int = 0,
     val batteryTempC: Float? = null,
     val micMuted: Boolean = false,
     val gameMuted: Boolean = false,
+    val micGainPercent: Int = 100,
+    val gameGainPercent: Int = 100,
     val paused: Boolean = false
 )
 
 /**
  * Crash-isolated Game Mode floating overlay service.
  *
- * Uses lightweight native Android Views (zero Compose runtime overhead) so BGMI / games
- * keep full FPS and focus (`FLAG_NOT_FOCUSABLE`). Automatically invisible to viewers when
- * using Android 14/15 "Share a single app" capture mode.
+ * - Round freely-movable floating button carrying Livora's "The Bridge" emblem.
+ * - Tap outside the expanded panel to dismiss (zero Hide button clutter).
+ * - Instant controls: Mic, Game Audio, Clip, Pause (branded OLED slate + audio mute),
+ *   Stats (touch-passthrough strip), Live Chat (YouTube/Kick/Twitch with touch-through Lock),
+ *   More (live Mic/Game gain, emergency bitrate, chat opacity), and 2-tap Stop.
+ * - Separate saved coordinates for portrait and landscape.
  */
 class OverlayControllerService : Service() {
 
@@ -80,27 +101,49 @@ class OverlayControllerService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences(PREFS_OVERLAY, Context.MODE_PRIVATE) }
+    private val chatStore by lazy { ChatOverlayStore(this) }
 
-    private var tabView: View? = null
-    private var tabParams: WindowManager.LayoutParams? = null
+    private var bubbleView: View? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
+    private var outsideScrimView: View? = null
     private var panelView: View? = null
     private var panelParams: WindowManager.LayoutParams? = null
+    private var moreContainer: LinearLayout? = null
     private var statsView: TextView? = null
     private var statsParams: WindowManager.LayoutParams? = null
 
+    // Lazy floating WebView live chat
+    private var chatContainer: FrameLayout? = null
+    private var chatHeader: LinearLayout? = null
+    private var chatResizeHandle: View? = null
+    private var chatWebView: WebView? = null
+    private var chatParams: WindowManager.LayoutParams? = null
+    private var chatVisible = false
+    private var chatLocked = true
+    private var chatConfig = ChatOverlayConfig()
+
     private var isExpanded = false
     private var showStats = false
+    private var showMore = false
     private var stopConfirmArmed = false
     private var currentTelemetry = OverlayTelemetry()
 
-    // Cached button refs for zero-allocation updates
+    // Cached button refs
     private var panelStatsLine: TextView? = null
     private var btnMic: TextView? = null
-    private var btnGame: TextView? = null
+    private var btnGameAudio: TextView? = null
     private var btnClip: TextView? = null
     private var btnPause: TextView? = null
     private var btnStats: TextView? = null
+    private var btnChat: TextView? = null
+    private var btnLockChat: TextView? = null
+    private var btnMore: TextView? = null
     private var btnStop: TextView? = null
+
+    private val micGainButtons = mutableMapOf<Int, TextView>()
+    private val gameGainButtons = mutableMapOf<Int, TextView>()
+    private val bitrateButtons = mutableMapOf<Int, TextView>()
+    private val opacityButtons = mutableMapOf<Int, TextView>()
 
     private val resetStopConfirmRunnable = Runnable {
         stopConfirmArmed = false
@@ -118,7 +161,10 @@ class OverlayControllerService : Service() {
         }
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         showStats = prefs.getBoolean("show_stats", false)
-        attachTabView()
+        chatConfig = chatStore.load()
+        chatLocked = chatConfig.locked
+
+        attachFloatingButton()
         if (showStats) {
             attachStatsStrip()
         }
@@ -138,30 +184,44 @@ class OverlayControllerService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_REFRESH_CHAT -> {
+                chatConfig = chatStore.load()
+                if (chatVisible) {
+                    chatWebView?.let { applyChatOpacity() }
+                    val url = chatConfig.activeUrl
+                    if (url != null) chatWebView?.loadUrl(url)
+                }
+            }
         }
         return START_NOT_STICKY
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // Re-snap edge tab & panel cleanly to the saved position for the new orientation.
-        val tView = tabView
-        val tParams = tabParams
-        if (tView != null && tParams != null) {
-            val (onRight, yPos) = loadAnchorPosition()
-            val (screenW, screenH) = screenSize()
-            tParams.x = if (onRight) (screenW - tParams.width).coerceAtLeast(0) else 0
-            tParams.y = yPos.coerceIn(dp(24), (screenH - dp(96)).coerceAtLeast(dp(24)))
-            runCatching { windowManager?.updateViewLayout(tView, tParams) }
-        }
         if (isExpanded) {
             collapsePanel()
         }
+        val bView = bubbleView
+        val bParams = bubbleParams
+        if (bView != null && bParams != null) {
+            val (savedX, savedY) = loadAnchorPosition(bParams.width, bParams.height)
+            bParams.x = savedX
+            bParams.y = savedY
+            runCatching { windowManager?.updateViewLayout(bView, bParams) }
+        }
         statsView?.let { sv ->
             statsParams?.let { sp ->
-                val (screenW, _) = screenSize()
-                sp.x = (screenW / 2 - dp(110)).coerceAtLeast(dp(8))
+                val (sw, _) = screenSize()
+                sp.x = (sw / 2 - dp(90)).coerceAtLeast(dp(8))
+                sp.y = if (isLandscape()) dp(10) else dp(44)
                 runCatching { windowManager?.updateViewLayout(sv, sp) }
+            }
+        }
+        chatContainer?.let { cv ->
+            chatParams?.let { cp ->
+                val (x, y, w, h) = loadChatBounds()
+                cp.x = x; cp.y = y; cp.width = w; cp.height = h
+                runCatching { windowManager?.updateViewLayout(cv, cp) }
             }
         }
     }
@@ -169,49 +229,53 @@ class OverlayControllerService : Service() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(resetStopConfirmRunnable)
         serviceScope.cancel()
-        removeViewSafe(tabView)
+        destroyChatWindow()
         removeViewSafe(panelView)
+        removeViewSafe(outsideScrimView)
+        removeViewSafe(bubbleView)
         removeViewSafe(statsView)
-        tabView = null
         panelView = null
+        outsideScrimView = null
+        bubbleView = null
         statsView = null
         Log.i(TAG, "[INFO] Overlay controller service destroyed")
         super.onDestroy()
     }
 
+    // -------------------------------------------------------------------------
+    // Round freely-movable floating Livora button
+    // -------------------------------------------------------------------------
+
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachTabView() {
+    private fun attachFloatingButton() {
         val wm = windowManager ?: return
+        val sizePx = dp(44)
         val container = FrameLayout(this).apply {
             background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                setColor(COLOR_BG_TAB)
+                shape = GradientDrawable.OVAL
+                setColor(COLOR_BG_BUTTON_FLOAT)
                 setStroke(dp(1), COLOR_STROKE)
-                cornerRadius = dp(8).toFloat()
             }
+            elevation = dp(4).toFloat()
         }
-        val grip = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                setColor(COLOR_MARBLE)
-                cornerRadius = dp(2).toFloat()
-            }
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.ic_stream_notification)
+            setColorFilter(COLOR_MARBLE)
+            scaleType = ImageView.ScaleType.FIT_CENTER
         }
-        val gripLp = FrameLayout.LayoutParams(dp(3), dp(28), Gravity.CENTER)
-        container.addView(grip, gripLp)
+        container.addView(logo, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
 
-        val (onRight, savedY) = loadAnchorPosition()
-        val (screenW, screenH) = screenSize()
+        val (savedX, savedY) = loadAnchorPosition(sizePx, sizePx)
         val params = WindowManager.LayoutParams(
-            dp(20),
-            dp(64),
+            sizePx,
+            sizePx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = if (onRight) screenW - dp(20) else 0
-            y = savedY.coerceIn(dp(24), (screenH - dp(96)).coerceAtLeast(dp(24)))
+            x = savedX
+            y = savedY
         }
 
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
@@ -239,8 +303,8 @@ class OverlayControllerService : Service() {
                     }
                     if (moved) {
                         val (sw, sh) = screenSize()
-                        params.x = (startX + dx).coerceIn(0, (sw - params.width).coerceAtLeast(0))
-                        params.y = (startY + dy).coerceIn(dp(16), (sh - params.height - dp(16)).coerceAtLeast(dp(16)))
+                        params.x = (startX + dx).coerceIn(dp(4), (sw - params.width - dp(4)).coerceAtLeast(dp(4)))
+                        params.y = (startY + dy).coerceIn(dp(12), (sh - params.height - dp(12)).coerceAtLeast(dp(12)))
                         runCatching { wm.updateViewLayout(container, params) }
                     }
                     true
@@ -249,11 +313,7 @@ class OverlayControllerService : Service() {
                     if (!moved) {
                         expandPanel()
                     } else {
-                        val (sw, _) = screenSize()
-                        val snapRight = (params.x + params.width / 2) >= (sw / 2)
-                        params.x = if (snapRight) (sw - params.width).coerceAtLeast(0) else 0
-                        runCatching { wm.updateViewLayout(container, params) }
-                        saveAnchorPosition(snapRight, params.y)
+                        saveAnchorPosition(params.x, params.y)
                     }
                     true
                 }
@@ -263,19 +323,36 @@ class OverlayControllerService : Service() {
 
         runCatching {
             wm.addView(container, params)
-            tabView = container
-            tabParams = params
+            bubbleView = container
+            bubbleParams = params
         }.onFailure { e ->
-            Log.e(TAG, "[FAIL] Failed to attach overlay tab: ${e.message}")
+            Log.e(TAG, "[FAIL] Failed to attach floating overlay button: ${e.message}")
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Expanded OLED control panel (tap anywhere outside to dismiss)
+    // -------------------------------------------------------------------------
 
     private fun expandPanel() {
         if (isExpanded) return
         val wm = windowManager ?: return
         isExpanded = true
+        showMore = false
         stopConfirmArmed = false
         mainHandler.removeCallbacks(resetStopConfirmRunnable)
+
+        val scrim = View(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnClickListener { collapsePanel() }
+        }
+        val scrimParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
 
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -283,66 +360,71 @@ class OverlayControllerService : Service() {
                 shape = GradientDrawable.RECTANGLE
                 setColor(COLOR_BG_PANEL)
                 setStroke(dp(1), COLOR_STROKE)
-                cornerRadius = dp(10).toFloat()
+                cornerRadius = dp(12).toFloat()
             }
-            setPadding(dp(10), dp(8), dp(10), dp(10))
+            setPadding(dp(12), dp(10), dp(12), dp(12))
+            isClickable = true
         }
 
-        // Top compact telemetry line + Hide control
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), 0, dp(2), dp(8))
-        }
         val statsLine = TextView(this).apply {
             setTextColor(COLOR_STONE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
             text = formatTelemetryLine(currentTelemetry)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(0, 0, 0, dp(8))
         }
         panelStatsLine = statsLine
-        val hideBtn = TextView(this).apply {
-            text = "Hide"
-            setTextColor(COLOR_MARBLE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setPadding(dp(10), dp(4), dp(4), dp(4))
-            setOnClickListener { collapsePanel() }
-        }
-        header.addView(statsLine)
-        header.addView(hideBtn)
-        panel.addView(header)
+        panel.addView(statsLine)
 
-        // Row 1: Mic | Game | Clip | Pause
-        val row1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
+        // Row 1: Mic | Game Audio | Clip
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         btnMic = makeActionButton("Mic") { _actions.tryEmit(OverlayAction.TOGGLE_MIC) }
-        btnGame = makeActionButton("Game") { _actions.tryEmit(OverlayAction.TOGGLE_GAME) }
+        btnGameAudio = makeActionButton("Game Audio") { _actions.tryEmit(OverlayAction.TOGGLE_GAME) }
         btnClip = makeActionButton("Clip") { _actions.tryEmit(OverlayAction.SAVE_CLIP) }
-        btnPause = makeActionButton("Pause") { _actions.tryEmit(OverlayAction.TOGGLE_PAUSE) }
-        addRowButton(row1, btnMic!!, addMarginEnd = true)
-        addRowButton(row1, btnGame!!, addMarginEnd = true)
-        addRowButton(row1, btnClip!!, addMarginEnd = true)
-        addRowButton(row1, btnPause!!, addMarginEnd = false)
+        addRowButton(row1, btnMic!!, true)
+        addRowButton(row1, btnGameAudio!!, true)
+        addRowButton(row1, btnClip!!, false)
         panel.addView(row1)
 
-        // Row 2: Stats | Stop (2-tap confirm)
+        // Row 2: Pause | Stats | Chat
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
             setPadding(0, dp(6), 0, 0)
         }
+        btnPause = makeActionButton("Pause") { _actions.tryEmit(OverlayAction.TOGGLE_PAUSE) }
         btnStats = makeActionButton("Stats") { toggleStatsStrip() }
-        btnStop = makeActionButton("Stop") { handleStopTap() }
-        addRowButton(row2, btnStats!!, addMarginEnd = true)
-        addRowButton(row2, btnStop!!, addMarginEnd = false)
+        btnChat = makeActionButton("Chat") { toggleChatWindow() }
+        addRowButton(row2, btnPause!!, true)
+        addRowButton(row2, btnStats!!, true)
+        addRowButton(row2, btnChat!!, false)
         panel.addView(row2)
 
+        // Row 3: Lock/Move Chat | More | Stop (2-tap confirm)
+        val row3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        btnLockChat = makeActionButton("Lock Chat") { toggleChatLock() }
+        btnMore = makeActionButton("More") { toggleMoreDrawer() }
+        btnStop = makeActionButton("Stop") { handleStopTap() }
+        addRowButton(row3, btnLockChat!!, true)
+        addRowButton(row3, btnMore!!, true)
+        addRowButton(row3, btnStop!!, false)
+        panel.addView(row3)
+
+        // Expandable Phase 3 "More" drawer (live Mic/Game gain, emergency bitrate, chat opacity)
+        val moreBox = buildMoreDrawer()
+        moreBox.visibility = View.GONE
+        moreContainer = moreBox
+        panel.addView(moreBox)
+
         val (sw, sh) = screenSize()
-        val panelWidth = minOf(dp(276), (sw - dp(32)).coerceAtLeast(dp(220)))
-        val (onRight, savedY) = loadAnchorPosition()
+        val panelWidth = minOf(dp(304), (sw - dp(24)).coerceAtLeast(dp(240)))
+        val bParams = bubbleParams
+        val anchorX = bParams?.x ?: (sw - panelWidth - dp(12))
+        val anchorY = bParams?.y ?: (sh / 3)
+        val estPanelH = dp(178)
         val params = WindowManager.LayoutParams(
             panelWidth,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -351,40 +433,390 @@ class OverlayControllerService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = if (onRight) (sw - panelWidth - dp(10)).coerceAtLeast(dp(8)) else dp(10)
-            y = savedY.coerceIn(dp(24), (sh - dp(160)).coerceAtLeast(dp(24)))
+            x = (anchorX - panelWidth / 2 + dp(22)).coerceIn(dp(10), (sw - panelWidth - dp(10)).coerceAtLeast(dp(10)))
+            y = anchorY.coerceIn(dp(20), (sh - estPanelH - dp(20)).coerceAtLeast(dp(20)))
         }
 
-        tabView?.visibility = View.GONE
+        bubbleView?.visibility = View.GONE
         runCatching {
+            wm.addView(scrim, scrimParams)
+            outsideScrimView = scrim
             wm.addView(panel, params)
             panelView = panel
             panelParams = params
             updateButtonStates(currentTelemetry)
         }.onFailure { e ->
             Log.e(TAG, "[FAIL] Failed to attach overlay panel: ${e.message}")
+            removeViewSafe(scrim)
+            outsideScrimView = null
             isExpanded = false
-            tabView?.visibility = View.VISIBLE
+            bubbleView?.visibility = View.VISIBLE
         }
+    }
+
+    private fun buildMoreDrawer(): LinearLayout {
+        micGainButtons.clear()
+        gameGainButtons.clear()
+        bitrateButtons.clear()
+        opacityButtons.clear()
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        val divider = View(this).apply {
+            setBackgroundColor(COLOR_STROKE)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        box.addView(divider)
+
+        box.addView(makeChipRow("MIC GAIN", listOf(50, 100, 150, 200), { "$it%" }, micGainButtons) {
+            _actions.tryEmit(OverlayAction.SET_MIC_GAIN(it))
+        })
+        box.addView(makeChipRow("GAME GAIN", listOf(50, 100, 150), { "$it%" }, gameGainButtons) {
+            _actions.tryEmit(OverlayAction.SET_GAME_GAIN(it))
+        })
+        val bitrateOpts = if (currentTelemetry.isUsbOrLan) listOf(15, 30, 45) else listOf(3, 6, 8)
+        box.addView(makeChipRow("BITRATE", bitrateOpts, { "${it}M" }, bitrateButtons) {
+            _actions.tryEmit(OverlayAction.SET_LIVE_BITRATE_MBPS(it))
+        })
+        box.addView(makeChipRow("CHAT OPACITY", listOf(35, 60, 85), { "$it%" }, opacityButtons) { pct ->
+            chatStore.setOpacity(pct)
+            chatConfig = chatConfig.copy(opacityPercent = pct)
+            applyChatOpacity()
+            updateButtonStates(currentTelemetry)
+        })
+        return box
+    }
+
+    private fun makeChipRow(
+        title: String,
+        values: List<Int>,
+        labelFor: (Int) -> String,
+        store: MutableMap<Int, TextView>,
+        onPick: (Int) -> Unit
+    ): LinearLayout {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        val label = TextView(this).apply {
+            text = title
+            setTextColor(COLOR_STONE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            letterSpacing = 0.12f
+            setPadding(0, 0, 0, dp(4))
+        }
+        wrapper.addView(label)
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        values.forEachIndexed { idx, v ->
+            val btn = TextView(this).apply {
+                text = labelFor(v)
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(dp(2), dp(6), dp(2), dp(6))
+                setOnClickListener { onPick(v) }
+            }
+            store[v] = btn
+            addRowButton(row, btn, idx < values.lastIndex)
+        }
+        wrapper.addView(row)
+        return wrapper
+    }
+
+    private fun toggleMoreDrawer() {
+        showMore = !showMore
+        moreContainer?.visibility = if (showMore) View.VISIBLE else View.GONE
+        updateButtonStates(currentTelemetry)
     }
 
     private fun collapsePanel() {
         if (!isExpanded) return
         isExpanded = false
+        showMore = false
         stopConfirmArmed = false
         mainHandler.removeCallbacks(resetStopConfirmRunnable)
         removeViewSafe(panelView)
+        removeViewSafe(outsideScrimView)
         panelView = null
         panelParams = null
+        outsideScrimView = null
+        moreContainer = null
         panelStatsLine = null
         btnMic = null
-        btnGame = null
+        btnGameAudio = null
         btnClip = null
         btnPause = null
         btnStats = null
+        btnChat = null
+        btnLockChat = null
+        btnMore = null
         btnStop = null
-        tabView?.visibility = View.VISIBLE
+        micGainButtons.clear()
+        gameGainButtons.clear()
+        bitrateButtons.clear()
+        opacityButtons.clear()
+        bubbleView?.visibility = View.VISIBLE
     }
+
+    // -------------------------------------------------------------------------
+    // Floating Touch-Passthrough Live Chat (YouTube, Kick, Twitch)
+    // -------------------------------------------------------------------------
+
+    private fun toggleChatWindow() {
+        if (chatVisible) {
+            destroyChatWindow()
+            updateButtonStates(currentTelemetry)
+            return
+        }
+        chatConfig = chatStore.load()
+        val url = chatConfig.activeUrl
+        if (url == null) {
+            Toast.makeText(this, "Set your YouTube, Kick, or Twitch chat in Livora Setup first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        chatLocked = chatConfig.locked
+        attachChatWindow(url)
+        updateButtonStates(currentTelemetry)
+    }
+
+    private fun toggleChatLock() {
+        if (!chatVisible) {
+            chatLocked = !chatLocked
+            chatStore.setLocked(chatLocked)
+            updateButtonStates(currentTelemetry)
+            return
+        }
+        chatLocked = !chatLocked
+        chatStore.setLocked(chatLocked)
+        applyChatWindowFlags()
+        updateButtonStates(currentTelemetry)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    private fun attachChatWindow(url: String) {
+        val wm = windowManager ?: return
+        destroyChatWindow()
+
+        val root = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(chatBgColor())
+                setStroke(dp(1), if (chatLocked) Color.TRANSPARENT else COLOR_STROKE)
+                cornerRadius = dp(8).toFloat()
+            }
+        }
+
+        val webView = WebView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                mediaPlaybackRequiresUserGesture = true
+                cacheMode = WebSettings.LOAD_DEFAULT
+                textZoom = 100
+            }
+            webChromeClient = WebChromeClient()
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                    injectOledChatCss(view)
+                    mainHandler.postDelayed({ injectOledChatCss(view) }, 1600L)
+                }
+            }
+            loadUrl(url)
+        }
+        val webLp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        )
+        root.addView(webView, webLp)
+
+        // Thin drag header (visible only when unlocked / Move mode)
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0xD9000000.toInt())
+            setPadding(dp(8), dp(4), dp(6), dp(4))
+            visibility = if (chatLocked) View.GONE else View.VISIBLE
+        }
+        val title = TextView(this).apply {
+            text = "${chatConfig.platform.label} Chat  (Drag)"
+            setTextColor(COLOR_MARBLE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val reloadBtn = TextView(this).apply {
+            text = "Reload"
+            setTextColor(COLOR_STONE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            setOnClickListener { webView.reload() }
+        }
+        val closeBtn = TextView(this).apply {
+            text = "Close"
+            setTextColor(COLOR_MARBLE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(dp(6), dp(2), dp(2), dp(2))
+            setOnClickListener {
+                destroyChatWindow()
+                updateButtonStates(currentTelemetry)
+            }
+        }
+        header.addView(title)
+        header.addView(reloadBtn)
+        header.addView(closeBtn)
+        root.addView(header, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+
+        // Bottom-right resize grip (visible only when unlocked)
+        val resizeHandle = TextView(this).apply {
+            text = "//"
+            gravity = Gravity.CENTER
+            setTextColor(COLOR_MARBLE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setBackgroundColor(0xCC000000.toInt())
+            visibility = if (chatLocked) View.GONE else View.VISIBLE
+        }
+        root.addView(resizeHandle, FrameLayout.LayoutParams(dp(26), dp(22), Gravity.BOTTOM or Gravity.END))
+
+        val (cx, cy, cw, ch) = loadChatBounds()
+        val params = WindowManager.LayoutParams(
+            cw,
+            ch,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            buildChatFlags(chatLocked),
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = cx
+            y = cy
+        }
+
+        // Drag header listener
+        var dRawX = 0f; var dRawY = 0f; var dX = 0; var dY = 0
+        header.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { dRawX = ev.rawX; dRawY = ev.rawY; dX = params.x; dY = params.y; true }
+                MotionEvent.ACTION_MOVE -> {
+                    val (sw, sh) = screenSize()
+                    params.x = (dX + (ev.rawX - dRawX).toInt()).coerceIn(0, (sw - params.width).coerceAtLeast(0))
+                    params.y = (dY + (ev.rawY - dRawY).toInt()).coerceIn(0, (sh - params.height).coerceAtLeast(0))
+                    runCatching { wm.updateViewLayout(root, params) }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    saveChatBounds(params.x, params.y, params.width, params.height)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        // Resize grip listener
+        var rRawX = 0f; var rRawY = 0f; var rW = 0; var rH = 0
+        resizeHandle.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { rRawX = ev.rawX; rRawY = ev.rawY; rW = params.width; rH = params.height; true }
+                MotionEvent.ACTION_MOVE -> {
+                    val (sw, sh) = screenSize()
+                    params.width = (rW + (ev.rawX - rRawX).toInt()).coerceIn(dp(180), (sw - params.x).coerceAtLeast(dp(180)))
+                    params.height = (rH + (ev.rawY - rRawY).toInt()).coerceIn(dp(120), (sh - params.y).coerceAtLeast(dp(120)))
+                    runCatching { wm.updateViewLayout(root, params) }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    saveChatBounds(params.x, params.y, params.width, params.height)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        runCatching {
+            wm.addView(root, params)
+            chatContainer = root
+            chatHeader = header
+            chatResizeHandle = resizeHandle
+            chatWebView = webView
+            chatParams = params
+            chatVisible = true
+            Log.i(TAG, "[INFO] Chat overlay opened (${chatConfig.platform.id}, locked=$chatLocked)")
+        }.onFailure { e ->
+            Log.e(TAG, "[FAIL] Failed to attach chat overlay: ${e.message}")
+            runCatching { webView.destroy() }
+        }
+    }
+
+    private fun injectOledChatCss(webView: WebView?) {
+        webView ?: return
+        val css = ChatOverlayConfig.buildOledCss(chatConfig.platform, chatConfig.fontSize)
+        val escaped = JSONObject.quote(css)
+        val js = """
+            (function(){
+                var id='livora-oled-css';
+                var el=document.getElementById(id);
+                if(!el){ el=document.createElement('style'); el.id=id; document.head.appendChild(el); }
+                el.textContent=$escaped;
+            })();
+        """.trimIndent()
+        runCatching { webView.evaluateJavascript(js, null) }
+    }
+
+    private fun applyChatOpacity() {
+        chatContainer?.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(chatBgColor())
+            setStroke(dp(1), if (chatLocked) Color.TRANSPARENT else COLOR_STROKE)
+            cornerRadius = dp(8).toFloat()
+        }
+    }
+
+    private fun applyChatWindowFlags() {
+        val cv = chatContainer ?: return
+        val cp = chatParams ?: return
+        cp.flags = buildChatFlags(chatLocked)
+        chatHeader?.visibility = if (chatLocked) View.GONE else View.VISIBLE
+        chatResizeHandle?.visibility = if (chatLocked) View.GONE else View.VISIBLE
+        applyChatOpacity()
+        runCatching { windowManager?.updateViewLayout(cv, cp) }
+    }
+
+    private fun buildChatFlags(locked: Boolean): Int {
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        if (locked) {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        return flags
+    }
+
+    private fun chatBgColor(): Int {
+        val alpha = ((chatConfig.opacityPercent.coerceIn(25, 95) / 100f) * 255).toInt().coerceIn(40, 242)
+        return Color.argb(alpha, 0, 0, 0)
+    }
+
+    private fun destroyChatWindow() {
+        chatVisible = false
+        val wv = chatWebView
+        chatWebView = null
+        if (wv != null) {
+            runCatching { wv.stopLoading() }
+            runCatching { wv.loadUrl("about:blank") }
+            runCatching { wv.destroy() }
+        }
+        removeViewSafe(chatContainer)
+        chatContainer = null
+        chatHeader = null
+        chatResizeHandle = null
+        chatParams = null
+    }
+
+    // -------------------------------------------------------------------------
+    // Touch-passthrough Stats strip
+    // -------------------------------------------------------------------------
 
     private fun toggleStatsStrip() {
         showStats = !showStats
@@ -420,7 +852,6 @@ class OverlayControllerService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            // FLAG_NOT_TOUCHABLE ensures 100% of game touches pass right through the stats strip.
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -438,6 +869,10 @@ class OverlayControllerService : Service() {
             Log.w(TAG, "[WARN] Failed to attach stats strip: ${e.message}")
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Helpers & UI updates
+    // -------------------------------------------------------------------------
 
     private fun handleStopTap() {
         if (!stopConfirmArmed) {
@@ -457,9 +892,10 @@ class OverlayControllerService : Service() {
         return TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 1
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(null, Typeface.BOLD)
-            setPadding(dp(4), dp(10), dp(4), dp(10))
+            setPadding(dp(4), dp(11), dp(4), dp(11))
             setOnClickListener { onClick() }
         }
     }
@@ -479,7 +915,7 @@ class OverlayControllerService : Service() {
             shape = GradientDrawable.RECTANGLE
             setColor(if (activeInverted) COLOR_MARBLE else COLOR_BG_BTN)
             setStroke(dp(1), if (activeInverted) COLOR_MARBLE else COLOR_STROKE)
-            cornerRadius = dp(6).toFloat()
+            cornerRadius = dp(7).toFloat()
         }
     }
 
@@ -492,11 +928,19 @@ class OverlayControllerService : Service() {
 
     private fun updateButtonStates(data: OverlayTelemetry) {
         styleButton(btnMic, if (data.micMuted) "Mic off" else "Mic", data.micMuted)
-        styleButton(btnGame, if (data.gameMuted) "Game off" else "Game", data.gameMuted)
+        styleButton(btnGameAudio, if (data.gameMuted) "Audio off" else "Game Audio", data.gameMuted)
         styleButton(btnClip, "Clip", false)
         styleButton(btnPause, if (data.paused) "Resume" else "Pause", data.paused)
         styleButton(btnStats, if (showStats) "Stats on" else "Stats", showStats)
+        styleButton(btnChat, if (chatVisible) "Chat on" else "Chat", chatVisible)
+        styleButton(btnLockChat, if (chatLocked) "Chat Lock" else "Chat Move", !chatLocked && chatVisible)
+        styleButton(btnMore, if (showMore) "Less" else "More", showMore)
         styleButton(btnStop, if (stopConfirmArmed) "Confirm" else "Stop", stopConfirmArmed)
+
+        micGainButtons.forEach { (v, b) -> styleButton(b, "$v%", data.micGainPercent == v) }
+        gameGainButtons.forEach { (v, b) -> styleButton(b, "$v%", data.gameGainPercent == v) }
+        bitrateButtons.forEach { (v, b) -> styleButton(b, "${v}M", data.targetBitrateMbps == v) }
+        opacityButtons.forEach { (v, b) -> styleButton(b, "$v%", chatConfig.opacityPercent == v) }
     }
 
     private fun formatTelemetryLine(data: OverlayTelemetry): String {
@@ -505,28 +949,18 @@ class OverlayControllerService : Service() {
         } else {
             0L
         }
-        val mm = (uptimeSec / 60L)
-        val ss = (uptimeSec % 60L)
+        val mm = uptimeSec / 60L
+        val ss = uptimeSec % 60L
         val timeStr = if (mm >= 60) {
             "%d:%02d:%02d".format(mm / 60, mm % 60, ss)
         } else {
             "%02d:%02d".format(mm, ss)
         }
         val parts = mutableListOf<String>()
-        if (data.paused) {
-            parts += "PAUSED"
-        } else {
-            parts += timeStr
-        }
-        if (data.bitrateKbps > 0L) {
-            parts += "%.1fM".format(data.bitrateKbps / 1000f)
-        }
-        if (data.fps > 0) {
-            parts += "${data.fps}f"
-        }
-        data.batteryTempC?.let { temp ->
-            parts += "%.0fC".format(temp)
-        }
+        parts += if (data.paused) "PAUSED" else timeStr
+        if (data.bitrateKbps > 0L) parts += "%.1fM".format(data.bitrateKbps / 1000f)
+        if (data.fps > 0) parts += "${data.fps}f"
+        data.batteryTempC?.let { parts += "%.0fC".format(it) }
         return parts.joinToString(" · ")
     }
 
@@ -534,19 +968,44 @@ class OverlayControllerService : Service() {
         return resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     }
 
-    private fun loadAnchorPosition(): Pair<Boolean, Int> {
-        val keyPrefix = if (isLandscape()) "land" else "port"
-        val (_, sh) = screenSize()
-        val onRight = prefs.getBoolean("${keyPrefix}_right", true)
-        val yPos = prefs.getInt("${keyPrefix}_y", (sh * 0.35f).toInt())
-        return onRight to yPos
+    private fun loadAnchorPosition(viewW: Int, viewH: Int): Pair<Int, Int> {
+        val p = if (isLandscape()) "land" else "port"
+        val (sw, sh) = screenSize()
+        val defaultX = (sw - viewW - dp(12)).coerceAtLeast(dp(4))
+        val defaultY = (sh * 0.30f).toInt()
+        val xPos = prefs.getInt("${p}_free_x", defaultX).coerceIn(dp(4), (sw - viewW - dp(4)).coerceAtLeast(dp(4)))
+        val yPos = prefs.getInt("${p}_free_y", defaultY).coerceIn(dp(12), (sh - viewH - dp(12)).coerceAtLeast(dp(12)))
+        return xPos to yPos
     }
 
-    private fun saveAnchorPosition(onRight: Boolean, yPos: Int) {
-        val keyPrefix = if (isLandscape()) "land" else "port"
+    private fun saveAnchorPosition(xPos: Int, yPos: Int) {
+        val p = if (isLandscape()) "land" else "port"
+        prefs.edit().putInt("${p}_free_x", xPos).putInt("${p}_free_y", yPos).apply()
+    }
+
+    private data class RectBounds(val x: Int, val y: Int, val w: Int, val h: Int)
+
+    private fun loadChatBounds(): RectBounds {
+        val p = if (isLandscape()) "chat_land" else "chat_port"
+        val (sw, sh) = screenSize()
+        val defW = if (isLandscape()) (sw * 0.28f).toInt().coerceIn(dp(200), dp(300)) else (sw * 0.62f).toInt().coerceIn(dp(200), dp(320))
+        val defH = if (isLandscape()) (sh * 0.48f).toInt().coerceIn(dp(150), dp(260)) else (sh * 0.28f).toInt().coerceIn(dp(160), dp(280))
+        val defX = dp(12)
+        val defY = if (isLandscape()) (sh - defH - dp(24)).coerceAtLeast(dp(24)) else (sh * 0.56f).toInt()
+        val w = prefs.getInt("${p}_w", defW).coerceIn(dp(180), sw.coerceAtLeast(dp(180)))
+        val h = prefs.getInt("${p}_h", defH).coerceIn(dp(120), sh.coerceAtLeast(dp(120)))
+        val x = prefs.getInt("${p}_x", defX).coerceIn(0, (sw - w).coerceAtLeast(0))
+        val y = prefs.getInt("${p}_y", defY).coerceIn(0, (sh - h).coerceAtLeast(0))
+        return RectBounds(x, y, w, h)
+    }
+
+    private fun saveChatBounds(x: Int, y: Int, w: Int, h: Int) {
+        val p = if (isLandscape()) "chat_land" else "chat_port"
         prefs.edit()
-            .putBoolean("${keyPrefix}_right", onRight)
-            .putInt("${keyPrefix}_y", yPos)
+            .putInt("${p}_x", x)
+            .putInt("${p}_y", y)
+            .putInt("${p}_w", w)
+            .putInt("${p}_h", h)
             .apply()
     }
 
@@ -572,8 +1031,9 @@ class OverlayControllerService : Service() {
     companion object {
         const val ACTION_START = "dev.livora.overlay.START"
         const val ACTION_STOP = "dev.livora.overlay.STOP"
+        const val ACTION_REFRESH_CHAT = "dev.livora.overlay.REFRESH_CHAT"
 
-        private val _actions = MutableSharedFlow<OverlayAction>(extraBufferCapacity = 8)
+        private val _actions = MutableSharedFlow<OverlayAction>(extraBufferCapacity = 12)
         val actionRequests: SharedFlow<OverlayAction> = _actions.asSharedFlow()
 
         private val _telemetry = MutableStateFlow(OverlayTelemetry())
@@ -592,6 +1052,12 @@ class OverlayControllerService : Service() {
         fun stopIntent(context: Context): Intent {
             return Intent(context, OverlayControllerService::class.java).apply {
                 action = ACTION_STOP
+            }
+        }
+
+        fun refreshChatIntent(context: Context): Intent {
+            return Intent(context, OverlayControllerService::class.java).apply {
+                action = ACTION_REFRESH_CHAT
             }
         }
     }

@@ -91,6 +91,8 @@ class StreamSession(
     @Volatile private var micMuted: Boolean = false
     @Volatile private var gameMuted: Boolean = false
     @Volatile private var streamPaused: Boolean = false
+    @Volatile private var micGainPercent: Int = 100
+    @Volatile private var gameGainPercent: Int = 100
     @Volatile private var tornDown: Boolean = false
     @Volatile private var resizing: Boolean = false
     @Volatile private var hasExplicitContentSize: Boolean = false
@@ -143,6 +145,8 @@ class StreamSession(
             val payload = when {
                 trackId == AudioTrackId.MIC && (micMuted || streamPaused) -> ByteArray(pcmData.size)
                 trackId == AudioTrackId.GAME && (gameMuted || streamPaused) -> ByteArray(pcmData.size)
+                trackId == AudioTrackId.MIC && micGainPercent != 100 -> scalePcm16(pcmData, micGainPercent)
+                trackId == AudioTrackId.GAME && gameGainPercent != 100 -> scalePcm16(pcmData, gameGainPercent)
                 else -> pcmData
             }
 
@@ -633,6 +637,44 @@ class StreamSession(
         compositor.paused = streamPaused
         Log.i(TAG, "[INFO] Stream pause toggled -> $streamPaused")
         return streamPaused
+    }
+
+    fun micGainPercent(): Int = micGainPercent
+
+    fun setMicGainPercent(percent: Int) {
+        micGainPercent = percent.coerceIn(0, 200)
+        Log.i(TAG, "[INFO] Mic gain -> ${micGainPercent}%")
+    }
+
+    fun gameGainPercent(): Int = gameGainPercent
+
+    fun setGameGainPercent(percent: Int) {
+        gameGainPercent = percent.coerceIn(0, 200)
+        Log.i(TAG, "[INFO] Game audio gain -> ${gameGainPercent}%")
+    }
+
+    fun targetBitrateMbps(): Int = (currentBitrateBps / 1_000_000).coerceAtLeast(1)
+
+    fun setLiveBitrateMbps(mbps: Int) {
+        val clamped = mbps.coerceIn(1, 100)
+        currentBitrateBps = clamped * 1_000_000
+        encoder.requestBitrateChange(currentBitrateBps)
+        Log.i(TAG, "[INFO] Live bitrate changed -> ${clamped} Mbps")
+    }
+
+    private fun scalePcm16(pcm: ByteArray, gainPercent: Int): ByteArray {
+        val factor = gainPercent / 100f
+        val out = ByteArray(pcm.size)
+        val src = java.nio.ByteBuffer.wrap(pcm).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val dst = java.nio.ByteBuffer.wrap(out).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val s = (src.getShort(i) * factor).toInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            dst.putShort(i, s.toShort())
+            i += 2
+        }
+        return out
     }
 
     fun readBatteryTempC(): Float? {

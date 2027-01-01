@@ -17,7 +17,7 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **Phase 4A -- Unlocked Perf** | Done (Build verified) | User-unlocked `30/60/90/120` FPS, **HEVC (H.265)** toggle + HEVC SPS parser, `5–100 Mbps` USB/LAN bitrate slider & PC chips, fixed `ThermalGovernor` scale + **Max / Balanced / Cool** modes |
 | **OLED Obsidian UI & Guide** | Implemented | Pure `#000000` monochrome redesign across Android & Windows, zero dots/pulsing animations/colored stamps/emojis, "The Bridge" emblem (Android adaptive icon + Windows titlebar/taskbar icon), hairline segmented controls & toggles, built-in offline **User Guide** (`F1` on PC, `Guide` on phone) |
 | **Direct RTMP Platform Setup** | Done (YouTube verified live) | Real **YouTube**, **Kick**, **Twitch**, and **Custom RTMP/RTMPS** picker, encrypted per-platform keys, redacted logs, zero-based A/V PTS rebasing, fixed 16:9 canvas, H.264 CBR lock, platform bitrate caps |
-| **Floating Gaming Overlay (Phase 1)** | Implemented | Crash-isolated edge-snapped monochrome controls (`Mic`, `Game`, `Clip`, `Pause` privacy blackout+mute, touch-passthrough `Stats` strip with real battery °C, 2-tap `Stop`), separate portrait/landscape anchors, invisible in single-app capture mode |
+| **Floating Gaming Overlay (Phases 1–3)** | Implemented | Round movable Livora button, tap-outside dismiss, `Mic`/`Game Audio`/`Clip`/`Pause` (`STREAM PAUSED` OLED slate)/`Stats`, touch-passthrough **YouTube/Kick/Twitch Live Chat**, live gain & bitrate `More` drawer, saved Profiles, Share-to-Livora, Quick Settings tile |
 
 ## Project Structure
 

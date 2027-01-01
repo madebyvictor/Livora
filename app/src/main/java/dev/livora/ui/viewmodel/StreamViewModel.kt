@@ -18,8 +18,13 @@ import dev.livora.core.service.OverlayControllerService
 import dev.livora.core.service.OverlayTelemetry
 import dev.livora.core.service.StreamingForegroundService
 import dev.livora.core.session.CaptureMode
+import dev.livora.core.session.ChatOverlayConfig
+import dev.livora.core.session.ChatOverlayStore
+import dev.livora.core.session.ChatPlatform
+import dev.livora.core.session.SavedStreamProfile
 import dev.livora.core.session.StreamPlatform
 import dev.livora.core.session.StreamPreset
+import dev.livora.core.session.StreamProfileStore
 import dev.livora.core.session.StreamSession
 import dev.livora.core.session.StreamSessionConfig
 import dev.livora.core.session.StreamTargetMode
@@ -73,6 +78,8 @@ data class StreamUiState(
 
     val enableLocalRecording: Boolean = false,
     val enableOverlay: Boolean = true,
+    val chatConfig: ChatOverlayConfig = ChatOverlayConfig(),
+    val savedProfiles: List<SavedStreamProfile> = emptyList(),
     val error: String? = null
 )
 
@@ -80,13 +87,17 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
 
     private val app = application as LivoraApp
     private val streamKeyStore = StreamKeyStore(application)
+    private val chatOverlayStore = ChatOverlayStore(application)
+    private val profileStore = StreamProfileStore(application)
     private val pcPrefs = application.getSharedPreferences(PREFS_PC_LINK, Context.MODE_PRIVATE)
 
     private val _uiState = MutableStateFlow(
         StreamUiState(
             pcHost = pcPrefs.getString(KEY_PC_HOST, "") ?: "",
             pcPort = pcPrefs.getInt(KEY_PC_PORT, DEFAULT_PC_PORT),
-            enableOverlay = pcPrefs.getBoolean(KEY_ENABLE_OVERLAY, true)
+            enableOverlay = pcPrefs.getBoolean(KEY_ENABLE_OVERLAY, true),
+            chatConfig = chatOverlayStore.load(),
+            savedProfiles = profileStore.loadAll()
         )
     )
     val uiState: StateFlow<StreamUiState> = _uiState.asStateFlow()
@@ -200,6 +211,18 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 OverlayAction.STOP_STREAM -> {
                     Log.i(TAG, "[INFO] Stopping active session from floating overlay")
                     stopStream(ctx)
+                }
+                is OverlayAction.SET_MIC_GAIN -> {
+                    session.setMicGainPercent(action.percent)
+                    pushOverlayTelemetry()
+                }
+                is OverlayAction.SET_GAME_GAIN -> {
+                    session.setGameGainPercent(action.percent)
+                    pushOverlayTelemetry()
+                }
+                is OverlayAction.SET_LIVE_BITRATE_MBPS -> {
+                    session.setLiveBitrateMbps(action.mbps)
+                    pushOverlayTelemetry()
                 }
             }
         }.launchIn(viewModelScope)
@@ -355,6 +378,66 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     fun setOverlayEnabled(enabled: Boolean) {
         pcPrefs.edit().putBoolean(KEY_ENABLE_OVERLAY, enabled).apply()
         _uiState.update { it.copy(enableOverlay = enabled) }
+    }
+
+    fun updateChatConfig(config: ChatOverlayConfig) {
+        chatOverlayStore.save(config)
+        _uiState.update { it.copy(chatConfig = config) }
+        if (activeSession != null) {
+            runCatching { getApplication<Application>().startService(OverlayControllerService.refreshChatIntent(getApplication())) }
+        }
+    }
+
+    fun handleSharedLink(text: String): String? {
+        val videoId = ChatOverlayConfig.extractYouTubeVideoId(text) ?: return null
+        val updated = _uiState.value.chatConfig.copy(
+            platform = ChatPlatform.YOUTUBE,
+            youtubeInput = videoId
+        )
+        updateChatConfig(updated)
+        return videoId
+    }
+
+    fun saveCurrentProfile(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        val ui = _uiState.value
+        val profile = SavedStreamProfile(
+            id = trimmed.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifEmpty { System.currentTimeMillis().toString() },
+            name = trimmed,
+            targetMode = ui.targetMode,
+            platform = ui.selectedPlatform,
+            captureMode = ui.captureMode,
+            codecChoice = ui.codecChoice,
+            fps = ui.selectedFps,
+            bitrateMbps = ui.customBitrateMbps,
+            thermalMode = ui.thermalMode,
+            enableGameAudio = ui.enableGameAudio,
+            enableMicAudio = ui.enableMicAudio,
+            enableOverlay = ui.enableOverlay
+        )
+        val updated = profileStore.save(profile)
+        _uiState.update { it.copy(savedProfiles = updated) }
+    }
+
+    fun applyProfile(profile: SavedStreamProfile) {
+        setTargetMode(profile.targetMode)
+        if (profile.targetMode == StreamTargetMode.RTMP_ONLY) {
+            selectPlatform(profile.platform)
+        }
+        setCaptureMode(profile.captureMode)
+        setCodecChoice(profile.codecChoice)
+        setSelectedFps(profile.fps)
+        setCustomBitrateMbps(profile.bitrateMbps)
+        setThermalMode(profile.thermalMode)
+        setGameAudio(profile.enableGameAudio)
+        setMicAudio(profile.enableMicAudio)
+        setOverlayEnabled(profile.enableOverlay)
+    }
+
+    fun deleteProfile(id: String) {
+        val updated = profileStore.delete(id)
+        _uiState.update { it.copy(savedProfiles = updated) }
     }
 
     fun saveStreamKey(rtmpUrl: String, streamKey: String) {
@@ -609,10 +692,14 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 statusLabel = label,
                 sessionStartMs = ui.sessionStartMs,
                 bitrateKbps = ui.measuredBitrateKbps,
+                targetBitrateMbps = session.targetBitrateMbps(),
+                isUsbOrLan = ui.targetMode != StreamTargetMode.RTMP_ONLY,
                 fps = session.targetFps(),
                 batteryTempC = session.readBatteryTempC(),
                 micMuted = session.isMicMuted(),
                 gameMuted = session.isGameMuted(),
+                micGainPercent = session.micGainPercent(),
+                gameGainPercent = session.gameGainPercent(),
                 paused = session.isPaused()
             )
         )

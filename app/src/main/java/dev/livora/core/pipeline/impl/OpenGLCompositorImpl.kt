@@ -26,6 +26,7 @@ class OpenGLCompositorImpl : GpuCompositor {
     private val eglCore = EglCore()
     private var encoderSurface: android.opengl.EGLSurface? = null
     private val screenRenderer = ScreenTextureRenderer()
+    private val pauseSlateRenderer = PauseSlateRenderer()
     private var screenSurfaceTexture: SurfaceTexture? = null
     private var _screenInputSurface: Surface? = null
 
@@ -84,8 +85,7 @@ class OpenGLCompositorImpl : GpuCompositor {
         eglCore.makeCurrent(encoderSurface!!)
 
         if (paused) {
-            GLES20.glClearColor(0f, 0f, 0f, 1f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            pauseSlateRenderer.draw(width, height)
         } else {
             // Draw screen frame (OES blit)
             screenRenderer.draw()
@@ -110,6 +110,7 @@ class OpenGLCompositorImpl : GpuCompositor {
     }
 
     override fun release() {
+        pauseSlateRenderer.release()
         screenRenderer.release()
         _screenInputSurface?.release()
         _screenInputSurface = null

@@ -69,6 +69,15 @@
                 <action android:name="dev.livora.ACTION_USB_CAPTURE" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="dev.livora.ACTION_OPEN_SETUP" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
         </activity>
 
         <!-- Streaming foreground service
@@ -85,6 +94,18 @@
             android:name=".core.service.OverlayControllerService"
             android:exported="false"
             android:stopWithTask="false" />
+
+        <!-- Android Quick Settings tile for one-tap Setup launch -->
+        <service
+            android:name=".core.service.LivoraTileService"
+            android:icon="@drawable/ic_stream_notification"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
 
     </application>
 

@@ -14,7 +14,7 @@ Free, ad-free, watermark-free **Android + Windows** USB/LAN capture card and str
 | **OBS Studio (`obs-spout2-plugin`)** | Partial | Spout2 v2 registry + BGRA SHM implemented; native D3D11 DXGI GPU shared handle pending Phase 4 |
 | **YouTube Live via OBS** | **Works today** | Best setup for alerts, overlays, mic processing, and full Game+Mic audio |
 | **YouTube / Kick / Twitch direct from Android** | **Verified live (YouTube)** | Platform picker with real icons, encrypted per-platform keys, rebased zero-based A/V PTS, fixed 16:9 canvas, H.264 CBR + 48 kHz stereo AAC-LC + 2s keyframes |
-| **Floating Gaming Overlay (Phase 1)** | **Implemented** | Crash-isolated edge-snapped controls (`Mic`, `Game`, `Clip`, `Pause`, touch-through `Stats`, 2-tap `Stop`), invisible to viewers in single-app capture mode |
+| **Floating Gaming Overlay (All 3 Phases)** | **Implemented** | Round movable Livora button, tap-outside dismiss, `Mic`/`Game Audio`/`Clip`/`Pause` (OLED slate)/`Stats`, touch-passthrough **YouTube/Kick/Twitch Live Chat**, live gain & bitrate `More` drawer, saved Profiles, Share-to-Livora, Quick Settings tile |
 | **YouTube / Twitch / SRT Multistream from PC** | **Implemented (video copy + AAC audio)** | `-c:v copy` (0% video re-encode) + mixed Game/Mic 192 kbps AAC-LC audio via loopback TCP |
 | **PC MP4 Recording & 60s Instant Replay** | **Implemented (video copy + AAC audio)** | Saves to `%USERPROFILE%\Videos\Livora\` with live Game/Mic gain & mute applied |
 | **Android Local MP4 Recording & Clips** | **Works today** | Includes mixed AAC-LC audio track |
@@ -162,20 +162,28 @@ You can stream directly from your Android phone to **YouTube**, **Kick**, **Twit
 
 ---
 
-## 8.5 Floating Gaming Overlay (Android)
+## 8.5 Floating Gaming Overlay, Live Chat & Instant Setup (Android)
 
 Keep total control during BGMI, Free Fire, CODM, or any mobile game without leaving the match:
 
 1. In **Setup**, turn ON **Floating Overlay** and tap **Allow Display Over Other Apps** (one-time Android permission).
-2. When Android asks what to share, choose **Share a single app** -> pick your game so Livora's floating tab, buttons, and stats stay **completely invisible to viewers**.
-3. Drag the slim edge tab vertically or across to either edge (positions are remembered **separately for portrait and landscape**).
-4. Tap the edge tab to expand instant 1-tap controls:
+2. *(Optional Live Chat)* Under **Live Chat Overlay**, choose **YouTube**, **Kick**, or **Twitch**:
+   - **YouTube:** Paste your live video URL or 11-character Video ID — or tap **Share -> Livora** directly from YouTube / Chrome.
+   - **Kick / Twitch:** Enter your username once (saved automatically).
+   - Set **Chat Opacity** (`25% – 95%`) and **Chat Text Size** (`S / M / L`).
+3. *(Optional Instant Setup)* Save your favorite configuration under **Profiles** at the top of Setup for 1-tap loading, and add the **Livora** Quick Settings tile in Android's pull-down shade.
+4. When Android asks what to share, choose **Share a single app** -> pick your game so Livora's floating button, controls, chat, and stats stay **completely invisible to viewers**.
+5. Drag the small round **Livora** button anywhere on screen (exact positions are saved **separately for portrait and landscape**).
+6. Tap the button to open the 3×3 control panel (**tap anywhere outside to close it**):
    - **Mic / Mic off**: Zero-latency microphone silence.
-   - **Game / Game off**: Zero-latency game audio silence.
+   - **Game Audio / Audio off**: Mutes game audio sent to viewers/PC (**you still hear the game in your own headphones**).
    - **Clip**: Saves a 60-second highlight clip in the background.
-   - **Pause / Resume**: Outputs a clean pure-black privacy frame and mutes both mic and game audio while you type passwords, read OTPs, or answer a call.
-   - **Stats / Stats on**: Toggles a **touch-passthrough** telemetry strip (`time · Mbps · FPS · battery °C`) that never blocks taps or aiming.
-   - **Stop -> Confirm**: 2-tap safety confirm (auto-resets after 3 seconds) so you never accidentally end a live stream.
+   - **Pause / Resume**: Displays a clean **`STREAM PAUSED / BE RIGHT BACK`** OLED slate and mutes both audio tracks while you type passwords, read OTPs, or answer a call.
+   - **Stats / Stats on**: Toggles a **touch-passthrough** telemetry strip (`time · Mbps · FPS · battery °C`).
+   - **Chat / Chat on**: Opens your floating translucent YouTube, Kick, or Twitch live chat.
+   - **Chat Lock / Chat Move**: When **Locked**, 100% of game touches pass right through the chat box; switch to **Move** to drag the header or resize the bottom-right corner.
+   - **More / Less**: Expands live **Mic Gain** (`50%–200%`), **Game Gain** (`50%–150%`), **Emergency Bitrate** (`3M/6M/8M` or `15M/30M/45M` USB), and **Chat Opacity** (`35%/60%/85%`).
+   - **Stop -> Confirm**: 2-tap safety confirm (auto-resets after 3 seconds).
 
 ---
 

@@ -55,29 +55,44 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val ACTION_USB_CAPTURE = "dev.livora.ACTION_USB_CAPTURE"
+        const val ACTION_OPEN_SETUP = "dev.livora.ACTION_OPEN_SETUP"
         const val EXTRA_PORT = "livora_port"
         const val EXTRA_AUTO_USB = "livora_auto_usb"
         const val DEFAULT_PORT = 19870
     }
 
     private var pendingUsbAutoLaunch by mutableStateOf<Int?>(null)
+    private var pendingOpenSetup by mutableStateOf(false)
+    private var pendingSharedText by mutableStateOf<String?>(null)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        captureUsbLaunchIntent(intent)
+        captureExternalIntents(intent)
     }
 
-    private fun captureUsbLaunchIntent(intent: Intent?) {
-        if (intent?.action == ACTION_USB_CAPTURE || intent?.getBooleanExtra(EXTRA_AUTO_USB, false) == true) {
-            pendingUsbAutoLaunch = intent.getIntExtra(EXTRA_PORT, DEFAULT_PORT)
+    private fun captureExternalIntents(intent: Intent?) {
+        when (intent?.action) {
+            ACTION_USB_CAPTURE -> pendingUsbAutoLaunch = intent.getIntExtra(EXTRA_PORT, DEFAULT_PORT)
+            ACTION_OPEN_SETUP -> pendingOpenSetup = true
+            Intent.ACTION_SEND -> {
+                val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
+                if (!shared.isNullOrBlank()) {
+                    pendingSharedText = shared
+                }
+            }
+            else -> {
+                if (intent?.getBooleanExtra(EXTRA_AUTO_USB, false) == true) {
+                    pendingUsbAutoLaunch = intent.getIntExtra(EXTRA_PORT, DEFAULT_PORT)
+                }
+            }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        captureUsbLaunchIntent(intent)
+        captureExternalIntents(intent)
 
         val app = application as LivoraApp
 
@@ -174,6 +189,28 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // Quick Settings tile -> jump straight to Setup
+                LaunchedEffect(pendingOpenSetup, mainUiState.deviceProfile) {
+                    if (pendingOpenSetup && mainUiState.deviceProfile != null) {
+                        pendingOpenSetup = false
+                        showGuide = false
+                        if (!showStreaming) showConfig = true
+                    }
+                }
+
+                // Android Share sheet -> extract YouTube Live video ID for Chat Overlay
+                LaunchedEffect(pendingSharedText) {
+                    val shared = pendingSharedText ?: return@LaunchedEffect
+                    pendingSharedText = null
+                    val id = streamViewModel.handleSharedLink(shared)
+                    val msg = if (id != null) {
+                        "YouTube chat linked: $id"
+                    } else {
+                        "No YouTube video ID found in shared link"
+                    }
+                    android.widget.Toast.makeText(this@MainActivity, msg, android.widget.Toast.LENGTH_SHORT).show()
+                }
+
                 Scaffold { innerPadding ->
                     Box(
                         modifier = Modifier
@@ -229,6 +266,8 @@ class MainActivity : ComponentActivity() {
                                     savedRtmpUrl = streamUiState.rtmpUrl,
                                     enableLocalRecording = streamUiState.enableLocalRecording,
                                     enableOverlay = streamUiState.enableOverlay,
+                                    chatConfig = streamUiState.chatConfig,
+                                    savedProfiles = streamUiState.savedProfiles,
                                     codecChoice = streamUiState.codecChoice,
                                     hevcSupported = streamUiState.hevcSupported,
                                     selectedFps = streamUiState.selectedFps,
@@ -250,6 +289,10 @@ class MainActivity : ComponentActivity() {
                                     onStreamKeyClear = streamViewModel::clearStreamKey,
                                     onLocalRecordingToggle = streamViewModel::setLocalRecording,
                                     onOverlayToggle = streamViewModel::setOverlayEnabled,
+                                    onChatConfigChanged = streamViewModel::updateChatConfig,
+                                    onSaveProfile = streamViewModel::saveCurrentProfile,
+                                    onApplyProfile = streamViewModel::applyProfile,
+                                    onDeleteProfile = streamViewModel::deleteProfile,
                                     onGoLive = {
                                         val profile = mainUiState.deviceProfile ?: return@StreamConfigScreen
                                         if (streamUiState.captureMode == dev.livora.core.session.CaptureMode.CAMERA) {
