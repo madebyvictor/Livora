@@ -93,6 +93,7 @@ class StreamSession(
     @Volatile private var streamPaused: Boolean = false
     @Volatile private var micGainPercent: Int = 100
     @Volatile private var gameGainPercent: Int = 100
+    @Volatile private var micCaptureActive: Boolean = false
     @Volatile private var tornDown: Boolean = false
     @Volatile private var resizing: Boolean = false
     @Volatile private var hasExplicitContentSize: Boolean = false
@@ -162,10 +163,11 @@ class StreamSession(
             if (!isLanMode || mp4Muxer != null) {
                 when (trackId) {
                     AudioTrackId.GAME -> {
-                        if (config.enableMicAudio) {
+                        // Only route Game through AudioMixer when Mic capture is ACTUALLY active;
+                        // otherwise forward Game straight to AAC encoder so it never goes silent.
+                        if (micCaptureActive) {
                             audioMixer.submitGameStereoPcm(payload)
                         } else {
-                            // Mic disabled: forward game PCM directly so RTMP/MP4 keep game audio.
                             audioEncoder.encodePcm(payload)
                         }
                     }
@@ -342,7 +344,7 @@ class StreamSession(
             audioEncoder.configure(
                 sampleRate = 48_000,
                 channelCount = 2,
-                bitrateBps = 128_000,
+                bitrateBps = 192_000,
                 listener = object : AudioEncoderOutputListener {
                     override fun onAudioOutputFormatChanged(format: android.media.MediaFormat) {
                         mp4Muxer?.setAudioFormat(format)
@@ -376,6 +378,8 @@ class StreamSession(
         } else {
             false
         }
+        micCaptureActive = micStarted
+        audioMixer.clear()
         mp4Muxer?.setExpectAudio(gameStarted || micStarted)
         if (gameStarted || micStarted) {
             rtmpMuxer?.setAudioInfo(48_000, true)
@@ -985,6 +989,8 @@ class StreamSession(
         connectivityMonitor.stop()
         gameAudioCapture.stop()
         micAudioCapture.stop()
+        micCaptureActive = false
+        audioMixer.clear()
         audioEncoder.release()
         encoder.signalEndOfInput()
         cameraCaptureManager.stop()

@@ -42,8 +42,12 @@ class RtmpStreamMuxer(
     private val loggedFirstAudio = AtomicBoolean(false)
     private val configLock = Any()
     private val ptsLock = Any()
-    private var sessionOriginUs: Long = 0L
+    private var sessionOriginWallUs: Long = 0L
+    private var videoBaseRawUs: Long = -1L
+    private var videoBaseOutUs: Long = 0L
     private var lastVideoPtsUs: Long = -1L
+    private var audioBaseRawUs: Long = -1L
+    private var audioBaseOutUs: Long = 0L
     private var lastAudioPtsUs: Long = -1L
 
     // Cached stream metadata so connect()/reconnect() always applies complete headers
@@ -119,8 +123,12 @@ class RtmpStreamMuxer(
         loggedFirstVideo.set(false)
         loggedFirstAudio.set(false)
         synchronized(ptsLock) {
-            sessionOriginUs = 0L
+            sessionOriginWallUs = 0L
+            videoBaseRawUs = -1L
+            videoBaseOutUs = 0L
             lastVideoPtsUs = -1L
+            audioBaseRawUs = -1L
+            audioBaseOutUs = 0L
             lastAudioPtsUs = -1L
         }
         applyCachedConfig(client)
@@ -238,15 +246,15 @@ class RtmpStreamMuxer(
         data: ByteArray,
         presentationTimeUs: Long,
         isKeyFrame: Boolean
-    ): Unit = withContext(Dispatchers.IO) {
-        val client = rtmpClient ?: return@withContext
-        if (!_isConnected.get() || !videoInfoSet.get()) return@withContext
+    ) {
+        val client = rtmpClient ?: return
+        if (!_isConnected.get() || !videoInfoSet.get()) return
         // Always start YouTube/Kick/Twitch FLV ingest cleanly on an IDR keyframe.
         if (!sentFirstKeyframe.get()) {
-            if (!isKeyFrame) return@withContext
+            if (!isKeyFrame) return
             sentFirstKeyframe.set(true)
         }
-        val rebasedPtsUs = nextMonotonicPtsUs(isVideo = true)
+        val rebasedPtsUs = rebasePtsUs(isVideo = true, rawPtsUs = presentationTimeUs)
         try {
             val buf = ByteBuffer.wrap(data)
             val info = MediaCodec.BufferInfo().apply {
@@ -265,43 +273,63 @@ class RtmpStreamMuxer(
         }
     }
 
-    override suspend fun writeAudio(data: ByteArray, presentationTimeUs: Long): Unit =
-        withContext(Dispatchers.IO) {
-            val client = rtmpClient ?: return@withContext
-            if (!_isConnected.get() || !audioInfoSet.get()) return@withContext
-            val rebasedPtsUs = nextMonotonicPtsUs(isVideo = false)
-            runCatching {
-                val buf = ByteBuffer.wrap(data)
-                val info = MediaCodec.BufferInfo().apply {
-                    offset = 0
-                    size = data.size
-                    this.presentationTimeUs = rebasedPtsUs
-                }
-                if (loggedFirstAudio.compareAndSet(false, true)) {
-                    Log.i(TAG, "[PASS] First RTMP audio frame sent: size=${data.size}B ptsUs=$rebasedPtsUs (rawPtsUs=$presentationTimeUs)")
-                }
-                client.sendAudio(buf, info)
+    override suspend fun writeAudio(data: ByteArray, presentationTimeUs: Long) {
+        val client = rtmpClient ?: return
+        if (!_isConnected.get() || !audioInfoSet.get()) return
+        val rebasedPtsUs = rebasePtsUs(isVideo = false, rawPtsUs = presentationTimeUs)
+        runCatching {
+            val buf = ByteBuffer.wrap(data)
+            val info = MediaCodec.BufferInfo().apply {
+                offset = 0
+                size = data.size
+                this.presentationTimeUs = rebasedPtsUs
             }
-            Unit
+            if (loggedFirstAudio.compareAndSet(false, true)) {
+                Log.i(TAG, "[PASS] First RTMP audio frame sent: size=${data.size}B ptsUs=$rebasedPtsUs (rawPtsUs=$presentationTimeUs)")
+            }
+            client.sendAudio(buf, info)
         }
+    }
 
     /**
-     * Rebase both video and audio onto a single shared zero-based monotonic clock.
-     * Fixes the 112-hour offset between MediaCodec Surface video PTS (CLOCK_MONOTONIC)
-     * and AAC audio encoder PTS (0-based sample counter) that causes black video on YouTube.
+     * Preserve exact hardware/sample-accurate PTS deltas while rebasing both video
+     * (CLOCK_MONOTONIC) and audio (0-based AAC sample counter) onto one shared 0-based
+     * session clock. Eliminates BOTH the 112-hour offset AND coroutine arrival jitter
+     * that causes rhythmic "railway track" audio stuttering.
      */
-    private fun nextMonotonicPtsUs(isVideo: Boolean): Long = synchronized(ptsLock) {
+    private fun rebasePtsUs(isVideo: Boolean, rawPtsUs: Long): Long = synchronized(ptsLock) {
         val nowUs = System.nanoTime() / 1000L
-        if (sessionOriginUs == 0L) {
-            sessionOriginUs = nowUs
+        if (sessionOriginWallUs == 0L) {
+            sessionOriginWallUs = nowUs
         }
-        val relUs = (nowUs - sessionOriginUs).coerceAtLeast(0L)
+        val wallRelUs = (nowUs - sessionOriginWallUs).coerceAtLeast(0L)
+
         if (isVideo) {
-            val pts = if (lastVideoPtsUs >= 0L && relUs <= lastVideoPtsUs) lastVideoPtsUs + 1_000L else relUs
+            if (videoBaseRawUs < 0L || rawPtsUs < videoBaseRawUs || (rawPtsUs - videoBaseRawUs) > 5_000_000L && lastVideoPtsUs < 0L) {
+                videoBaseRawUs = rawPtsUs
+                videoBaseOutUs = wallRelUs
+            } else if (lastVideoPtsUs >= 0L && (videoBaseOutUs + (rawPtsUs - videoBaseRawUs) - lastVideoPtsUs) > 5_000_000L) {
+                videoBaseRawUs = rawPtsUs
+                videoBaseOutUs = lastVideoPtsUs + 16_667L
+            }
+            var pts = (videoBaseOutUs + (rawPtsUs - videoBaseRawUs)).coerceAtLeast(0L)
+            if (lastVideoPtsUs >= 0L && pts <= lastVideoPtsUs) {
+                pts = lastVideoPtsUs + 1_000L
+            }
             lastVideoPtsUs = pts
             pts
         } else {
-            val pts = if (lastAudioPtsUs >= 0L && relUs <= lastAudioPtsUs) lastAudioPtsUs + 1_000L else relUs
+            if (audioBaseRawUs < 0L || rawPtsUs < audioBaseRawUs) {
+                audioBaseRawUs = rawPtsUs
+                audioBaseOutUs = if (lastAudioPtsUs >= 0L) lastAudioPtsUs + 21_333L else wallRelUs
+            } else if (lastAudioPtsUs >= 0L && (audioBaseOutUs + (rawPtsUs - audioBaseRawUs) - lastAudioPtsUs) > 5_000_000L) {
+                audioBaseRawUs = rawPtsUs
+                audioBaseOutUs = lastAudioPtsUs + 21_333L
+            }
+            var pts = (audioBaseOutUs + (rawPtsUs - audioBaseRawUs)).coerceAtLeast(0L)
+            if (lastAudioPtsUs >= 0L && pts <= lastAudioPtsUs) {
+                pts = lastAudioPtsUs + 1_000L
+            }
             lastAudioPtsUs = pts
             pts
         }
@@ -313,8 +341,12 @@ class RtmpStreamMuxer(
         audioInfoSet.set(false)
         sentFirstKeyframe.set(false)
         synchronized(ptsLock) {
-            sessionOriginUs = 0L
+            sessionOriginWallUs = 0L
+            videoBaseRawUs = -1L
+            videoBaseOutUs = 0L
             lastVideoPtsUs = -1L
+            audioBaseRawUs = -1L
+            audioBaseOutUs = 0L
             lastAudioPtsUs = -1L
         }
         rtmpClient?.disconnect()

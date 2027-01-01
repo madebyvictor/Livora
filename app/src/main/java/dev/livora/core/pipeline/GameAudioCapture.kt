@@ -7,13 +7,9 @@ import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Process
 import android.util.Log
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "[LivoraGameAudio]"
 private const val GAME_SAMPLE_RATE = 48_000
@@ -21,7 +17,7 @@ private const val GAME_CHANNELS = 2
 private const val GAME_CHANNEL_MASK = AudioFormat.CHANNEL_IN_STEREO
 private const val GAME_ENCODING = AudioFormat.ENCODING_PCM_16BIT
 private const val BYTES_PER_FRAME = GAME_CHANNELS * 2 // 16-bit stereo
-private const val TARGET_CHUNK_FRAMES = 480 // 10ms @ 48kHz
+private const val TARGET_CHUNK_FRAMES = 1024 // 21.33ms @ 48kHz (exact 1:1 match to 1 AAC-LC frame)
 
 enum class GameAudioStatus {
     IDLE,
@@ -45,14 +41,14 @@ interface DualAudioTrackListener {
  * Captures internal device/game audio via Android 10+ (API 29+)
  * [AudioPlaybackCaptureConfiguration] bound to an active [MediaProjection].
  *
- * Apps that explicitly set `android:allowAudioPlaybackCapture="false"` will
- * emit silence per Android platform rules.
+ * Runs on a dedicated `THREAD_PRIORITY_AUDIO` (-16) thread with a generous ring buffer
+ * so CPU spikes in heavy games (BGMI/CODM) never cause rhythmic audio cuts or underruns.
  */
 class GameAudioCapture(private val listener: DualAudioTrackListener) {
 
     private var audioRecord: AudioRecord? = null
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var captureJob: Job? = null
+    private var captureThread: Thread? = null
+    private val running = AtomicBoolean(false)
 
     var status: GameAudioStatus = GameAudioStatus.IDLE
         private set
@@ -78,7 +74,8 @@ class GameAudioCapture(private val listener: DualAudioTrackListener) {
         }
 
         val chunkBytes = TARGET_CHUNK_FRAMES * BYTES_PER_FRAME
-        val bufferSize = minBuf.coerceAtLeast(chunkBytes * 2)
+        // Generous kernel buffer (~170ms+) prevents rhythmic underruns during heavy gameplay.
+        val bufferSize = maxOf(minBuf * 2, chunkBytes * 8)
 
         return try {
             val config = AudioPlaybackCaptureConfiguration.Builder(projection)
@@ -109,35 +106,45 @@ class GameAudioCapture(private val listener: DualAudioTrackListener) {
 
             audioRecord = recorder
             recorder.startRecording()
+            running.set(true)
             status = GameAudioStatus.ACTIVE
-            Log.i(TAG, "[INFO] Game audio capture started (${GAME_SAMPLE_RATE}Hz, ${GAME_CHANNELS}ch, bufSize=$bufferSize)")
+            Log.i(TAG, "[INFO] Game audio capture started (${GAME_SAMPLE_RATE}Hz, ${GAME_CHANNELS}ch, bufSize=$bufferSize, chunk=$TARGET_CHUNK_FRAMES)")
 
-            captureJob = scope.launch {
+            val thread = Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 val readBuf = ByteArray(chunkBytes)
                 var totalFrames = 0L
-                while (isActive) {
+                while (running.get()) {
                     val read = try {
-                        audioRecord?.read(readBuf, 0, readBuf.size) ?: break
+                        val rec = audioRecord ?: break
+                        rec.read(readBuf, 0, readBuf.size, AudioRecord.READ_BLOCKING)
                     } catch (e: Exception) {
-                        Log.w(TAG, "[WARN] Game AudioRecord read error: ${e.message}")
+                        if (running.get()) Log.w(TAG, "[WARN] Game AudioRecord read error: ${e.message}")
                         break
                     }
                     if (read > 0) {
-                        val ptsUs = (totalFrames * 1_000_000L) / GAME_SAMPLE_RATE
-                        totalFrames += (read / BYTES_PER_FRAME)
-                        listener.onTrackPcmFrame(
-                            trackId = AudioTrackId.GAME,
-                            pcmData = readBuf.copyOf(read),
-                            sampleRate = GAME_SAMPLE_RATE,
-                            channels = GAME_CHANNELS,
-                            ptsUs = ptsUs
-                        )
+                        val aligned = read - (read % BYTES_PER_FRAME)
+                        if (aligned > 0) {
+                            val ptsUs = (totalFrames * 1_000_000L) / GAME_SAMPLE_RATE
+                            totalFrames += (aligned / BYTES_PER_FRAME)
+                            listener.onTrackPcmFrame(
+                                trackId = AudioTrackId.GAME,
+                                pcmData = readBuf.copyOf(aligned),
+                                sampleRate = GAME_SAMPLE_RATE,
+                                channels = GAME_CHANNELS,
+                                ptsUs = ptsUs
+                            )
+                        }
                     } else if (read == AudioRecord.ERROR_INVALID_OPERATION || read == AudioRecord.ERROR_DEAD_OBJECT) {
                         Log.w(TAG, "[WARN] Game AudioRecord stopped with code $read")
                         break
                     }
                 }
+            }, "livora-game-audio").apply {
+                isDaemon = true
+                start()
             }
+            captureThread = thread
             status
         } catch (e: Exception) {
             Log.e(TAG, "[FAIL] Failed to start game audio capture: ${e.message}", e)
@@ -148,9 +155,10 @@ class GameAudioCapture(private val listener: DualAudioTrackListener) {
     }
 
     fun stop() {
-        captureJob?.cancel()
-        captureJob = null
+        running.set(false)
         runCatching { audioRecord?.stop() }
+        runCatching { captureThread?.join(300) }
+        captureThread = null
         runCatching { audioRecord?.release() }
         audioRecord = null
         if (status == GameAudioStatus.ACTIVE) {

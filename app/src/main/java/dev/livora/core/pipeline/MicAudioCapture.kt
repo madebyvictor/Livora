@@ -7,25 +7,22 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Process
 import android.util.Log
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "[LivoraMicAudio]"
 private const val MIC_SAMPLE_RATE = 48_000
 private const val MIC_ENCODING = AudioFormat.ENCODING_PCM_16BIT
-private const val TARGET_CHUNK_FRAMES = 480 // 10ms @ 48kHz
+private const val TARGET_CHUNK_FRAMES = 1024 // 21.33ms @ 48kHz (exact 1:1 match to 1 AAC-LC frame)
 
 /**
  * Captures microphone audio as an independent 48 kHz PCM-16LE track.
  *
- * Attempts stereo first and falls back to mono when hardware only supports mono mic,
- * reporting the real [channelCount] via [DualAudioTrackListener].
+ * Runs on a dedicated `THREAD_PRIORITY_AUDIO` (-16) thread with a generous kernel buffer
+ * so games never starve the mic capture loop. Attempts stereo first and falls back to mono
+ * when hardware only supports a mono mic.
  */
 class MicAudioCapture(
     private val context: Context,
@@ -33,8 +30,8 @@ class MicAudioCapture(
 ) {
 
     private var audioRecord: AudioRecord? = null
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var captureJob: Job? = null
+    private var captureThread: Thread? = null
+    private val running = AtomicBoolean(false)
 
     val sampleRate: Int get() = MIC_SAMPLE_RATE
     var channelCount: Int = 1
@@ -70,7 +67,7 @@ class MicAudioCapture(
             val minBuf = AudioRecord.getMinBufferSize(MIC_SAMPLE_RATE, channelMask, MIC_ENCODING)
             if (minBuf <= 0) continue
             val chunkBytes = TARGET_CHUNK_FRAMES * chCount * 2
-            val bufSize = minBuf.coerceAtLeast(chunkBytes * 2)
+            val bufSize = maxOf(minBuf * 2, chunkBytes * 8)
             for (source in sources) {
                 val candidate = try {
                     // Use MIC/CAMCORDER instead of VOICE_COMMUNICATION so Android never forces
@@ -116,42 +113,53 @@ class MicAudioCapture(
             listener.onTrackError(AudioTrackId.MIC, e)
             return false
         }
+        running.set(true)
         Log.i(TAG, "[INFO] Mic capture started (${MIC_SAMPLE_RATE}Hz, ${chosenChannels}ch, chunkBytes=$chosenChunkBytes)")
 
-        captureJob = scope.launch {
+        val thread = Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             val bytesPerFrame = chosenChannels * 2
             val readBuf = ByteArray(chosenChunkBytes)
             var totalFrames = 0L
-            while (isActive) {
+            while (running.get()) {
                 val read = try {
-                    audioRecord?.read(readBuf, 0, readBuf.size) ?: break
+                    val rec = audioRecord ?: break
+                    rec.read(readBuf, 0, readBuf.size, AudioRecord.READ_BLOCKING)
                 } catch (e: Exception) {
-                    Log.w(TAG, "[WARN] Mic AudioRecord read error: ${e.message}")
+                    if (running.get()) Log.w(TAG, "[WARN] Mic AudioRecord read error: ${e.message}")
                     break
                 }
                 if (read > 0) {
-                    val ptsUs = (totalFrames * 1_000_000L) / MIC_SAMPLE_RATE
-                    totalFrames += (read / bytesPerFrame)
-                    listener.onTrackPcmFrame(
-                        trackId = AudioTrackId.MIC,
-                        pcmData = readBuf.copyOf(read),
-                        sampleRate = MIC_SAMPLE_RATE,
-                        channels = chosenChannels,
-                        ptsUs = ptsUs
-                    )
+                    val aligned = read - (read % bytesPerFrame)
+                    if (aligned > 0) {
+                        val ptsUs = (totalFrames * 1_000_000L) / MIC_SAMPLE_RATE
+                        totalFrames += (aligned / bytesPerFrame)
+                        listener.onTrackPcmFrame(
+                            trackId = AudioTrackId.MIC,
+                            pcmData = readBuf.copyOf(aligned),
+                            sampleRate = MIC_SAMPLE_RATE,
+                            channels = chosenChannels,
+                            ptsUs = ptsUs
+                        )
+                    }
                 } else if (read == AudioRecord.ERROR_INVALID_OPERATION || read == AudioRecord.ERROR_DEAD_OBJECT) {
                     Log.w(TAG, "[WARN] Mic AudioRecord stopped with code $read")
                     break
                 }
             }
+        }, "livora-mic-audio").apply {
+            isDaemon = true
+            start()
         }
+        captureThread = thread
         return true
     }
 
     fun stop() {
-        captureJob?.cancel()
-        captureJob = null
+        running.set(false)
         runCatching { audioRecord?.stop() }
+        runCatching { captureThread?.join(300) }
+        captureThread = null
         runCatching { audioRecord?.release() }
         audioRecord = null
         Log.i(TAG, "[INFO] Mic capture stopped")

@@ -18,7 +18,8 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **OLED Obsidian UI & Guide** | Implemented | Pure `#000000` monochrome redesign across Android & Windows, zero dots/pulsing animations/colored stamps/emojis, "The Bridge" emblem (Android adaptive icon + Windows titlebar/taskbar icon), hairline segmented controls & toggles, built-in offline **User Guide** (`F1` on PC, `Guide` on phone) |
 | **Direct RTMP Platform Setup** | Done (YouTube verified live) | Real **YouTube**, **Kick**, **Twitch**, and **Custom RTMP/RTMPS** picker, encrypted per-platform keys, redacted logs, zero-based A/V PTS rebasing, fixed 16:9 canvas, H.264 CBR lock, platform bitrate caps |
 | **Floating Gaming Overlay (Phases 1–3)** | Done (device verified) | Round movable Livora button, tap-outside dismiss, `Mic`/`Game Audio`/`Clip`/`Pause` (`STREAM PAUSED` OLED slate)/`Stats`, native login-free **YouTube InnerTube Chat** + desktop-UA Kick/Twitch chat, live gain & bitrate `More` drawer, saved Profiles, Share-to-Livora, Quick Settings tile |
-| **Action-First Studio Home Screen** | Implemented | Replaced raw diagnostic Home table with OLED Obsidian Studio Launcher: Hero Launch Card, 2x2 real-icon **Destinations** (`YouTube`, `Kick`, `Twitch`, `PC Capture`), Saved Profiles, live **Readiness** checklist (`Overlay`, `Microphone`, `Live Chat`, `MediaStore` clip count), and collapsible **Device** hardware details |
+| **Action-First Studio Home Screen** | Done (device verified) | Zero-duplicate OLED Obsidian **Go Live** launcher, single-row real-icon **Destinations** (`YouTube`, `Kick`, `Twitch`, `PC Capture`), Saved Profiles, live **System** checklist, and collapsible **Device** hardware details |
+| **Broadcast Audio Smoothness Fix** | Implemented | Eliminated rhythmic audio cutting ("railway track" stutter): sample-accurate AAC/video PTS rebasing (zero coroutine jitter), zero-alloc `ShortArray` ring-buffer `AudioMixer` with 40 ms pre-buffer + smooth underrun decay, dedicated `THREAD_PRIORITY_AUDIO` capture threads, 1024-frame AAC-aligned buffers, 192 kbps stereo AAC-LC, and `micCaptureActive` guard |
 
 ## Project Structure
 
@@ -99,6 +100,7 @@ Requires JDK 17 + Android SDK 35.
 - [Chapter 11 — Direct RTMP/RTMPS Streaming: YouTube, Kick, Twitch & Custom Setup](docs/chapter-11-direct-rtmp-youtube-kick.md)
 - [Chapter 12 — Floating Gaming Overlay (Phases 1–3): Controls, Live Chat & Instant Setup](docs/chapter-12-gaming-overlay.md)
 - [Chapter 13 — Action-First OLED Studio Home Screen](docs/chapter-13-flagship-home-screen.md)
+- [Chapter 14 — Broadcast Audio Smoothness Fix (Eliminating Rhythmic Cutting)](docs/chapter-14-audio-smoothness-fix.md)
 - [Chapter 04 — AAC Audio Pipeline & Multistreaming Engine](docs/chapter-04-audio-and-multistreaming.md)
 - [Chapter 05 — Livora 2.0 M1: Dual-Track Audio, LVR1 Transport, and Rust Windows Receiver](docs/chapter-05-livora-2-dual-audio-and-lan-transport.md)
 - [Chapter 06 — Livora 2.0 M2, M3 & M4: Camera2, Spout2, Record/Replay, Multistream & Win11 Virtual Camera](docs/chapter-06-livora-2-m2-m3-m4.md)
