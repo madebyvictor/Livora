@@ -4,11 +4,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 
-private val DarkColors = darkColorScheme(
-    primary          = AccentBlue,
-    onPrimary        = TextPrimary,
-    primaryContainer = AccentBlueDark,
-    secondary        = AccentBlueLight,
+private val ObsidianColors = darkColorScheme(
+    primary          = TextPrimary,
+    onPrimary        = BackgroundDeep,
+    primaryContainer = BackgroundElevated,
+    onPrimaryContainer = TextPrimary,
+    secondary        = TextSecondary,
     onSecondary      = BackgroundDeep,
     background       = BackgroundDeep,
     onBackground     = TextPrimary,
@@ -17,14 +18,14 @@ private val DarkColors = darkColorScheme(
     surfaceVariant   = BackgroundElevated,
     onSurfaceVariant = TextSecondary,
     outline          = SurfaceStroke,
-    error            = LiveRed,
-    onError          = TextPrimary,
+    error            = TextPrimary,
+    onError          = BackgroundDeep,
 )
 
 @Composable
 fun LivoraTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = DarkColors,
+        colorScheme = ObsidianColors,
         typography = LivoraTypography,
         content = content
     )

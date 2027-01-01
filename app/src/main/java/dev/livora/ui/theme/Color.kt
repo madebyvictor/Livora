@@ -2,29 +2,29 @@ package dev.livora.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// --- Brand palette ---
-// Dark, premium. Inspired by broadcast studio UI: deep blacks, electric accents.
+// --- Pure OLED Obsidian Monochrome Palette ---
+// True #000000 black background, alabaster marble foreground, hairline divisions.
+// Zero neon accents, zero colorful stamps, zero indicator dots.
 
-val BackgroundDeep   = Color(0xFF080C12)
-val BackgroundCard   = Color(0xFF10161F)
-val BackgroundElevated = Color(0xFF18202C)
-val SurfaceStroke    = Color(0xFF222D3D)
+val BackgroundDeep     = Color(0xFF000000) // Obsidian (OLED true black)
+val BackgroundCard     = Color(0xFF0A0A0A) // Onyx
+val BackgroundElevated = Color(0xFF141414) // Basalt
+val SurfaceStroke      = Color(0xFF242424) // Hairline divider
+val SurfaceStrokeStrong = Color(0xFF3E3E3E) // Secondary button / active outline
 
-// Primary accent - electric blue
-val AccentBlue       = Color(0xFF2B7FFF)
-val AccentBlueLight  = Color(0xFF5C9FFF)
-val AccentBlueDark   = Color(0xFF1557CC)
+// Monochrome Marble hierarchy
+val AccentBlue         = Color(0xFFF5F3EE) // Mapped to Marble for active state compatibility
+val AccentBlueLight    = Color(0xFFE8E4DC)
+val AccentBlueDark     = Color(0xFF1A1A1A)
 
-// Live indicator - red, used sparingly
-val LiveRed          = Color(0xFFE5303E)
-val LiveRedDim       = Color(0xFF8C1C25)
+val LiveRed            = Color(0xFFF5F3EE) // Monochrome -- no loud colored stamps
+val LiveRedDim         = Color(0xFF2A2A2A)
 
-// Status colors
-val StatusGreen      = Color(0xFF1DB954)
-val StatusOrange     = Color(0xFFFF8C00)
-val StatusRed        = Color(0xFFE5303E)
+val StatusGreen        = Color(0xFFF5F3EE)
+val StatusOrange       = Color(0xFFC8C4BC)
+val StatusRed          = Color(0xFFF5F3EE)
 
-// Text
-val TextPrimary      = Color(0xFFF0F4FA)
-val TextSecondary    = Color(0xFF8A97AA)
-val TextDisabled     = Color(0xFF404D5E)
+// Text hierarchy
+val TextPrimary        = Color(0xFFF5F3EE) // Marble white
+val TextSecondary      = Color(0xFF8F8B84) // Stone gray
+val TextDisabled       = Color(0xFF4D4A45) // Ash gray

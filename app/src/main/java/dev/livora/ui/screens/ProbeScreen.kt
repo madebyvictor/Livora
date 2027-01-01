@@ -1,95 +1,77 @@
 package dev.livora.ui.screens
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import dev.livora.ui.theme.AccentBlue
-import dev.livora.ui.theme.StatusRed
+import androidx.compose.ui.unit.sp
+import dev.livora.ui.components.LivoraEmblem
+import dev.livora.ui.theme.BackgroundDeep
+import dev.livora.ui.theme.SurfaceStroke
+import dev.livora.ui.theme.TextPrimary
 import dev.livora.ui.theme.TextSecondary
 
-/**
- * Shown while Phase 0 capability probe is running, or if the probe failed.
- *
- * Intentionally minimal — users see this for 2-3 seconds max on first launch.
- * No marketing copy, no animations that distract from the fact this is work happening.
- */
 @Composable
 fun ProbeScreen(error: String? = null) {
-    val infiniteTransition = rememberInfiniteTransition(label = "probe_pulse")
-    val alpha by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.4f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "text_alpha"
-    )
-
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .background(BackgroundDeep)
             .padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
+        LivoraEmblem(size = 56.dp, tint = TextPrimary)
+        Spacer(modifier = Modifier.height(20.dp))
+        Text(
+            text = "LIVORA",
+            style = MaterialTheme.typography.headlineMedium.copy(
+                color = TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 4.sp,
+                fontSize = 20.sp
+            )
+        )
+        Spacer(modifier = Modifier.height(24.dp))
         if (error == null) {
-            CircularProgressIndicator(
-                color = AccentBlue,
-                strokeWidth = 2.dp,
-                modifier = Modifier.size(40.dp)
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .width(120.dp)
+                    .height(2.dp),
+                color = TextPrimary,
+                trackColor = SurfaceStroke
             )
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(14.dp))
             Text(
-                text = "Livora",
-                style = MaterialTheme.typography.headlineMedium
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = "Analyzing your device...",
-                style = MaterialTheme.typography.bodyMedium,
-                color = TextSecondary,
-                modifier = Modifier.alpha(alpha)
+                text = "Checking hardware encoder",
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    color = TextSecondary,
+                    fontSize = 13.sp
+                )
             )
         } else {
-            Icon(
-                imageVector = Icons.Outlined.ErrorOutline,
-                contentDescription = null,
-                tint = StatusRed,
-                modifier = Modifier.size(40.dp)
-            )
-            Spacer(modifier = Modifier.height(16.dp))
             Text(
-                text = "Device compatibility check failed",
-                style = MaterialTheme.typography.titleMedium
+                text = "Hardware check failed",
+                style = MaterialTheme.typography.titleMedium.copy(color = TextPrimary)
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = error,
-                style = MaterialTheme.typography.bodyMedium,
-                color = TextSecondary
+                style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary),
+                textAlign = TextAlign.Center
             )
         }
     }

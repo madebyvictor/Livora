@@ -72,6 +72,7 @@ struct LivoraDesktopApp {
     auto_usb_enabled: bool,
     show_controls: bool,
     show_hud: bool,
+    show_guide: bool,
     is_fullscreen: bool,
     rotation_steps: u32,
     spout_enabled: bool,
@@ -100,9 +101,40 @@ impl LivoraDesktopApp {
         nv12_renderer::init_gpu_state(cc);
 
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(13, 15, 20);
-        visuals.window_fill = egui::Color32::from_rgb(18, 21, 28);
-        visuals.extreme_bg_color = egui::Color32::from_rgb(9, 10, 14);
+        let obsidian = egui::Color32::from_rgb(0, 0, 0);
+        let onyx = egui::Color32::from_rgb(10, 10, 10);
+        let basalt = egui::Color32::from_rgb(20, 20, 20);
+        let hairline = egui::Color32::from_rgb(36, 36, 36);
+        let strong_line = egui::Color32::from_rgb(66, 66, 66);
+        let marble = egui::Color32::from_rgb(245, 243, 238);
+        let stone = egui::Color32::from_rgb(143, 139, 132);
+
+        visuals.override_text_color = Some(marble);
+        visuals.panel_fill = onyx;
+        visuals.window_fill = onyx;
+        visuals.faint_bg_color = basalt;
+        visuals.extreme_bg_color = obsidian;
+        visuals.window_stroke = egui::Stroke::new(1.0_f32, hairline);
+        visuals.selection.bg_fill = marble;
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, obsidian);
+        visuals.widgets.noninteractive.bg_fill = onyx;
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, hairline);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, stone);
+        visuals.widgets.inactive.bg_fill = basalt;
+        visuals.widgets.inactive.weak_bg_fill = basalt;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, hairline);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, marble);
+        visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(32, 32, 32);
+        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(32, 32, 32);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, strong_line);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, marble);
+        visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+        visuals.widgets.active.bg_fill = marble;
+        visuals.widgets.active.weak_bg_fill = marble;
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, marble);
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, obsidian);
+        visuals.widgets.active.rounding = egui::Rounding::same(6.0);
         cc.egui_ctx.set_visuals(visuals);
 
         let mut engine = ReceiverEngine::new();
@@ -124,6 +156,7 @@ impl LivoraDesktopApp {
             auto_usb_enabled: true,
             show_controls: false, // Clean Capture Card view by default
             show_hud: false,
+            show_guide: false,
             is_fullscreen: false,
             rotation_steps: 0,
             spout_enabled: false,
@@ -194,6 +227,9 @@ impl eframe::App for LivoraDesktopApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.wants_keyboard_input() {
             self.show_controls = !self.show_controls;
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            self.show_guide = !self.show_guide;
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             self.is_fullscreen = !self.is_fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
@@ -219,36 +255,34 @@ impl eframe::App for LivoraDesktopApp {
             .exact_width(292.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.heading(
-                        egui::RichText::new("LIVORA 2.0")
-                            .color(egui::Color32::from_rgb(235, 240, 250))
-                            .strong(),
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("LIVORA")
+                            .size(16.0)
+                            .strong()
+                            .color(egui::Color32::from_rgb(245, 243, 238)),
                     );
                     ui.label(
-                        egui::RichText::new("Windows Receiver (Zero Capture Card)")
+                        egui::RichText::new("USB Capture Card & Streaming")
                             .small()
-                            .color(egui::Color32::from_rgb(138, 148, 168)),
+                            .color(egui::Color32::from_rgb(143, 139, 132)),
                     );
+                    ui.add_space(4.0);
                     ui.separator();
 
-                    // ---- Connection (M1) ----
-                    let (state_label, state_color) = match &snap.state {
-                        ConnectionState::Stopped => ("STOPPED".to_string(), egui::Color32::GRAY),
-                        ConnectionState::Listening(a) => {
-                            (format!("LISTENING {a}"), egui::Color32::from_rgb(245, 178, 66))
-                        }
-                        ConnectionState::Connected(p) => {
-                            (format!("CONNECTED {p}"), egui::Color32::from_rgb(76, 175, 245))
-                        }
-                        ConnectionState::Streaming => {
-                            ("LIVE STREAM".to_string(), egui::Color32::from_rgb(72, 212, 130))
-                        }
-                        ConnectionState::Error(e) => {
-                            (format!("ERROR: {e}"), egui::Color32::from_rgb(240, 82, 82))
-                        }
+                    // Connection
+                    let state_label = match &snap.state {
+                        ConnectionState::Stopped => "Stopped".to_string(),
+                        ConnectionState::Listening(a) => format!("Listening  {a}"),
+                        ConnectionState::Connected(p) => format!("Connected  {p}"),
+                        ConnectionState::Streaming => "Live".to_string(),
+                        ConnectionState::Error(e) => format!("Error: {e}"),
                     };
-                    ui.label(egui::RichText::new(state_label).color(state_color).strong());
+                    ui.label(
+                        egui::RichText::new(state_label)
+                            .color(egui::Color32::from_rgb(245, 243, 238))
+                            .strong(),
+                    );
 
                     ui.horizontal(|ui| {
                         ui.label("Port:");
@@ -314,8 +348,12 @@ impl eframe::App for LivoraDesktopApp {
 
                     ui.separator();
 
-                    // ---- Audio Mixer + Real Peak Meters (M1/M2) ----
-                    ui.label(egui::RichText::new("AUDIO MIXER").small().strong());
+                    // Audio Mixer + Real Peak Meters
+                    ui.label(
+                        egui::RichText::new("AUDIO")
+                            .small()
+                            .color(egui::Color32::from_rgb(143, 139, 132)),
+                    );
                     if !snap.audio_status.is_empty() {
                         ui.label(egui::RichText::new(&snap.audio_status).small());
                     }
@@ -333,8 +371,8 @@ impl eframe::App for LivoraDesktopApp {
                     }
                     ui.add(
                         egui::ProgressBar::new(snap.audio_game_peak)
-                            .desired_height(6.0)
-                            .fill(egui::Color32::from_rgb(72, 212, 130)),
+                            .desired_height(4.0)
+                            .fill(egui::Color32::from_rgb(245, 243, 238)),
                     );
 
                     let mut mic_gain = audio.gain(AudioTrack::Mic);
@@ -350,8 +388,8 @@ impl eframe::App for LivoraDesktopApp {
                     }
                     ui.add(
                         egui::ProgressBar::new(snap.audio_mic_peak)
-                            .desired_height(6.0)
-                            .fill(egui::Color32::from_rgb(76, 175, 245)),
+                            .desired_height(4.0)
+                            .fill(egui::Color32::from_rgb(200, 196, 188)),
                     );
 
                     let out_dev = audio.output_device_name();
@@ -359,21 +397,21 @@ impl eframe::App for LivoraDesktopApp {
                         if audio.is_call_mode_output() {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "[WARN] Call/mono mode: {out_dev} ({}Hz {}ch) -- switch Output to Headphones Stereo & disable BT mic",
+                                    "Call/mono mode: {out_dev} ({} Hz {} ch) -- switch Output to Headphones Stereo and disable BT mic",
                                     audio.output_sample_rate(),
                                     audio.output_channels()
                                 ))
-                                .color(egui::Color32::from_rgb(245, 178, 66))
+                                .color(egui::Color32::from_rgb(245, 243, 238))
                                 .small(),
                             );
                         } else {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Out: {out_dev} ({}Hz {}ch)",
+                                    "Output: {out_dev} ({} Hz {} ch)",
                                     audio.output_sample_rate(),
                                     audio.output_channels()
                                 ))
-                                .color(egui::Color32::from_rgb(138, 148, 168))
+                                .color(egui::Color32::from_rgb(143, 139, 132))
                                 .small(),
                             );
                         }
@@ -381,8 +419,8 @@ impl eframe::App for LivoraDesktopApp {
 
                     ui.separator();
 
-                    // ---- Spout2 & Camera2 Controls (M2) ----
-                    ui.collapsing("OBS Spout2 Bridge (M2)", |ui| {
+                    // Spout2 & Camera Controls
+                    ui.collapsing("OBS Spout2 Bridge", |ui| {
                         if ui.checkbox(&mut self.spout_enabled, "Publish 'Livora 2.0'").changed() {
                             self.engine.set_spout_enabled(self.spout_enabled);
                         }
@@ -395,7 +433,7 @@ impl eframe::App for LivoraDesktopApp {
                         );
                     });
 
-                    ui.collapsing("Camera2 Controls (M2)", |ui| {
+                    ui.collapsing("Camera Controls", |ui| {
                         let max_zoom = snap.camera_caps.as_ref().map(|c| c.max_zoom).unwrap_or(4.0).max(1.0);
                         let ev_min = snap.camera_caps.as_ref().map(|c| c.ev_min).unwrap_or(-6);
                         let ev_max = snap.camera_caps.as_ref().map(|c| c.ev_max).unwrap_or(6);
@@ -447,11 +485,11 @@ impl eframe::App for LivoraDesktopApp {
                     ui.separator();
 
                     // ---- Record / 60s Instant Replay / Multistream (M3) ----
-                    ui.collapsing("Record & Replay (M3)", |ui| {
+                    ui.collapsing("Record & Replay", |ui| {
                         let rec_label = if snap.is_recording {
                             "Stop Recording"
                         } else {
-                            "Record MP4 (0% CPU)"
+                            "Record MP4"
                         };
                         if ui.button(rec_label).clicked() {
                             self.engine.toggle_recording();
@@ -475,7 +513,7 @@ impl eframe::App for LivoraDesktopApp {
                         }
                     });
 
-                    ui.collapsing("Multistream Fan-Out (M3)", |ui| {
+                    ui.collapsing("Multistream", |ui| {
                         ui.text_edit_singleline(&mut self.new_target_name)
                             .on_hover_text("Target name (e.g. YouTube)");
                         ui.label(egui::RichText::new("RTMP/RTMPS/SRT URL:").small());
@@ -538,7 +576,7 @@ impl eframe::App for LivoraDesktopApp {
                     ui.separator();
 
                     // ---- Win11 Virtual Camera (M4) ----
-                    ui.collapsing("Win11 Virtual Camera (M4)", |ui| {
+                    ui.collapsing("Virtual Camera", |ui| {
                         ui.label(
                             egui::RichText::new(format!(
                                 "OS Build: {} (Win11: {})",
@@ -588,8 +626,8 @@ impl eframe::App for LivoraDesktopApp {
                     }
                     if !snap.ffmpeg_ready {
                         ui.label(
-                            egui::RichText::new("[WARN] ffmpeg not found on PATH")
-                                .color(egui::Color32::from_rgb(240, 82, 82))
+                            egui::RichText::new("ffmpeg not found on PATH")
+                                .color(egui::Color32::from_rgb(143, 139, 132))
                                 .small(),
                         );
                     }
@@ -631,56 +669,46 @@ impl eframe::App for LivoraDesktopApp {
                     ui.painter()
                         .add(nv12_renderer::make_paint_callback(target_rect, upload));
                 } else {
-                    let (headline, detail, accent) = match &snap.usb_state {
+                    let (headline, detail) = match &snap.usb_state {
                         UsbDeviceState::WaitingForPhone => (
-                            "Plug in your phone".to_string(),
-                            "Connect via USB data cable (USB-C to C or rear USB-A 3.x). Livora will detect and connect automatically.".to_string(),
-                            egui::Color32::from_rgb(130, 148, 178),
+                            "Connect your phone".to_string(),
+                            "Plug in via USB-C to C or rear USB 3.x data cable. Livora detects and tunnels automatically.".to_string(),
                         ),
                         UsbDeviceState::Unauthorized { serial } => (
                             "Allow USB debugging".to_string(),
-                            format!("Device {serial} detected. Tap 'Always allow' -> 'OK' on your phone screen."),
-                            egui::Color32::from_rgb(245, 178, 66),
+                            format!("Device {serial} detected. Tap Always allow and OK on your phone."),
                         ),
                         UsbDeviceState::Offline { serial } => (
                             "Phone offline".to_string(),
                             format!("Device {serial} reported offline. Unplug and replug the USB cable."),
-                            egui::Color32::from_rgb(245, 178, 66),
                         ),
                         UsbDeviceState::InstallingApk { serial } => (
-                            "Installing Livora...".to_string(),
-                            format!("Installing bundled Livora APK onto {serial}."),
-                            egui::Color32::from_rgb(76, 175, 245),
+                            "Installing Livora".to_string(),
+                            format!("Installing bundled APK onto {serial}."),
                         ),
                         UsbDeviceState::Tunneling { serial } => (
-                            "Setting up USB tunnel...".to_string(),
-                            format!("Creating low-latency adb tunnel on {serial} (port {}).", self.engine.port()),
-                            egui::Color32::from_rgb(76, 175, 245),
+                            "Setting up USB link".to_string(),
+                            format!("Creating tunnel on {serial} (port {}).", self.engine.port()),
                         ),
                         UsbDeviceState::LaunchingApp { serial } => (
-                            "Opening Livora on phone...".to_string(),
-                            format!("Launching USB Capture Card mode on {serial}."),
-                            egui::Color32::from_rgb(72, 212, 130),
+                            "Opening Livora on phone".to_string(),
+                            format!("Launching capture mode on {serial}."),
                         ),
                         UsbDeviceState::Ready { serial, package } => (
-                            "Waiting for capture start".to_string(),
-                            format!("USB tunnel ready on {serial} ({package}). Tap 'Start now' on your phone."),
-                            egui::Color32::from_rgb(72, 212, 130),
+                            "Ready for capture".to_string(),
+                            format!("USB link ready on {serial} ({package}). Tap Start now on your phone."),
                         ),
                         UsbDeviceState::AdbMissing => (
-                            "USB helper (adb) missing".to_string(),
-                            "Place adb.exe beside livora-desktop.exe or install Android platform-tools. You can also connect via Wi-Fi LAN in Controls.".to_string(),
-                            egui::Color32::from_rgb(240, 120, 82),
+                            "USB helper missing".to_string(),
+                            "Place adb.exe beside livora-desktop.exe or install Android platform-tools.".to_string(),
                         ),
                         UsbDeviceState::Disabled => (
                             "Waiting for stream".to_string(),
-                            "Auto-USB is disabled. Open Controls to enable USB plug-and-play or connect via Wi-Fi LAN.".to_string(),
-                            egui::Color32::from_rgb(130, 140, 158),
+                            "Auto-USB is disabled. Open Menu (Tab) to enable USB or connect via Wi-Fi.".to_string(),
                         ),
                         UsbDeviceState::Error { message } => (
                             "USB setup issue".to_string(),
                             message.clone(),
-                            egui::Color32::from_rgb(240, 82, 82),
                         ),
                     };
 
@@ -689,38 +717,38 @@ impl eframe::App for LivoraDesktopApp {
                         .fixed_pos(card_pos)
                         .show(ctx, |ui| {
                             egui::Frame::none()
-                                .fill(egui::Color32::from_rgba_unmultiplied(15, 18, 24, 235))
-                                .stroke(egui::Stroke::new(1.0_f32, accent))
-                                .rounding(12.0)
-                                .inner_margin(24.0)
+                                .fill(egui::Color32::from_rgb(10, 10, 10))
+                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(36, 36, 36)))
+                                .rounding(8.0)
+                                .inner_margin(28.0)
                                 .show(ui, |ui| {
-                                    ui.set_width(412.0);
+                                    ui.set_width(404.0);
                                     ui.vertical_centered(|ui| {
                                         ui.label(
-                                            egui::RichText::new("LIVORA 2.0 CAPTURE CARD")
+                                            egui::RichText::new("LIVORA")
                                                 .small()
-                                                .color(egui::Color32::from_rgb(120, 135, 160)),
+                                                .color(egui::Color32::from_rgb(143, 139, 132)),
                                         );
-                                        ui.add_space(6.0);
+                                        ui.add_space(10.0);
                                         ui.label(
                                             egui::RichText::new(headline)
-                                                .size(22.0)
+                                                .size(21.0)
                                                 .strong()
-                                                .color(egui::Color32::from_rgb(238, 242, 250)),
+                                                .color(egui::Color32::from_rgb(245, 243, 238)),
                                         );
                                         ui.add_space(8.0);
                                         ui.label(
                                             egui::RichText::new(detail)
-                                                .color(egui::Color32::from_rgb(172, 182, 200)),
+                                                .color(egui::Color32::from_rgb(143, 139, 132)),
                                         );
                                         if !snap.ffmpeg_ready {
                                             ui.add_space(10.0);
                                             ui.label(
                                                 egui::RichText::new(
-                                                    "[WARN] ffmpeg not found on PATH -- install ffmpeg to decode video until native D3D11 decoder lands.",
+                                                    "ffmpeg not found on PATH -- install ffmpeg for video decoding.",
                                                 )
                                                 .small()
-                                                .color(egui::Color32::from_rgb(240, 120, 82)),
+                                                .color(egui::Color32::from_rgb(200, 196, 188)),
                                             );
                                         }
                                     });
@@ -728,39 +756,34 @@ impl eframe::App for LivoraDesktopApp {
                         });
                 }
 
-                // Minimal floating top-right quick bar (anchored so it never clips or overlaps)
+                // Minimal monochrome top-right bar
                 egui::Area::new(egui::Id::new("livora_quick_bar"))
                     .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
                     .show(ctx, |ui| {
                         egui::Frame::none()
-                            .fill(egui::Color32::from_rgba_unmultiplied(12, 15, 20, 200))
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                egui::Color32::from_rgba_unmultiplied(80, 96, 122, 110),
-                            ))
-                            .rounding(8.0)
-                            .inner_margin(6.0)
+                            .fill(egui::Color32::from_rgba_unmultiplied(10, 10, 10, 220))
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(36, 36, 36)))
+                            .rounding(6.0)
+                            .inner_margin(5.0)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    let ctrl_label = if self.show_controls {
-                                        "Hide Panel"
-                                    } else {
-                                        "Controls"
-                                    };
-                                    if ui.small_button(ctrl_label).clicked() {
+                                    if ui
+                                        .small_button(if self.show_controls { "Close Menu" } else { "Menu" })
+                                        .clicked()
+                                    {
                                         self.show_controls = !self.show_controls;
                                     }
                                     if ui
-                                        .small_button(if self.show_hud { "HUD ON" } else { "HUD" })
+                                        .small_button(if self.show_hud { "Hide Stats" } else { "Stats" })
                                         .clicked()
                                     {
                                         self.show_hud = !self.show_hud;
                                     }
-                                    if ui.small_button("Rotate (R)").clicked() {
+                                    if ui.small_button("Rotate").clicked() {
                                         self.rotation_steps = (self.rotation_steps + 1) % 4;
                                     }
                                     if ui
-                                        .small_button(if self.is_fullscreen { "Exit Full" } else { "Full (F11)" })
+                                        .small_button(if self.is_fullscreen { "Window" } else { "Full" })
                                         .clicked()
                                     {
                                         self.is_fullscreen = !self.is_fullscreen;
@@ -768,21 +791,91 @@ impl eframe::App for LivoraDesktopApp {
                                     }
                                     let g_muted = audio.is_muted(AudioTrack::Game);
                                     if ui
-                                        .small_button(if g_muted { "Game OFF" } else { "Game" })
+                                        .small_button(if g_muted { "Game Off" } else { "Game" })
                                         .clicked()
                                     {
                                         audio.set_muted(AudioTrack::Game, !g_muted);
                                     }
                                     let m_muted = audio.is_muted(AudioTrack::Mic);
                                     if ui
-                                        .small_button(if m_muted { "Mic OFF" } else { "Mic" })
+                                        .small_button(if m_muted { "Mic Off" } else { "Mic" })
                                         .clicked()
                                     {
                                         audio.set_muted(AudioTrack::Mic, !m_muted);
                                     }
+                                    if ui
+                                        .small_button(if self.show_guide { "Close Guide" } else { "Guide" })
+                                        .clicked()
+                                    {
+                                        self.show_guide = !self.show_guide;
+                                    }
                                 });
                             });
                     });
+
+                // Built-in offline User Guide modal
+                if self.show_guide {
+                    egui::Window::new("User Guide")
+                        .collapsible(false)
+                        .resizable(false)
+                        .fixed_size([480.0, 420.0])
+                        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                        .frame(
+                            egui::Frame::none()
+                                .fill(egui::Color32::from_rgb(10, 10, 10))
+                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(50, 50, 50)))
+                                .rounding(8.0)
+                                .inner_margin(20.0),
+                        )
+                        .show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                for (heading, body) in [
+                                    (
+                                        "USB PLUG-AND-PLAY",
+                                        "Enable USB Debugging on your phone and connect with a USB-C to C or rear USB 3.x data cable. Livora sets up the tunnel and launches capture automatically.",
+                                    ),
+                                    (
+                                        "SINGLE-APP PRIVACY",
+                                        "Choose 'A single app' in Android's share dialog so notifications and chats never appear on stream. Livora rotates portrait and landscape live.",
+                                    ),
+                                    (
+                                        "BLUETOOTH STEREO AUDIO FIX",
+                                        "If Bluetooth headphones sound like a muffled mono phone call, set Windows Sound Output to Headphones (Stereo) and Input to your laptop Microphone Array. Disable the Bluetooth Headset mic in mmsys.cpl -> Recording.",
+                                    ),
+                                    (
+                                        "OBS & YOUTUBE LIVE",
+                                        "Use OBS Window Capture on the Livora window (or enable Spout2 in Menu). For direct streaming to YouTube, Twitch, Kick, or SRT, add targets under Multistream.",
+                                    ),
+                                    (
+                                        "PERFORMANCE & HEAT",
+                                        "Select HEVC on your phone for sharper video at lower bitrate and cooler temperatures. Use 30 to 45 Mbps for USB gameplay, or up to 100 Mbps on flagship devices.",
+                                    ),
+                                    (
+                                        "KEYBOARD SHORTCUTS",
+                                        "Tab: Menu   |   H: Stats   |   F11: Fullscreen\nR: Rotate 90 deg   |   F1: Guide   |   Ctrl+Shift+F9: Save 60s Clip",
+                                    ),
+                                ] {
+                                    ui.label(
+                                        egui::RichText::new(heading)
+                                            .small()
+                                            .color(egui::Color32::from_rgb(143, 139, 132)),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(body)
+                                            .color(egui::Color32::from_rgb(245, 243, 238)),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+                                }
+                            });
+                            ui.add_space(8.0);
+                            if ui.button("Close").clicked() {
+                                self.show_guide = false;
+                            }
+                        });
+                }
 
                 if self.show_hud {
                     let hud_pos = avail.left_top() + egui::vec2(12.0, 12.0);
@@ -860,6 +953,67 @@ impl eframe::App for LivoraDesktopApp {
     }
 }
 
+fn build_livora_icon() -> egui::IconData {
+    // Procedural 64x64 monochrome Greek Lambda-Aperture icon on OLED obsidian.
+    const S: usize = 64;
+    let mut rgba = vec![0u8; S * S * 4];
+    let set_px = |buf: &mut [u8], x: usize, y: usize, r: u8, g: u8, b: u8| {
+        if x < S && y < S {
+            let i = (y * S + x) * 4;
+            buf[i] = r;
+            buf[i + 1] = g;
+            buf[i + 2] = b;
+            buf[i + 3] = 255;
+        }
+    };
+    let in_octagon = |xf: f32, yf: f32, pad: f32, cut: f32| -> bool {
+        let lo = pad;
+        let hi = (S as f32 - 1.0) - pad;
+        if xf < lo || xf > hi || yf < lo || yf > hi {
+            return false;
+        }
+        let d1 = (xf - lo) + (yf - lo);
+        let d2 = (hi - xf) + (yf - lo);
+        let d3 = (xf - lo) + (hi - yf);
+        let d4 = (hi - xf) + (hi - yf);
+        d1 >= cut && d2 >= cut && d3 >= cut && d4 >= cut
+    };
+    for y in 0..S {
+        for x in 0..S {
+            let xf = x as f32;
+            let yf = y as f32;
+            // Solid obsidian background
+            set_px(&mut rgba, x, y, 0, 0, 0);
+            // Octagonal hairline aperture frame
+            let outer = in_octagon(xf, yf, 4.0, 11.0);
+            let inner = in_octagon(xf, yf, 7.0, 10.0);
+            if outer && !inner {
+                set_px(&mut rgba, x, y, 245, 243, 238);
+                continue;
+            }
+            // Greek Lambda geometry
+            let top = 16.0;
+            let bot = 48.0;
+            if yf >= top && yf <= bot {
+                let t = (yf - top) / (bot - top);
+                let half_outer = 16.0 * t;
+                let dist = (xf - 31.5).abs();
+                let stroke = 4.6;
+                let in_leg = dist <= half_outer + 0.8 && dist >= (half_outer - stroke).max(0.0);
+                let in_base = yf >= bot - 3.2 && dist <= 9.0;
+                if in_leg || in_base {
+                    set_px(&mut rgba, x, y, 245, 243, 238);
+                }
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: S as u32,
+        height: S as u32,
+    }
+}
+
 fn main() -> eframe::Result<()> {
     // Some Windows Vulkan ICD drivers access-violate (0xC0000005) during wgpu instance init.
     // Default to OpenGL on Windows unless the user explicitly overrides WGPU_BACKEND.
@@ -880,7 +1034,8 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Livora 2.0 Receiver")
+            .with_title("Livora")
+            .with_icon(build_livora_icon())
             .with_inner_size([1360.0, 800.0])
             .with_min_inner_size([960.0, 600.0]),
         renderer: eframe::Renderer::Wgpu,
@@ -888,7 +1043,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Livora 2.0 Receiver",
+        "Livora",
         native_options,
         Box::new(|cc| Ok(Box::new(LivoraDesktopApp::new(cc)))),
     )

@@ -35,6 +35,7 @@ import dev.livora.ui.screens.HomeScreen
 import dev.livora.ui.screens.ProbeScreen
 import dev.livora.ui.screens.StreamConfigScreen
 import dev.livora.ui.screens.StreamingScreen
+import dev.livora.ui.screens.UserGuideScreen
 import dev.livora.ui.theme.BackgroundDeep
 import dev.livora.ui.theme.LivoraTheme
 import dev.livora.ui.viewmodel.MainViewModel
@@ -92,6 +93,7 @@ class MainActivity : ComponentActivity() {
                 val coroutineScope = rememberCoroutineScope()
                 var showConfig by remember { mutableStateOf(false) }
                 var showStreaming by remember { mutableStateOf(false) }
+                var showGuide by remember { mutableStateOf(false) }
 
                 val permissionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
@@ -180,6 +182,11 @@ class MainActivity : ComponentActivity() {
                             .padding(innerPadding)
                     ) {
                         when {
+                            // Built-in offline User Guide
+                            showGuide -> {
+                                UserGuideScreen(onBack = { showGuide = false })
+                            }
+
                             // Session is active — show streaming screen
                             showStreaming -> {
                                 StreamingScreen(
@@ -266,6 +273,7 @@ class MainActivity : ComponentActivity() {
                                             projectionLauncher.launch(intent)
                                         }
                                     },
+                                    onOpenGuide = { showGuide = true },
                                     onBack = { showConfig = false },
                                     error = streamUiState.error
                                 )
@@ -280,7 +288,8 @@ class MainActivity : ComponentActivity() {
                             mainUiState.deviceProfile != null -> {
                                 HomeScreen(
                                     deviceProfile = mainUiState.deviceProfile!!,
-                                    onGoLive = { showConfig = true }
+                                    onGoLive = { showConfig = true },
+                                    onOpenGuide = { showGuide = true }
                                 )
                             }
                         }

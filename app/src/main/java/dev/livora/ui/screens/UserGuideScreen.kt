@@ -1,0 +1,150 @@
+package dev.livora.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.livora.ui.components.ObsidianHairlineDivider
+import dev.livora.ui.components.ObsidianSectionLabel
+import dev.livora.ui.theme.BackgroundDeep
+import dev.livora.ui.theme.TextPrimary
+import dev.livora.ui.theme.TextSecondary
+
+/**
+ * Built-in offline User Guide rendered in pure OLED monochrome.
+ */
+@Composable
+fun UserGuideScreen(onBack: () -> Unit) {
+    BackHandler { onBack() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BackgroundDeep)
+            .padding(horizontal = 24.dp, vertical = 20.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Back",
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    color = TextSecondary,
+                    fontSize = 14.sp
+                ),
+                modifier = Modifier
+                    .clickable(onClick = onBack)
+                    .padding(vertical = 6.dp, horizontal = 2.dp)
+            )
+            Text(
+                text = "USER GUIDE",
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    letterSpacing = 1.6.sp
+                )
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+        ) {
+            Text(
+                text = "Guide",
+                style = MaterialTheme.typography.displayLarge.copy(
+                    color = TextPrimary,
+                    fontSize = 30.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.5).sp
+                )
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Offline reference for USB capture, audio, OBS, and performance.",
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    color = TextSecondary,
+                    fontSize = 14.sp
+                )
+            )
+
+            Spacer(modifier = Modifier.height(28.dp))
+
+            GuideSection(
+                title = "1. USB Plug-and-Play",
+                body = "Enable Developer Options and USB Debugging on your phone. Connect to your Windows PC using a USB-C to C or rear USB 3.x data cable. Open Livora on Windows -- it sets up the tunnel automatically and launches capture on your phone."
+            )
+            GuideSection(
+                title = "2. Single-App Privacy Mode",
+                body = "When Android asks what to share, choose 'A single app' and pick your game. Notifications, chats, and home screens stay hidden. Livora resizes cleanly between portrait and landscape automatically."
+            )
+            GuideSection(
+                title = "3. Crisp Stereo Audio (Bluetooth Headphones)",
+                body = "If Bluetooth headphones connected to your laptop sound like a muffled phone call with no left/right separation, Windows is using the headset Hands-Free mic profile. Open Windows Sound settings: set Output to Headphones (Stereo) and Input to your laptop Microphone Array. Optionally disable the Bluetooth Headset mic in mmsys.cpl -> Recording."
+            )
+            GuideSection(
+                title = "4. Codec, FPS & Bitrate",
+                body = "H.264 gives maximum compatibility across all devices. HEVC (H.265) delivers sharper detail at lower bitrate and keeps the phone cooler on long sessions. Frame rate options (30, 60, 90, 120) follow your device hardware. For USB capture, 30 to 45 Mbps is ideal for most games; 60 to 100 Mbps is available for flagship hardware."
+            )
+            GuideSection(
+                title = "5. Power Modes",
+                body = "Max keeps your exact chosen bitrate and frame rate and only warns if thermal limits are exceeded. Balanced gently reduces bitrate if the phone gets hot. Cool steps down earlier to prioritize low temperature on long streams."
+            )
+            GuideSection(
+                title = "6. OBS Studio & YouTube Live",
+                body = "On Windows, capture the Livora window with Window Capture (or enable Spout2 in Controls for zero-copy OBS input). You can also stream directly to YouTube, Twitch, Kick, or custom RTMP/SRT using Multistream in Controls."
+            )
+            GuideSection(
+                title = "7. Windows Keyboard Shortcuts",
+                body = "Tab: toggle Controls drawer\nH: toggle Stats overlay\nF11: toggle Fullscreen monitor mode\nR: rotate preview 90 degrees\nF1: toggle User Guide\nCtrl+Shift+F9: save 60-second Instant Replay clip"
+            )
+            GuideSection(
+                title = "8. Stopping Cleanly",
+                body = "Tap Stop inside Livora or from the Android notification shade. Both stop encoding, release audio, and close the USB link cleanly."
+            )
+
+            Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun GuideSection(title: String, body: String) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        ObsidianHairlineDivider()
+        Spacer(modifier = Modifier.height(16.dp))
+        ObsidianSectionLabel(title)
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = body,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                color = TextPrimary,
+                fontSize = 14.sp,
+                lineHeight = 21.sp
+            )
+        )
+        Spacer(modifier = Modifier.height(16.dp))
+    }
+}
