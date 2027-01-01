@@ -195,7 +195,7 @@ impl FfmpegNv12Decoder {
 
         {
             let mut ts = self.timestamps.lock();
-            if ts.len() >= 120 {
+            while ts.len() >= 8 {
                 ts.pop_front();
             }
             ts.push_back((pts_us, Instant::now()));
@@ -242,10 +242,14 @@ impl FfmpegNv12Decoder {
         cmd.args([
             "-f",
             self.codec.ffmpeg_format(),
+            "-threads",
+            "1",
             "-i",
             "pipe:0",
             "-an",
             "-sn",
+            "-fps_mode",
+            "passthrough",
             "-f",
             "rawvideo",
             "-pix_fmt",

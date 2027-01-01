@@ -523,6 +523,14 @@ impl eframe::App for LivoraDesktopApp {
                     });
 
                     ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Bitrate:").small());
+                        for (lbl, bps) in [("15M", 15_000_000u32), ("30M", 30_000_000u32), ("45M", 45_000_000u32)] {
+                            if ui.small_button(lbl).clicked() {
+                                self.engine.set_bitrate(bps);
+                            }
+                        }
+                    });
                     if ui.button("Request IDR Keyframe").clicked() {
                         self.engine.request_keyframe();
                     }

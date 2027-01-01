@@ -51,65 +51,46 @@ data class StreamSessionConfig(
          */
         fun availableUsbPresets(profile: DeviceProfile): List<StreamPreset> {
             val presets = mutableListOf<StreamPreset>()
-            when (profile.tier) {
-                DeviceTier.FLAGSHIP -> {
-                    if (profile.supports60fps) {
-                        presets += StreamPreset(
-                            label = "1080p 60fps Max (45 Mbps)",
-                            width = 1920, height = 1080, fps = 60,
-                            bitrateBps = 45_000_000
-                        )
-                        presets += StreamPreset(
-                            label = "1080p 60fps High (30 Mbps)",
-                            width = 1920, height = 1080, fps = 60,
-                            bitrateBps = 30_000_000
-                        )
-                    }
+            val isCapable = profile.tier == DeviceTier.FLAGSHIP ||
+                profile.maxValidatedWidth >= 1280 ||
+                !profile.encoderName.startsWith("c2.android")
+            if (isCapable) {
+                if (profile.supports60fps) {
                     presets += StreamPreset(
-                        label = "1080p 30fps High (20 Mbps)",
-                        width = 1920, height = 1080, fps = 30,
-                        bitrateBps = 20_000_000
-                    )
-                    if (profile.supports60fps) {
-                        presets += StreamPreset(
-                            label = "720p 60fps High (18 Mbps)",
-                            width = 1280, height = 720, fps = 60,
-                            bitrateBps = 18_000_000
-                        )
-                    }
-                }
-                DeviceTier.MID -> {
-                    if (profile.supports60fps) {
-                        presets += StreamPreset(
-                            label = "720p 60fps High (20 Mbps)",
-                            width = 1280, height = 720, fps = 60,
-                            bitrateBps = 20_000_000
-                        )
-                    }
-                    presets += StreamPreset(
-                        label = "720p 30fps High (12 Mbps)",
-                        width = 1280, height = 720, fps = 30,
-                        bitrateBps = 12_000_000
+                        label = "1080p 60fps Max (45 Mbps)",
+                        width = 1920, height = 1080, fps = 60,
+                        bitrateBps = 45_000_000
                     )
                     presets += StreamPreset(
-                        label = "480p 30fps High (5 Mbps)",
-                        width = 854, height = 480, fps = 30,
-                        bitrateBps = 5_000_000
+                        label = "1080p 60fps High (30 Mbps)",
+                        width = 1920, height = 1080, fps = 60,
+                        bitrateBps = 30_000_000
                     )
                 }
-                DeviceTier.LOW -> {
+                presets += StreamPreset(
+                    label = "1080p 30fps High (20 Mbps)",
+                    width = 1920, height = 1080, fps = 30,
+                    bitrateBps = 20_000_000
+                )
+                if (profile.supports60fps) {
                     presets += StreamPreset(
-                        label = "480p 30fps High (4 Mbps)",
-                        width = 854, height = 480, fps = 30,
-                        bitrateBps = 4_000_000
-                    )
-                    presets += StreamPreset(
-                        label = "360p 30fps (2 Mbps)",
-                        width = 640, height = 360, fps = 30,
-                        bitrateBps = 2_000_000
+                        label = "720p 60fps High (18 Mbps)",
+                        width = 1280, height = 720, fps = 60,
+                        bitrateBps = 18_000_000
                     )
                 }
+                return presets
             }
+            presets += StreamPreset(
+                label = "720p 30fps High (12 Mbps)",
+                width = 1280, height = 720, fps = 30,
+                bitrateBps = 12_000_000
+            )
+            presets += StreamPreset(
+                label = "480p 30fps High (5 Mbps)",
+                width = 854, height = 480, fps = 30,
+                bitrateBps = 5_000_000
+            )
             return presets
         }
 
@@ -191,6 +172,40 @@ data class StreamSessionConfig(
                 }
             }
             return presets
+        }
+
+        /**
+         * Match capture dimensions to the phone's real display aspect ratio & orientation
+         * so zero pixels are wasted on black sidebars (aligned to 16px macroblock bounds).
+         */
+        fun fitDisplayAspect(baseWidth: Int, baseHeight: Int, displayW: Int, displayH: Int): Pair<Int, Int> {
+            val shortEdge = minOf(baseWidth, baseHeight).coerceAtLeast(360)
+            val longEdge = maxOf(baseWidth, baseHeight).coerceAtLeast(shortEdge)
+            if (displayW <= 0 || displayH <= 0) return baseWidth to baseHeight
+            val isPortrait = displayH >= displayW
+            var outW: Int
+            var outH: Int
+            if (isPortrait) {
+                val aspect = displayH.toFloat() / displayW.toFloat()
+                outW = shortEdge
+                outH = (shortEdge * aspect).toInt()
+                if (outH > longEdge) {
+                    outH = longEdge
+                    outW = (longEdge / aspect).toInt()
+                }
+            } else {
+                val aspect = displayW.toFloat() / displayH.toFloat()
+                outH = shortEdge
+                outW = (shortEdge * aspect).toInt()
+                if (outW > longEdge) {
+                    outW = longEdge
+                    outH = (longEdge / aspect).toInt()
+                }
+            }
+            // Align to multiples of 16 for MediaTek / Qualcomm H.264/HEVC hardware encoders.
+            val alignedW = (outW / 16) * 16
+            val alignedH = (outH / 16) * 16
+            return alignedW.coerceAtLeast(320) to alignedH.coerceAtLeast(320)
         }
 
         fun fromPreset(

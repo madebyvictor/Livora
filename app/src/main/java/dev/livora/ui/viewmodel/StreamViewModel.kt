@@ -237,7 +237,7 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        val sessionConfig = StreamSessionConfig.fromPreset(
+        val baseConfig = StreamSessionConfig.fromPreset(
             preset = preset,
             profile = profile,
             enableLocalRecording = ui.enableLocalRecording,
@@ -247,6 +247,17 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             enableGameAudio = ui.enableGameAudio,
             enableMicAudio = ui.enableMicAudio
         )
+        // Match real phone display aspect/orientation in USB Capture Card mode (no wasted sidebars!).
+        val sessionConfig = if (ui.targetMode == StreamTargetMode.PC_USB && ui.captureMode == CaptureMode.SCREEN) {
+            val dm = context.resources.displayMetrics
+            val (fitW, fitH) = StreamSessionConfig.fitDisplayAspect(
+                baseConfig.width, baseConfig.height, dm.widthPixels, dm.heightPixels
+            )
+            Log.i(TAG, "[INFO] Matched phone display (${dm.widthPixels}x${dm.heightPixels}) -> ${fitW}x${fitH} @ ${baseConfig.fps}fps ${baseConfig.bitrateBps / 1000}kbps")
+            baseConfig.copy(width = fitW, height = fitH)
+        } else {
+            baseConfig
+        }
 
         val session = StreamSession(context, sessionConfig, destination)
         activeSession = session

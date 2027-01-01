@@ -100,11 +100,15 @@ class DeviceCapabilityProbe(private val powerManager: PowerManager?) {
             }
         }
 
-        // If a quirky SoC's synthetic surface canvas test produced 0 output frames,
-        // trust its real advertised VideoCapabilities rather than deadlocking or failing startup.
-        val best = benchmarkedWinner
-            ?: highestAdvertised
-            ?: CANDIDATE_TIERS.last()
+        // MediaTek/Exynos encoders often throttle synthetic CPU lockHardwareCanvas() loops
+        // even when real GPU Surface encoding sustains full 1080p60 easily.
+        // Prefer the real advertised hardware tier when the encoder is hardware-accelerated.
+        val isHardwareEncoder = !codecInfo.isSoftwareOnly
+        val best = if (isHardwareEncoder && highestAdvertised != null) {
+            highestAdvertised
+        } else {
+            benchmarkedWinner ?: highestAdvertised ?: CANDIDATE_TIERS.last()
+        }
 
         val supports60 = runCatching {
             videoCapabilities.areSizeAndRateSupported(best.width, best.height, 60.0)
