@@ -13,7 +13,7 @@ Free, ad-free, watermark-free **Android + Windows** USB/LAN capture card and str
 | **OBS Studio (Window / Game Capture)** | **Works today** | Use clean full-bleed Capture Card view (`Tab` hides panel, `H` hides HUD) |
 | **OBS Studio (`obs-spout2-plugin`)** | Partial | Spout2 v2 registry + BGRA SHM implemented; native D3D11 DXGI GPU shared handle pending Phase 4 |
 | **YouTube Live via OBS** | **Works today** | Best setup for alerts, overlays, mic processing, and full Game+Mic audio |
-| **YouTube Live / RTMP direct from Android** | **Works today** | Paste YouTube Studio stream key in `RTMP_ONLY` mode (H.264/HEVC + mixed AAC-LC audio, encrypted key storage) |
+| **YouTube / Kick / Twitch direct from Android** | **Ready** | Platform picker with real icons, encrypted per-platform keys, H.264 CBR + 48 kHz stereo AAC-LC + 2s keyframes |
 | **YouTube / Twitch / SRT Multistream from PC** | **Implemented (video copy + AAC audio)** | `-c:v copy` (0% video re-encode) + mixed Game/Mic 192 kbps AAC-LC audio via loopback TCP |
 | **PC MP4 Recording & 60s Instant Replay** | **Implemented (video copy + AAC audio)** | Saves to `%USERPROFILE%\Videos\Livora\` with live Game/Mic gain & mute applied |
 | **Android Local MP4 Recording & Clips** | **Works today** | Includes mixed AAC-LC audio track |
@@ -127,20 +127,36 @@ Use this when you don't want a cable (expect ~25–45 ms latency vs ~15–25 ms 
 
 ---
 
-## 8. Streaming to YouTube Live (All 3 Methods)
+## 8. Direct Live Streaming (YouTube, Kick, Twitch & Custom RTMP)
 
-### Method A — Phone -> PC Livora -> OBS -> YouTube *(Recommended)*
-- Best visual quality (up to 45 Mbps into PC, OBS encodes cleanly for YouTube), full **Game + Mic audio**, custom alerts, overlays, chat, and facecam.
+You can stream directly from your Android phone to **YouTube**, **Kick**, **Twitch**, or any **Custom RTMP/RTMPS** server with **no PC needed** — or send your phone screen to your PC first and go live through OBS Studio.
 
-### Method B — Direct from Android Phone -> YouTube (`RTMP_ONLY`)
-1. Open **YouTube Studio -> Go Live -> Stream**.
-2. Copy your **Stream URL** (`rtmp://a.rtmp.youtube.com/live2`) and **Stream Key** (never share this key!).
-3. In Android Livora, choose **`RTMP_ONLY`**, paste URL + Stream Key (stored encrypted with Android Keystore).
-4. Pick a validated preset (e.g. `1080p60 @ 8 Mbps` or `720p60 @ 5 Mbps` depending on your phone's probe tier).
-5. Tap **Go Live**. Includes **mixed Game + Mic AAC-LC audio**, automatic reconnect state machine, and thermal protection ladder.
+### Method A — Direct from Phone (`Setup -> Link -> RTMP`) *(No PC Required)*
+
+1. On your phone, open **Livora -> Setup**.
+2. Under **Link**, tap **RTMP**.
+3. Under **Platform**, pick **YouTube**, **Kick**, **Twitch**, or **Custom**.
+4. Enter your server URL and stream key using the **Paste** buttons (each platform saves its own key separately using Android Keystore encryption, and stream keys are never logged):
+
+| Platform | Server URL | Where to Copy Stream Key | Codec & Bitrate Limit |
+|---|---|---|---|
+| **YouTube Live** | Pre-filled: `rtmps://a.rtmp.youtube.com:443/live2` (backup: `rtmps://b.rtmp.youtube.com:443/live2?backup=1`) | **YouTube Studio -> Go Live -> Stream** | H.264 CBR, **4–9 Mbps** recommended for 1080p60 (max 51 Mbps) |
+| **Kick** | **Account-specific** — copy your own `rtmps://...` URL | **Kick.com -> Creator Dashboard -> Settings -> Stream** (copy both **Stream URL** and **Stream Key**) | H.264 CBR, **up to 8 Mbps** max, 1080p60 max, 2s keyframes |
+| **Twitch** | Pre-filled: `rtmps://ingest.global-contribute.live-video.net/app` (legacy: `rtmp://live.twitch.tv/app`) | **Twitch Creator Dashboard -> Settings -> Stream -> Primary Stream Key** | H.264 CBR, **up to 8 Mbps** max, 1080p60 max, 2s keyframes |
+| **Custom RTMP** | Any `rtmp://` or `rtmps://` ingest URL | Your streaming host / server dashboard | H.264 CBR, 1–50 Mbps, 2s keyframes |
+
+5. Choose **Screen** (game/app capture) or **Camera** (facecam), pick resolution (**720p / 1080p**) and frame rate (**30 / 60**), and set **Bitrate (CBR)**.
+6. Toggle **Game Audio** and **Microphone** as desired (mixed into crisp 48 kHz stereo AAC-LC).
+7. Tap **Go Live on YouTube / Kick / Twitch**. When Android prompts for screen capture, pick **Share a single app** (for privacy) or **Entire screen** and tap **Start now**.
+8. Use the **notification shade** mid-game to monitor uptime/bitrate, save a **Clip**, toggle **Mute Mic**, or **Stop**.
+
+> **Safety reminder:** Never share your Stream Key or show it on stream. Livora masks it by default, encrypts it with Android Keystore, and redacts it from all logs.
+
+### Method B — Phone -> PC Livora -> OBS -> YouTube / Kick / Twitch *(Best for Overlays)*
+- Best visual quality (up to **100 Mbps** into PC over USB, OBS encodes cleanly for your platform), full independent **Game + Mic** faders, alerts, overlays, chat, and webcam scenes.
 
 ### Method C — PC Multistream Fan-Out (`Multistream Fan-Out` in panel)
-- Sends incoming H.264/HEVC straight to multiple RTMP/RTMPS/SRT URLs (e.g. YouTube + Twitch) with **0% video re-encoding** (`-c:v copy`) plus mixed **Game + Mic 192 kbps AAC-LC audio** (respecting your live PC volume sliders and mute buttons).
+- Sends incoming H.264/HEVC straight to multiple RTMP/RTMPS/SRT URLs (e.g. YouTube + Kick + Twitch simultaneously) with **0% video re-encoding** (`-c:v copy`) plus mixed **Game + Mic 192 kbps AAC-LC audio** (respecting your live PC volume sliders and mute buttons).
 - Note: Falls back cleanly to video-only if neither Game nor Mic audio is active on the phone.
 
 ---

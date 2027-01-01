@@ -113,16 +113,20 @@ fun UserGuideScreen(onBack: () -> Unit) {
                 body = "Max keeps your exact chosen bitrate and frame rate and only warns if thermal limits are exceeded. Balanced gently reduces bitrate if the phone gets hot. Cool steps down earlier to prioritize low temperature on long streams."
             )
             GuideSection(
-                title = "6. OBS Studio & YouTube Live",
-                body = "On Windows, capture the Livora window with Window Capture (or enable Spout2 in Controls for zero-copy OBS input). You can also stream directly to YouTube, Twitch, Kick, or custom RTMP/SRT using Multistream in Controls."
+                title = "6. Direct Live Streaming (YouTube, Kick, Twitch)",
+                body = "In Setup, select Link -> RTMP, then tap YouTube, Kick, Twitch, or Custom. No PC is required.\n\nYouTube: Server URL is pre-filled (rtmps://a.rtmp.youtube.com:443/live2). Open YouTube Studio -> Go Live -> Stream, copy your Stream Key, paste it in Livora, and tap Go Live. Use 'Use Backup server' if your primary server ever drops.\n\nKick: Kick assigns a unique server URL to every account. Open Kick.com -> Creator Dashboard -> Settings -> Stream, then copy both the Stream URL (rtmps://...) and Stream Key into Livora. Keep bitrate at 6 to 8 Mbps CBR.\n\nTwitch: Server URL is pre-filled (rtmps://ingest.global-contribute.live-video.net/app). Open Twitch Creator Dashboard -> Settings -> Stream and paste your Primary Stream Key. Keep bitrate at 6 to 8 Mbps CBR.\n\nAll keys are stored encrypted with Android Keystore and are never written to logs. H.264, 48 kHz stereo AAC-LC audio, and 2-second keyframes are applied automatically for RTMP compatibility."
             )
             GuideSection(
-                title = "7. Windows Keyboard Shortcuts",
+                title = "7. OBS Studio & PC Multistream",
+                body = "On Windows, capture the Livora window with Window Capture (press Tab to hide Controls and H to hide Stats). You can also stream to multiple RTMP/RTMPS/SRT platforms at once from Controls -> Multistream on PC."
+            )
+            GuideSection(
+                title = "8. Windows Keyboard Shortcuts",
                 body = "Tab: toggle Controls drawer\nH: toggle Stats overlay\nF11: toggle Fullscreen monitor mode\nR: rotate preview 90 degrees\nF1: toggle User Guide\nCtrl+Shift+F9: save 60-second Instant Replay clip"
             )
             GuideSection(
-                title = "8. Stopping Cleanly",
-                body = "Tap Stop inside Livora or from the Android notification shade. Both stop encoding, release audio, and close the USB link cleanly."
+                title = "9. Stopping Cleanly",
+                body = "Tap Stop inside Livora or from the Android notification shade. Both stop encoding, release audio, and close the connection cleanly."
             )
 
             Spacer(modifier = Modifier.height(24.dp))

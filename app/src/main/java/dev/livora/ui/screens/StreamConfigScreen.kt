@@ -1,11 +1,13 @@
 package dev.livora.ui.screens
 
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -29,12 +32,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.livora.R
 import dev.livora.core.session.CaptureMode
+import dev.livora.core.session.StreamPlatform
 import dev.livora.core.session.StreamPreset
 import dev.livora.core.session.StreamTargetMode
 import dev.livora.core.session.ThermalMode
@@ -48,6 +57,7 @@ import dev.livora.ui.components.ObsidianSliderRow
 import dev.livora.ui.components.ObsidianToggleRow
 import dev.livora.ui.theme.BackgroundCard
 import dev.livora.ui.theme.BackgroundDeep
+import dev.livora.ui.theme.BackgroundElevated
 import dev.livora.ui.theme.SurfaceStroke
 import dev.livora.ui.theme.TextPrimary
 import dev.livora.ui.theme.TextSecondary
@@ -63,6 +73,9 @@ fun StreamConfigScreen(
     enableGameAudio: Boolean,
     enableMicAudio: Boolean,
     hasStreamKey: Boolean,
+    selectedPlatform: StreamPlatform = StreamPlatform.YOUTUBE,
+    platformSaved: Map<StreamPlatform, Boolean> = emptyMap(),
+    savedRtmpUrl: String = StreamPlatform.YOUTUBE.defaultUrl,
     enableLocalRecording: Boolean,
     codecChoice: VideoCodecChoice = VideoCodecChoice.H264,
     hevcSupported: Boolean = false,
@@ -71,6 +84,7 @@ fun StreamConfigScreen(
     customBitrateMbps: Int = 45,
     thermalMode: ThermalMode = ThermalMode.BALANCED,
     onPresetSelected: (StreamPreset) -> Unit,
+    onPlatformSelected: (StreamPlatform) -> Unit = {},
     onCodecSelected: (VideoCodecChoice) -> Unit = {},
     onFpsSelected: (Int) -> Unit = {},
     onBitrateMbpsChanged: (Int) -> Unit = {},
@@ -81,24 +95,33 @@ fun StreamConfigScreen(
     onGameAudioToggle: (Boolean) -> Unit,
     onMicAudioToggle: (Boolean) -> Unit,
     onStreamKeySubmit: (rtmpUrl: String, streamKey: String) -> Unit,
+    onStreamKeyClear: () -> Unit = {},
     onLocalRecordingToggle: (Boolean) -> Unit,
     onGoLive: () -> Unit,
     onOpenGuide: () -> Unit = {},
     onBack: () -> Unit,
     error: String? = null
 ) {
-    var rtmpUrl by remember { mutableStateOf("rtmp://a.rtmp.youtube.com/live2") }
-    var streamKey by remember { mutableStateOf("") }
-    var keyEntered by remember(hasStreamKey) { mutableStateOf(hasStreamKey) }
+    val context = LocalContext.current
+    var rtmpUrl by remember(selectedPlatform, savedRtmpUrl) {
+        mutableStateOf(savedRtmpUrl.ifBlank { selectedPlatform.defaultUrl })
+    }
+    var streamKey by remember(selectedPlatform) { mutableStateOf("") }
+    var showKeyText by remember(selectedPlatform) { mutableStateOf(false) }
+    var isEditingKey by remember(selectedPlatform, hasStreamKey) { mutableStateOf(!hasStreamKey) }
     var hostInput by remember(pcHost) { mutableStateOf(pcHost) }
     var portInput by remember { mutableStateOf(pcPort.toString()) }
 
     BackHandler { onBack() }
 
+    val draftReady = rtmpUrl.trim().let {
+        it.startsWith("rtmp://", ignoreCase = true) || it.startsWith("rtmps://", ignoreCase = true)
+    } && streamKey.trim().isNotEmpty()
+
     val canGoLive = selectedPreset != null && when (targetMode) {
         StreamTargetMode.PC_USB -> true
         StreamTargetMode.PC_LAN -> hostInput.isNotBlank()
-        StreamTargetMode.RTMP_ONLY -> keyEntered
+        StreamTargetMode.RTMP_ONLY -> (hasStreamKey && !isEditingKey) || draftReady
     }
 
     Column(
@@ -238,61 +261,193 @@ fun StreamConfigScreen(
                     }
                 }
                 StreamTargetMode.RTMP_ONLY -> {
-                    if (keyEntered) {
-                        Row(
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        ObsidianSectionLabel("Platform")
+                        PlatformPickerRow(
+                            selected = selectedPlatform,
+                            savedMap = platformSaved,
+                            onSelect = onPlatformSelected
+                        )
+
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(BackgroundCard)
                                 .border(1.dp, SurfaceStroke, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 14.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                "Stream key saved",
-                                style = MaterialTheme.typography.bodyMedium.copy(color = TextPrimary)
-                            )
-                            Text(
-                                text = "Change",
+                                text = selectedPlatform.keyHelp,
                                 style = MaterialTheme.typography.bodyMedium.copy(
                                     color = TextSecondary,
-                                    fontWeight = FontWeight.Medium
-                                ),
-                                modifier = Modifier.clickable { keyEntered = false }
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp
+                                )
                             )
-                        }
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedTextField(
-                                value = rtmpUrl,
-                                onValueChange = { rtmpUrl = it },
-                                label = { Text("RTMP URL") },
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = textFieldColors(),
-                                shape = RoundedCornerShape(8.dp),
-                                singleLine = true
-                            )
-                            OutlinedTextField(
-                                value = streamKey,
-                                onValueChange = { streamKey = it },
-                                label = { Text("Stream Key") },
-                                visualTransformation = PasswordVisualTransformation(),
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = textFieldColors(),
-                                shape = RoundedCornerShape(8.dp),
-                                singleLine = true
-                            )
-                            ObsidianSecondaryButton(
-                                text = "Save Key",
-                                onClick = {
-                                    if (rtmpUrl.isNotBlank() && streamKey.isNotBlank()) {
-                                        onStreamKeySubmit(rtmpUrl, streamKey)
-                                        keyEntered = true
+
+                            if (hasStreamKey && !isEditingKey) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${selectedPlatform.label} key saved",
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                color = TextPrimary,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        )
+                                        Text(
+                                            text = formatServerHost(savedRtmpUrl.ifBlank { selectedPlatform.defaultUrl }),
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                color = TextSecondary,
+                                                fontSize = 12.sp
+                                            ),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                        Text(
+                                            text = "Edit",
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                color = TextPrimary,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium
+                                            ),
+                                            modifier = Modifier.clickable { isEditingKey = true }
+                                        )
+                                        Text(
+                                            text = "Clear",
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                color = TextSecondary,
+                                                fontSize = 13.sp
+                                            ),
+                                            modifier = Modifier.clickable {
+                                                onStreamKeyClear()
+                                                streamKey = ""
+                                                rtmpUrl = selectedPlatform.defaultUrl
+                                                isEditingKey = true
+                                            }
+                                        )
                                     }
                                 }
-                            )
+                            } else {
+                                OutlinedTextField(
+                                    value = rtmpUrl,
+                                    onValueChange = { rtmpUrl = it },
+                                    label = { Text("Server URL") },
+                                    placeholder = {
+                                        Text(
+                                            selectedPlatform.urlPlaceholder,
+                                            color = TextSecondary.copy(alpha = 0.6f),
+                                            fontSize = 12.sp
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        Text(
+                                            text = "Paste",
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                color = TextPrimary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium
+                                            ),
+                                            modifier = Modifier
+                                                .clickable {
+                                                    readClipboardText(context)?.let { rtmpUrl = it.trim() }
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = textFieldColors(),
+                                    shape = RoundedCornerShape(8.dp),
+                                    singleLine = true
+                                )
+
+                                if (selectedPlatform == StreamPlatform.YOUTUBE) {
+                                    val isBackup = rtmpUrl.contains("backup=1", ignoreCase = true)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        Text(
+                                            text = if (isBackup) "Switch to Primary server" else "Use Backup server",
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                color = TextSecondary,
+                                                fontSize = 11.sp
+                                            ),
+                                            modifier = Modifier.clickable {
+                                                rtmpUrl = if (isBackup) {
+                                                    "rtmps://a.rtmp.youtube.com:443/live2"
+                                                } else {
+                                                    "rtmps://b.rtmp.youtube.com:443/live2?backup=1"
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = streamKey,
+                                    onValueChange = { streamKey = it },
+                                    label = { Text("Stream Key") },
+                                    visualTransformation = if (showKeyText) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                    trailingIcon = {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(end = 6.dp)
+                                        ) {
+                                            Text(
+                                                text = if (showKeyText) "Hide" else "Show",
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    color = TextSecondary,
+                                                    fontSize = 12.sp
+                                                ),
+                                                modifier = Modifier
+                                                    .clickable { showKeyText = !showKeyText }
+                                                    .padding(horizontal = 6.dp, vertical = 6.dp)
+                                            )
+                                            Text(
+                                                text = "Paste",
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    color = TextPrimary,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                ),
+                                                modifier = Modifier
+                                                    .clickable {
+                                                        readClipboardText(context)?.let { streamKey = it.trim() }
+                                                    }
+                                                    .padding(horizontal = 6.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = textFieldColors(),
+                                    shape = RoundedCornerShape(8.dp),
+                                    singleLine = true
+                                )
+
+                                ObsidianSecondaryButton(
+                                    text = "Save Key",
+                                    enabled = draftReady,
+                                    onClick = {
+                                        onStreamKeySubmit(rtmpUrl, streamKey)
+                                        isEditingKey = false
+                                        showKeyText = false
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -312,7 +467,7 @@ fun StreamConfigScreen(
 
             Spacer(modifier = Modifier.height(24.dp))
 
-            // Resolution presets (clean hairline rows, zero dots/check clutter)
+            // Resolution presets (clean hairline rows)
             ObsidianSectionLabel("Resolution")
             Spacer(modifier = Modifier.height(8.dp))
             ObsidianHairlineDivider()
@@ -353,32 +508,74 @@ fun StreamConfigScreen(
             // Codec
             ObsidianSectionLabel("Codec")
             Spacer(modifier = Modifier.height(10.dp))
-            ObsidianSegmentedControl(
-                options = listOf(VideoCodecChoice.H264, VideoCodecChoice.HEVC),
-                selected = codecChoice,
-                labelFor = { it.label },
-                enabledFor = { it != VideoCodecChoice.HEVC || hevcSupported },
-                onSelect = onCodecSelected
-            )
+            if (targetMode == StreamTargetMode.RTMP_ONLY) {
+                ObsidianSegmentedControl(
+                    options = listOf(VideoCodecChoice.H264),
+                    selected = VideoCodecChoice.H264,
+                    labelFor = { it.label },
+                    onSelect = {}
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "H.264 is locked for YouTube, Kick, and Twitch RTMP compatibility.",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                )
+            } else {
+                ObsidianSegmentedControl(
+                    options = listOf(VideoCodecChoice.H264, VideoCodecChoice.HEVC),
+                    selected = codecChoice,
+                    labelFor = { it.label },
+                    enabledFor = { it != VideoCodecChoice.HEVC || hevcSupported },
+                    onSelect = onCodecSelected
+                )
+            }
 
             Spacer(modifier = Modifier.height(20.dp))
 
             // Frame rate
-            ObsidianSectionLabel("Frame Rate  (Panel ${maxDisplayFps} Hz)")
+            ObsidianSectionLabel(
+                if (targetMode == StreamTargetMode.RTMP_ONLY) {
+                    "Frame Rate"
+                } else {
+                    "Frame Rate  (Panel ${maxDisplayFps} Hz)"
+                }
+            )
             Spacer(modifier = Modifier.height(10.dp))
             ObsidianSegmentedControl(
-                options = listOf(30, 60, 90, 120),
-                selected = selectedFps,
+                options = if (targetMode == StreamTargetMode.RTMP_ONLY) listOf(30, 60) else listOf(30, 60, 90, 120),
+                selected = if (targetMode == StreamTargetMode.RTMP_ONLY) selectedFps.coerceAtMost(60) else selectedFps,
                 labelFor = { "$it" },
                 onSelect = onFpsSelected
             )
 
-            if (targetMode == StreamTargetMode.PC_USB || targetMode == StreamTargetMode.PC_LAN) {
-                Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(16.dp))
+            if (targetMode == StreamTargetMode.RTMP_ONLY) {
+                val minBr = selectedPlatform.minBitrateMbps.toFloat()
+                val maxBr = selectedPlatform.maxBitrateMbps.toFloat()
+                val clampedBr = customBitrateMbps.toFloat().coerceIn(minBr, maxBr)
+                ObsidianSliderRow(
+                    label = "Bitrate (CBR)",
+                    valueText = "${clampedBr.toInt()} Mbps",
+                    value = clampedBr,
+                    valueRange = minBr..maxBr,
+                    onValueChange = { onBitrateMbpsChanged(it.toInt()) }
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = selectedPlatform.bitrateHint,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                )
+            } else {
                 ObsidianSliderRow(
                     label = "Bitrate",
                     valueText = "$customBitrateMbps Mbps",
-                    value = customBitrateMbps.toFloat(),
+                    value = customBitrateMbps.toFloat().coerceIn(5f, 100f),
                     valueRange = 5f..100f,
                     onValueChange = { onBitrateMbpsChanged(it.toInt()) }
                 )
@@ -451,16 +648,102 @@ fun StreamConfigScreen(
         Spacer(modifier = Modifier.height(12.dp))
 
         ObsidianPrimaryButton(
-            text = if (targetMode == StreamTargetMode.RTMP_ONLY) "Go Live" else "Start",
+            text = if (targetMode == StreamTargetMode.RTMP_ONLY) "Go Live on ${selectedPlatform.label}" else "Start",
             enabled = canGoLive,
             onClick = {
-                if (targetMode == StreamTargetMode.PC_LAN || targetMode == StreamTargetMode.PC_USB) {
-                    onPcEndpointChanged(hostInput, portInput)
+                when (targetMode) {
+                    StreamTargetMode.PC_LAN, StreamTargetMode.PC_USB -> {
+                        onPcEndpointChanged(hostInput, portInput)
+                    }
+                    StreamTargetMode.RTMP_ONLY -> {
+                        if (isEditingKey && draftReady) {
+                            onStreamKeySubmit(rtmpUrl, streamKey)
+                            isEditingKey = false
+                            showKeyText = false
+                        }
+                    }
                 }
                 onGoLive()
             }
         )
     }
+}
+
+@Composable
+private fun PlatformPickerRow(
+    selected: StreamPlatform,
+    savedMap: Map<StreamPlatform, Boolean>,
+    onSelect: (StreamPlatform) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        StreamPlatform.entries.forEach { platform ->
+            val isSelected = platform == selected
+            val isSaved = savedMap[platform] == true
+            val iconRes = when (platform) {
+                StreamPlatform.YOUTUBE -> R.drawable.ic_platform_youtube
+                StreamPlatform.KICK -> R.drawable.ic_platform_kick
+                StreamPlatform.TWITCH -> R.drawable.ic_platform_twitch
+                StreamPlatform.CUSTOM -> R.drawable.ic_platform_custom
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (isSelected) BackgroundElevated else BackgroundCard)
+                    .border(
+                        width = 1.dp,
+                        color = if (isSelected) TextPrimary else SurfaceStroke,
+                        shape = RoundedCornerShape(8.dp)
+                    )
+                    .clickable { onSelect(platform) }
+                    .padding(vertical = 12.dp, horizontal = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Image(
+                    painter = painterResource(id = iconRes),
+                    contentDescription = platform.label,
+                    modifier = Modifier.size(22.dp)
+                )
+                Text(
+                    text = platform.label,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = if (isSelected) TextPrimary else TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (isSaved) {
+                    Text(
+                        text = "Saved",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = TextSecondary,
+                            fontSize = 9.sp,
+                            letterSpacing = 0.4.sp
+                        ),
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun readClipboardText(context: Context): String? {
+    return runCatching {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+    }.getOrNull()
+}
+
+private fun formatServerHost(url: String): String {
+    val clean = url.trim().removePrefix("rtmps://").removePrefix("rtmp://")
+    return clean.substringBefore('/').ifBlank { url }
 }
 
 @Composable

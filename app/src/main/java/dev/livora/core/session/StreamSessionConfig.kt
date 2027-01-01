@@ -278,7 +278,9 @@ data class StreamSessionConfig(
             bitrateBpsOverride: Int? = null,
             thermalMode: ThermalMode = ThermalMode.BALANCED
         ): StreamSessionConfig {
-            val (mime, encName) = resolveEncoder(codecChoice, profile)
+            // RTMP ingest (YouTube, Kick, Twitch) uses H.264 AVC sequence headers for universal compatibility.
+            val effectiveCodec = if (targetMode == StreamTargetMode.RTMP_ONLY) VideoCodecChoice.H264 else codecChoice
+            val (mime, encName) = resolveEncoder(effectiveCodec, profile)
             val chosenFps = (fpsOverride ?: preset.fps).coerceIn(15, 120)
             val chosenBitrate = (bitrateBpsOverride ?: preset.bitrateBps).coerceIn(800_000, 120_000_000)
             return StreamSessionConfig(

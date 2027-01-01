@@ -224,6 +224,9 @@ class MainActivity : ComponentActivity() {
                                     enableGameAudio = streamUiState.enableGameAudio,
                                     enableMicAudio = streamUiState.enableMicAudio,
                                     hasStreamKey = streamUiState.hasStreamKey,
+                                    selectedPlatform = streamUiState.selectedPlatform,
+                                    platformSaved = streamUiState.platformSaved,
+                                    savedRtmpUrl = streamUiState.rtmpUrl,
                                     enableLocalRecording = streamUiState.enableLocalRecording,
                                     codecChoice = streamUiState.codecChoice,
                                     hevcSupported = streamUiState.hevcSupported,
@@ -232,6 +235,7 @@ class MainActivity : ComponentActivity() {
                                     customBitrateMbps = streamUiState.customBitrateMbps,
                                     thermalMode = streamUiState.thermalMode,
                                     onPresetSelected = streamViewModel::selectPreset,
+                                    onPlatformSelected = streamViewModel::selectPlatform,
                                     onCodecSelected = streamViewModel::setCodecChoice,
                                     onFpsSelected = streamViewModel::setSelectedFps,
                                     onBitrateMbpsChanged = streamViewModel::setCustomBitrateMbps,
@@ -242,6 +246,7 @@ class MainActivity : ComponentActivity() {
                                     onGameAudioToggle = streamViewModel::setGameAudio,
                                     onMicAudioToggle = streamViewModel::setMicAudio,
                                     onStreamKeySubmit = streamViewModel::saveStreamKey,
+                                    onStreamKeyClear = streamViewModel::clearStreamKey,
                                     onLocalRecordingToggle = streamViewModel::setLocalRecording,
                                     onGoLive = {
                                         val profile = mainUiState.deviceProfile ?: return@StreamConfigScreen

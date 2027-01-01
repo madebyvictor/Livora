@@ -232,6 +232,9 @@ class StreamSession(
     private val _rttMs = MutableStateFlow(0L)
     val rttMs: StateFlow<Long> = _rttMs.asStateFlow()
 
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
     private var currentBitrateBps = config.bitrateBps
 
     fun start(projection: MediaProjection? = null) {
@@ -319,6 +322,7 @@ class StreamSession(
         }
 
         // 4. Wire encoder output to muxers + replay buffer (strict FIFO order via muxScope)
+        rtmpMuxer?.setVideoResolution(currentWidth, currentHeight, config.fps)
         attachEncoderOutputListener(encoder, encoderGeneration.get())
 
         // 5. Start encoder and begin GL frame-paced render loop into encoder Surface
@@ -366,6 +370,9 @@ class StreamSession(
             false
         }
         mp4Muxer?.setExpectAudio(gameStarted || micStarted)
+        if (gameStarted || micStarted) {
+            rtmpMuxer?.setAudioInfo(48_000, true)
+        }
 
         // 7. Build TCP LAN muxer with real captured audio & camera descriptors
         if (destination is StreamDestination.TcpLanEndpoint) {
@@ -557,10 +564,20 @@ class StreamSession(
 
     private fun onRtmpEvent(event: RtmpConnectionEvent) {
         when (event) {
-            is RtmpConnectionEvent.Connected -> stateMachine.onConnected()
+            is RtmpConnectionEvent.Connected -> {
+                _lastError.value = null
+                encoder.requestKeyFrame()
+                stateMachine.onConnected()
+            }
             is RtmpConnectionEvent.Disconnected -> stateMachine.onNetworkLost()
-            is RtmpConnectionEvent.Failed -> stateMachine.onNetworkLost()
-            is RtmpConnectionEvent.AuthRejected -> stateMachine.endWithApplicationRejection(EndCause.AUTH_REJECTED)
+            is RtmpConnectionEvent.Failed -> {
+                _lastError.value = "Connection failed: ${event.reason}"
+                stateMachine.onNetworkLost()
+            }
+            is RtmpConnectionEvent.AuthRejected -> {
+                _lastError.value = "Stream key rejected. Check your URL and Stream Key in Setup."
+                stateMachine.endWithApplicationRejection(EndCause.AUTH_REJECTED)
+            }
             is RtmpConnectionEvent.BitrateUpdate -> {
                 _measuredBitrateBps.value = event.bitrateBps
                 Log.i(TAG, "[INFO] RTMP measured bitrate: ${event.bitrateBps / 1000}kbps")
@@ -689,11 +706,13 @@ class StreamSession(
             override fun onOutputFormatChanged(format: android.media.MediaFormat) {
                 if (gen != encoderGeneration.get()) return
                 mp4Muxer?.setVideoFormat(format)
+                rtmpMuxer?.setVideoInfoFromFormat(format)
             }
 
             override fun onCodecConfig(data: ByteArray, presentationTimeUs: Long) {
                 if (gen != encoderGeneration.get() || resizing) return
                 lastCodecConfig = data.copyOf()
+                rtmpMuxer?.setVideoInfoFromAnnexB(data)
                 muxScope.launch {
                     if (gen != encoderGeneration.get()) return@launch
                     runCatching { tcpLanMuxer?.writeVideoConfig(data, presentationTimeUs) }
@@ -858,6 +877,7 @@ class StreamSession(
             compositor = newCompositor
             currentWidth = newW
             currentHeight = newH
+            rtmpMuxer?.setVideoResolution(newW, newH, config.fps)
 
             newEncoder.start()
             newEncoder.requestKeyFrame()

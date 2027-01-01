@@ -1,6 +1,7 @@
 package dev.livora.core.pipeline.impl
 
 import android.media.MediaCodec
+import android.media.MediaFormat
 import android.util.Log
 import com.pedro.common.ConnectChecker
 import com.pedro.rtmp.rtmp.RtmpClient
@@ -16,18 +17,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 private const val TAG = "[LivoraRtmp]"
 
 /**
- * RTMP implementation of [StreamMuxer] using pedroSG94's RootEncoder transport layer.
+ * RTMP / RTMPS implementation of [StreamMuxer] using pedroSG94's RootEncoder 2.4.8 transport.
  *
- * Only uses the library's RTMP packetizer and socket transport — the entire capture and
- * encode pipeline is our own (MediaProjection -> OpenGL -> MediaCodec).
+ * Only uses the library's RTMP/RTMPS socket & FLV packetizer -- capture and encoding stay
+ * in Livora's own MediaProjection -> OpenGL -> MediaCodec pipeline.
  *
- * Important API notes for RootEncoder 2.4.8:
- *   - [RtmpClient.connect] is VOID and async — result arrives via [ConnectChecker] callbacks.
- *   - [RtmpClient.sendVideo] expects a [ByteBuffer] + [MediaCodec.BufferInfo].
- *   - SPS/PPS must be provided via [RtmpClient.setVideoInfo] before the first frame.
- *   - [ConnectChecker.onAuthSuccess] takes NO arguments (parent BitrateChecker provides onNewBitrate).
- *
- * Connection events are forwarded to [onConnectionEvent] for the session state machine.
+ * Safety & protocol guarantees:
+ * - Stream keys are NEVER written to logs (all URLs are redacted after the last '/').
+ * - Video resolution, FPS, audio config, and SPS/PPS are cached and reapplied cleanly
+ *   whether they arrive before or after connect() (including on reconnects).
+ * - Video frames are gated until SPS/PPS have been delivered to RtmpClient so ingest
+ *   servers never receive malformed frames without an AVC sequence header.
  */
 class RtmpStreamMuxer(
     private val onConnectionEvent: (RtmpConnectionEvent) -> Unit
@@ -35,37 +35,54 @@ class RtmpStreamMuxer(
 
     private var rtmpClient: RtmpClient? = null
     private val _isConnected = AtomicBoolean(false)
+    private val videoInfoSet = AtomicBoolean(false)
+    private val audioInfoSet = AtomicBoolean(false)
+    private val configLock = Any()
+
+    // Cached stream metadata so connect()/reconnect() always applies complete headers
+    private var pendingWidth: Int = 0
+    private var pendingHeight: Int = 0
+    private var pendingFps: Int = 0
+    private var pendingSampleRate: Int = 0
+    private var pendingIsStereo: Boolean = true
+    private var pendingSps: ByteArray? = null
+    private var pendingPps: ByteArray? = null
 
     override val isConnected: Boolean get() = _isConnected.get()
 
     private val checker = object : ConnectChecker {
         override fun onConnectionStarted(url: String) {
-            Log.i(TAG, "[INFO] RTMP connecting to $url")
+            Log.i(TAG, "[INFO] RTMP connecting to ${redactUrl(url)}")
         }
+
         override fun onConnectionSuccess() {
             _isConnected.set(true)
-            Log.i(TAG, "[INFO] RTMP connected")
+            Log.i(TAG, "[PASS] RTMP connected")
             onConnectionEvent(RtmpConnectionEvent.Connected)
         }
+
         override fun onConnectionFailed(reason: String) {
             _isConnected.set(false)
             Log.w(TAG, "[WARN] RTMP connection failed: $reason")
             onConnectionEvent(RtmpConnectionEvent.Failed(reason))
         }
+
         override fun onNewBitrate(bitrate: Long) {
-            Log.i(TAG, "[INFO] RTMP measured bitrate: ${bitrate / 1000}kbps")
             onConnectionEvent(RtmpConnectionEvent.BitrateUpdate(bitrate))
         }
+
         override fun onDisconnect() {
             _isConnected.set(false)
             Log.w(TAG, "[WARN] RTMP disconnected")
             onConnectionEvent(RtmpConnectionEvent.Disconnected)
         }
+
         override fun onAuthError() {
             _isConnected.set(false)
-            Log.e(TAG, "[FAIL] RTMP auth error — stream key rejected")
+            Log.e(TAG, "[FAIL] RTMP auth error -- stream key rejected")
             onConnectionEvent(RtmpConnectionEvent.AuthRejected)
         }
+
         override fun onAuthSuccess() {
             Log.i(TAG, "[INFO] RTMP auth success")
         }
@@ -75,30 +92,131 @@ class RtmpStreamMuxer(
         val endpoint = destination as? StreamDestination.RtmpEndpoint
             ?: throw MuxerConnectionException("RtmpStreamMuxer requires an RtmpEndpoint destination")
 
+        val cleanBase = endpoint.url.trim().trimEnd('/')
+        val cleanKey = endpoint.streamKey.trim().trimStart('/')
+        if (!cleanBase.startsWith("rtmp://", ignoreCase = true) &&
+            !cleanBase.startsWith("rtmps://", ignoreCase = true)
+        ) {
+            throw MuxerConnectionException("Invalid RTMP URL scheme. Use rtmp:// or rtmps://")
+        }
+        if (cleanKey.isBlank()) {
+            throw MuxerConnectionException("Stream key is empty")
+        }
+
+        val fullUrl = "$cleanBase/$cleanKey"
         val client = RtmpClient(checker)
         rtmpClient = client
+        videoInfoSet.set(false)
+        audioInfoSet.set(false)
+        applyCachedConfig(client)
 
-        // Provide stream resolution metadata before connecting
-        // These are set after encoder configure via setVideoInfo()
-        val rtmpUrl = "${endpoint.url}/${endpoint.streamKey}"
-        Log.i(TAG, "[INFO] RTMP connect() -> $rtmpUrl")
-        client.connect(rtmpUrl)
-        // Result arrives asynchronously via ConnectChecker.onConnectionSuccess / onConnectionFailed
-    }
-
-    /**
-     * Must be called with the SPS and PPS NAL units from the encoder output format
-     * before the first [writeVideo] call. Provides codec parameters to the RTMP ingest.
-     */
-    fun setVideoInfo(sps: ByteBuffer, pps: ByteBuffer) {
-        // RtmpClient.setVideoInfo takes sps, pps, and an optional vps (for HEVC; null for H.264)
-        rtmpClient?.setVideoInfo(sps, pps, ByteBuffer.allocate(0))
-        Log.i(TAG, "[INFO] RTMP video info set (SPS/PPS delivered)")
+        Log.i(TAG, "[INFO] Connecting to $cleanBase/[REDACTED]")
+        client.connect(fullUrl)
     }
 
     fun setVideoResolution(width: Int, height: Int, fps: Int) {
-        rtmpClient?.setVideoResolution(width, height)
-        rtmpClient?.setFps(fps)
+        synchronized(configLock) {
+            pendingWidth = width
+            pendingHeight = height
+            pendingFps = fps
+            rtmpClient?.let { client ->
+                client.setVideoResolution(width, height)
+                client.setFps(fps)
+            }
+        }
+        Log.i(TAG, "[INFO] RTMP video resolution set: ${width}x${height} @ ${fps}fps")
+    }
+
+    fun setAudioInfo(sampleRate: Int, isStereo: Boolean) {
+        synchronized(configLock) {
+            pendingSampleRate = sampleRate
+            pendingIsStereo = isStereo
+            rtmpClient?.let { client ->
+                client.setAudioInfo(sampleRate, isStereo)
+                audioInfoSet.set(true)
+            }
+        }
+        Log.i(TAG, "[INFO] RTMP audio info set: ${sampleRate}Hz stereo=$isStereo")
+    }
+
+    /**
+     * Set raw H.264 SPS and PPS NAL units (without Annex-B start codes).
+     */
+    fun setVideoInfo(sps: ByteArray, pps: ByteArray) {
+        val cleanSps = stripStartCode(sps)
+        val cleanPps = stripStartCode(pps)
+        if (cleanSps.isEmpty() || cleanPps.isEmpty()) return
+        synchronized(configLock) {
+            pendingSps = cleanSps.copyOf()
+            pendingPps = cleanPps.copyOf()
+            rtmpClient?.let { client ->
+                client.setVideoInfo(
+                    ByteBuffer.wrap(cleanSps.copyOf()),
+                    ByteBuffer.wrap(cleanPps.copyOf()),
+                    ByteBuffer.allocate(0)
+                )
+                videoInfoSet.set(true)
+            }
+        }
+        Log.i(TAG, "[INFO] RTMP H.264 SPS/PPS set (sps=${cleanSps.size}B pps=${cleanPps.size}B)")
+    }
+
+    /**
+     * Extract H.264 SPS (`csd-0`) and PPS (`csd-1`) from a MediaCodec output [MediaFormat].
+     * Handles both separate csd-0/csd-1 buffers and combined Annex-B csd-0 buffers.
+     */
+    fun setVideoInfoFromFormat(format: MediaFormat) {
+        val csd0 = readByteBuffer(format, "csd-0")
+        val csd1 = readByteBuffer(format, "csd-1")
+        when {
+            csd0 != null && csd1 != null -> setVideoInfo(csd0, csd1)
+            csd0 != null -> setVideoInfoFromAnnexB(csd0)
+        }
+    }
+
+    /**
+     * Parse H.264 SPS (NAL type 7) and PPS (NAL type 8) from an Annex-B codec-config buffer.
+     */
+    fun setVideoInfoFromAnnexB(data: ByteArray) {
+        val nals = splitAnnexBNals(data)
+        var sps: ByteArray? = null
+        var pps: ByteArray? = null
+        for (nal in nals) {
+            if (nal.isEmpty()) continue
+            val nalType = nal[0].toInt() and 0x1F
+            when (nalType) {
+                7 -> sps = nal
+                8 -> pps = nal
+            }
+        }
+        if (sps != null && pps != null) {
+            setVideoInfo(sps, pps)
+        }
+    }
+
+    private fun applyCachedConfig(client: RtmpClient) {
+        synchronized(configLock) {
+            if (pendingWidth > 0 && pendingHeight > 0) {
+                client.setVideoResolution(pendingWidth, pendingHeight)
+            }
+            if (pendingFps > 0) {
+                client.setFps(pendingFps)
+            }
+            if (pendingSampleRate > 0) {
+                client.setAudioInfo(pendingSampleRate, pendingIsStereo)
+                audioInfoSet.set(true)
+            }
+            val sps = pendingSps
+            val pps = pendingPps
+            if (sps != null && pps != null && sps.isNotEmpty() && pps.isNotEmpty()) {
+                client.setVideoInfo(
+                    ByteBuffer.wrap(sps.copyOf()),
+                    ByteBuffer.wrap(pps.copyOf()),
+                    ByteBuffer.allocate(0)
+                )
+                videoInfoSet.set(true)
+            }
+        }
     }
 
     override suspend fun writeVideo(
@@ -107,7 +225,7 @@ class RtmpStreamMuxer(
         isKeyFrame: Boolean
     ): Unit = withContext(Dispatchers.IO) {
         val client = rtmpClient ?: return@withContext
-        if (!_isConnected.get()) return@withContext
+        if (!_isConnected.get() || !videoInfoSet.get()) return@withContext
         try {
             val buf = ByteBuffer.wrap(data)
             val info = MediaCodec.BufferInfo().apply {
@@ -126,7 +244,7 @@ class RtmpStreamMuxer(
     override suspend fun writeAudio(data: ByteArray, presentationTimeUs: Long): Unit =
         withContext(Dispatchers.IO) {
             val client = rtmpClient ?: return@withContext
-            if (!_isConnected.get()) return@withContext
+            if (!_isConnected.get() || !audioInfoSet.get()) return@withContext
             runCatching {
                 val buf = ByteBuffer.wrap(data)
                 val info = MediaCodec.BufferInfo().apply {
@@ -141,9 +259,70 @@ class RtmpStreamMuxer(
 
     override suspend fun disconnect(): Unit = withContext(Dispatchers.IO) {
         _isConnected.set(false)
+        videoInfoSet.set(false)
+        audioInfoSet.set(false)
         rtmpClient?.disconnect()
         rtmpClient = null
         Log.i(TAG, "[INFO] RTMP disconnected cleanly")
+    }
+
+    companion object {
+        fun redactUrl(url: String): String {
+            val trimmed = url.trim().trimEnd('/')
+            val lastSlash = trimmed.lastIndexOf('/')
+            return if (lastSlash > 8) "${trimmed.substring(0, lastSlash)}/[REDACTED]" else trimmed
+        }
+
+        private fun readByteBuffer(format: MediaFormat, key: String): ByteArray? {
+            if (!format.containsKey(key)) return null
+            val buf = format.getByteBuffer(key) ?: return null
+            val dup = buf.duplicate()
+            val out = ByteArray(dup.remaining())
+            dup.get(out)
+            return out.takeIf { it.isNotEmpty() }
+        }
+
+        private fun stripStartCode(data: ByteArray): ByteArray {
+            return when {
+                data.size >= 4 && data[0] == 0.toByte() && data[1] == 0.toByte() &&
+                    data[2] == 0.toByte() && data[3] == 1.toByte() -> data.copyOfRange(4, data.size)
+                data.size >= 3 && data[0] == 0.toByte() && data[1] == 0.toByte() &&
+                    data[2] == 1.toByte() -> data.copyOfRange(3, data.size)
+                else -> data
+            }
+        }
+
+        private fun splitAnnexBNals(data: ByteArray): List<ByteArray> {
+            val starts = mutableListOf<Pair<Int, Int>>() // (startIdx, headerLen)
+            var i = 0
+            while (i + 3 <= data.size) {
+                if (i + 4 <= data.size &&
+                    data[i] == 0.toByte() && data[i + 1] == 0.toByte() &&
+                    data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte()
+                ) {
+                    starts.add(i to 4)
+                    i += 4
+                } else if (data[i] == 0.toByte() && data[i + 1] == 0.toByte() &&
+                    data[i + 2] == 1.toByte()
+                ) {
+                    starts.add(i to 3)
+                    i += 3
+                } else {
+                    i++
+                }
+            }
+            if (starts.isEmpty()) return listOf(data)
+            val result = mutableListOf<ByteArray>()
+            for (idx in starts.indices) {
+                val (startPos, headerLen) = starts[idx]
+                val payloadStart = startPos + headerLen
+                val payloadEnd = if (idx + 1 < starts.size) starts[idx + 1].first else data.size
+                if (payloadEnd > payloadStart) {
+                    result.add(data.copyOfRange(payloadStart, payloadEnd))
+                }
+            }
+            return result
+        }
     }
 }
 

@@ -15,6 +15,7 @@ import dev.livora.core.reliability.EndCause
 import dev.livora.core.reliability.StreamState
 import dev.livora.core.service.StreamingForegroundService
 import dev.livora.core.session.CaptureMode
+import dev.livora.core.session.StreamPlatform
 import dev.livora.core.session.StreamPreset
 import dev.livora.core.session.StreamSession
 import dev.livora.core.session.StreamSessionConfig
@@ -47,7 +48,9 @@ data class StreamUiState(
     val enableGameAudio: Boolean = true,
     val enableMicAudio: Boolean = true,
     val hasStreamKey: Boolean = false,
-    val rtmpUrl: String = "rtmp://a.rtmp.youtube.com/live2",
+    val selectedPlatform: StreamPlatform = StreamPlatform.YOUTUBE,
+    val platformSaved: Map<StreamPlatform, Boolean> = emptyMap(),
+    val rtmpUrl: String = StreamPlatform.YOUTUBE.defaultUrl,
 
     // Phase 4A user-unlocked performance controls (real hardware-probed values)
     val codecChoice: VideoCodecChoice = VideoCodecChoice.H264,
@@ -87,28 +90,38 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     private var stateJob: kotlinx.coroutines.Job? = null
     private var bitrateJob: kotlinx.coroutines.Job? = null
     private var rttJob: kotlinx.coroutines.Job? = null
+    private var errorJob: kotlinx.coroutines.Job? = null
     private var notifJob: kotlinx.coroutines.Job? = null
 
     private fun cancelSessionJobs() {
         stateJob?.cancel()
         bitrateJob?.cancel()
         rttJob?.cancel()
+        errorJob?.cancel()
         notifJob?.cancel()
         stateJob = null
         bitrateJob = null
         rttJob = null
+        errorJob = null
         notifJob = null
     }
 
     init {
         // Load EncryptedSharedPreferences & hardware codec/display probes off the main thread.
         viewModelScope.launch(Dispatchers.IO) {
-            val savedKey = runCatching { streamKeyStore.hasStreamKey }.getOrDefault(false)
+            val platform = runCatching { streamKeyStore.selectedPlatform() }.getOrDefault(StreamPlatform.YOUTUBE)
+            val savedMap = StreamPlatform.entries.associateWith { p ->
+                runCatching { streamKeyStore.hasCredentials(p) }.getOrDefault(false)
+            }
+            val savedUrl = runCatching { streamKeyStore.rtmpUrl(platform) }.getOrNull() ?: platform.defaultUrl
             val hevcOk = StreamSessionConfig.hasHardwareHevcEncoder()
             val maxHz = StreamSessionConfig.maxDisplayRefreshRate(application)
             _uiState.update {
                 it.copy(
-                    hasStreamKey = savedKey,
+                    selectedPlatform = platform,
+                    platformSaved = savedMap,
+                    hasStreamKey = savedMap[platform] == true,
+                    rtmpUrl = savedUrl,
                     hevcSupported = hevcOk,
                     maxDisplayFps = maxHz
                 )
@@ -179,7 +192,14 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setCustomBitrateMbps(mbps: Int) {
-        _uiState.update { it.copy(customBitrateMbps = mbps.coerceIn(5, 100)) }
+        _uiState.update { current ->
+            val clamped = if (current.targetMode == StreamTargetMode.RTMP_ONLY) {
+                mbps.coerceIn(current.selectedPlatform.minBitrateMbps, current.selectedPlatform.maxBitrateMbps)
+            } else {
+                mbps.coerceIn(5, 100)
+            }
+            current.copy(customBitrateMbps = clamped)
+        }
     }
 
     fun setThermalMode(mode: ThermalMode) {
@@ -194,12 +214,48 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 current.availablePresets
             }
+            val p = current.selectedPlatform
+            val nextFps = if (mode == StreamTargetMode.RTMP_ONLY) {
+                current.selectedFps.coerceAtMost(60)
+            } else {
+                current.selectedFps
+            }
+            val nextBitrate = if (mode == StreamTargetMode.RTMP_ONLY) {
+                p.defaultBitrateMbps
+            } else {
+                (presets.firstOrNull()?.bitrateBps?.div(1_000_000) ?: current.customBitrateMbps).coerceIn(5, 100)
+            }
             current.copy(
                 targetMode = mode,
                 availablePresets = presets,
                 selectedPreset = presets.firstOrNull() ?: current.selectedPreset,
+                selectedFps = nextFps,
+                customBitrateMbps = nextBitrate,
                 error = null
             )
+        }
+    }
+
+    fun selectPlatform(platform: StreamPlatform) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { streamKeyStore.saveSelectedPlatform(platform) }
+            val savedUrl = runCatching { streamKeyStore.rtmpUrl(platform) }.getOrNull() ?: platform.defaultUrl
+            val hasCreds = runCatching { streamKeyStore.hasCredentials(platform) }.getOrDefault(false)
+            _uiState.update { current ->
+                current.copy(
+                    selectedPlatform = platform,
+                    rtmpUrl = savedUrl,
+                    hasStreamKey = hasCreds,
+                    platformSaved = current.platformSaved + (platform to hasCreds),
+                    selectedFps = current.selectedFps.coerceAtMost(60),
+                    customBitrateMbps = if (current.targetMode == StreamTargetMode.RTMP_ONLY) {
+                        platform.defaultBitrateMbps
+                    } else {
+                        current.customBitrateMbps
+                    },
+                    error = null
+                )
+            }
         }
     }
 
@@ -258,12 +314,34 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun saveStreamKey(rtmpUrl: String, streamKey: String) {
+        val platform = _uiState.value.selectedPlatform
         try {
-            streamKeyStore.save(rtmpUrl, streamKey)
-            _uiState.update { it.copy(hasStreamKey = true, rtmpUrl = rtmpUrl, error = null) }
-            Log.i(TAG, "[INFO] Stream key saved")
+            streamKeyStore.save(platform, rtmpUrl, streamKey)
+            val cleanUrl = rtmpUrl.trim().trimEnd('/')
+            _uiState.update { current ->
+                current.copy(
+                    hasStreamKey = true,
+                    platformSaved = current.platformSaved + (platform to true),
+                    rtmpUrl = cleanUrl,
+                    error = null
+                )
+            }
+            Log.i(TAG, "[INFO] Saved stream credentials for ${platform.id}")
         } catch (e: IllegalArgumentException) {
             _uiState.update { it.copy(error = e.message) }
+        }
+    }
+
+    fun clearStreamKey() {
+        val platform = _uiState.value.selectedPlatform
+        runCatching { streamKeyStore.clear(platform) }
+        _uiState.update { current ->
+            current.copy(
+                hasStreamKey = false,
+                platformSaved = current.platformSaved + (platform to false),
+                rtmpUrl = platform.defaultUrl,
+                error = null
+            )
         }
     }
 
@@ -332,12 +410,13 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             StreamTargetMode.RTMP_ONLY -> {
-                val rtmpUrl = streamKeyStore.rtmpUrl() ?: run {
-                    _uiState.update { it.copy(error = "Stream destination not configured") }
+                val platform = ui.selectedPlatform
+                val rtmpUrl = streamKeyStore.rtmpUrl(platform) ?: run {
+                    _uiState.update { it.copy(error = "Enter the ${platform.label} Stream URL first") }
                     return false
                 }
-                val streamKey = streamKeyStore.streamKey() ?: run {
-                    _uiState.update { it.copy(error = "Stream key not set") }
+                val streamKey = streamKeyStore.streamKey(platform) ?: run {
+                    _uiState.update { it.copy(error = "Enter your ${platform.label} Stream Key first") }
                     return false
                 }
                 StreamDestination.RtmpEndpoint(url = rtmpUrl, streamKey = streamKey)
@@ -355,11 +434,7 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             enableMicAudio = ui.enableMicAudio,
             codecChoice = ui.codecChoice,
             fpsOverride = ui.selectedFps,
-            bitrateBpsOverride = if (ui.targetMode == StreamTargetMode.PC_USB || ui.targetMode == StreamTargetMode.PC_LAN) {
-                ui.customBitrateMbps * 1_000_000
-            } else {
-                null
-            },
+            bitrateBpsOverride = ui.customBitrateMbps * 1_000_000,
             thermalMode = ui.thermalMode
         )
         // Match real phone display aspect/orientation in USB Capture Card mode (no wasted sidebars!).
@@ -395,6 +470,12 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
 
         rttJob = session.rttMs.onEach { ms ->
             _uiState.update { it.copy(rttMs = ms) }
+        }.launchIn(viewModelScope)
+
+        errorJob = session.lastError.onEach { msg ->
+            if (msg != null) {
+                _uiState.update { it.copy(error = msg) }
+            }
         }.launchIn(viewModelScope)
 
         notifJob = viewModelScope.launch {
@@ -482,7 +563,7 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
         val link = when (ui.targetMode) {
             StreamTargetMode.PC_USB -> "USB"
             StreamTargetMode.PC_LAN -> "Wi-Fi"
-            StreamTargetMode.RTMP_ONLY -> "RTMP"
+            StreamTargetMode.RTMP_ONLY -> ui.selectedPlatform.label
         }
         val res = session.liveResolution()
         val fps = session.targetFps()
