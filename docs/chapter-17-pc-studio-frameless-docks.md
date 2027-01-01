@@ -34,5 +34,11 @@ Following live Windows screenshots of PC Studio Phase 1 (`h264_nvenc`, WASAPI Lo
 - **Fixed Title Bar Click Interception:** Removed `top_resp.response.interact(Sense::click_and_drag())` which previously intercepted clicks over title bar buttons and menus; dragging/double-click maximize now lives strictly on an empty middle spacer.
 - **Crisp Vector Windows 11 Controls & Exact Emblem:** Replaced ASCII `_` / `[ ]` / `X` buttons with drawn vector lines (Minimize, Maximize, Restore, Close) and updated the title bar emblem to match Android's exact 24x24 `ic_stream_notification.xml` "The Bridge" geometry.
 - **DPI & Taskbar Work-Area Fit:** Added Win32 `get_work_area()` (`SPI_GETWORKAREA`), lowered default window size to `1120x640`, and implemented custom work-area maximize so frameless windows never crop behind the Windows taskbar at 125%/150% DPI scaling.
-- **Minimal, Non-Bloated Studio Layout:** Switched title bar mode tabs to clean underline indicators (`Studio` / `Phone`), compacted the bottom dock (`178px` default) to crisp `SOURCES`, `AUDIO`, and `STREAM` summaries, and moved detailed URLs/keys/encoder/FPS/bitrate options into the draggable `Settings` dialog.
+- **Minimal, Non-Bloated Studio Layout:** Switched title bar mode tabs to clean underline indicators (`Studio` / `Phone`), compacted the bottom dock to crisp `SOURCES`, `AUDIO`, and `STREAM` summaries, and moved detailed URLs/keys/encoder/FPS/bitrate options into the draggable `Settings` dialog.
+- **Full Workspace Drag, Resize & Customization:**
+  - Visible `10px` horizontal and vertical drag splitters with centered grip indicators smoothly resize Preview vs Dock across the full window (no 50% cap).
+  - Switch dock placement anytime (**Bottom**, **Left**, or **Right**) via `Panels` or `Settings -> Layout`.
+  - Reorder panels inside the dock (`<` / `>`), hide/show any panel, or `Pop` out **Preview**, **Sources**, **Audio**, **Stream**, and **Stats** as independent draggable/resizable floating windows.
+  - Added preview zoom presets (`50%`, `75%`, `Fit`), live UI scaling (`85%`, `100%`, `115%` via `ctx.set_zoom_factor`), and all **8 frameless window resize edges/corners** (`N`, `S`, `E`, `W`, `NW`, `NE`, `SW`, `SE`).
+
 

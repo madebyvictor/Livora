@@ -9,7 +9,10 @@ pub mod encoder;
 pub mod engine;
 pub mod win32_sys;
 
-pub use config::{CaptureSourceKind, OutputResolution, PlatformId, SavedDestination, StudioConfig, StudioScene};
+pub use config::{
+    CaptureSourceKind, DockPosition, OutputResolution, PanelId, PlatformId, SavedDestination,
+    StudioConfig, StudioScene,
+};
 pub use encoder::{build_ffmpeg_args, default_pc_recordings_dir, escape_tee_path, probe_encoders, EncoderInfo, EncoderProbeResult, StreamJobSpec};
 pub use engine::{PcStreamEngine, PcStreamStats};
 pub use win32_sys::{

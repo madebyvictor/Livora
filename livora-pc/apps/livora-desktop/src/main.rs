@@ -349,6 +349,9 @@ impl eframe::App for LivoraDesktopApp {
                     });
                     if self.mode == AppMode::PcStudio {
                         ui.menu_button(egui::RichText::new("Panels").color(STONE).size(11.5), |ui| {
+                            if ui.checkbox(&mut self.studio.config.preview_enabled, "Preview").changed() {
+                                self.studio.config.save();
+                            }
                             if ui.checkbox(&mut self.studio.config.show_scenes_panel, "Sources").changed() {
                                 self.studio.config.save();
                             }
@@ -360,7 +363,32 @@ impl eframe::App for LivoraDesktopApp {
                             }
                             ui.checkbox(&mut self.studio.show_stats, "Stats");
                             ui.separator();
+                            ui.label(egui::RichText::new("Dock Position").small().color(STONE));
+                            ui.horizontal(|ui| {
+                                for (pos, lbl) in [
+                                    (livora_capture::DockPosition::Bottom, "Bottom"),
+                                    (livora_capture::DockPosition::Left, "Left"),
+                                    (livora_capture::DockPosition::Right, "Right"),
+                                ] {
+                                    if ui.selectable_label(self.studio.config.dock_position == pos, lbl).clicked() {
+                                        self.studio.config.dock_position = pos;
+                                        self.studio.config.dock_height = if pos == livora_capture::DockPosition::Bottom { 220.0 } else { 280.0 };
+                                        self.studio.config.save();
+                                    }
+                                }
+                            });
+                            ui.label(egui::RichText::new("UI Scale").small().color(STONE));
+                            ui.horizontal(|ui| {
+                                for (sc, lbl) in [(0.85_f32, "85%"), (1.0, "100%"), (1.15, "115%")] {
+                                    if ui.selectable_label((self.studio.config.ui_scale - sc).abs() < 0.04, lbl).clicked() {
+                                        self.studio.config.ui_scale = sc;
+                                        self.studio.config.save();
+                                    }
+                                }
+                            });
+                            ui.separator();
                             if ui.button("Pop Out All").clicked() {
+                                self.studio.config.float_preview = true;
                                 self.studio.config.float_scenes_panel = true;
                                 self.studio.config.float_audio_panel = true;
                                 self.studio.config.float_output_panel = true;
@@ -453,27 +481,47 @@ impl eframe::App for LivoraDesktopApp {
             }
         }
 
-        // Borderless resize handle on bottom-right corner
+        // Apply live user UI scale smoothly only when changed
+        let desired_scale = self.studio.config.ui_scale.clamp(0.8, 1.35);
+        if (ctx.zoom_factor() - desired_scale).abs() > 0.01 {
+            ctx.set_zoom_factor(desired_scale);
+        }
+
+        // Full 8-edge/corner frameless window resize handles (N, S, E, W, NW, NE, SW, SE)
         if !self.is_fullscreen && !self.is_maximized {
             let sr = ctx.screen_rect();
-            let corner = egui::Rect::from_min_max(sr.right_bottom() - egui::vec2(14.0, 14.0), sr.right_bottom());
-            let grip_id = egui::Id::new("livora_win_resize");
-            egui::Area::new(grip_id)
-                .order(egui::Order::Foreground)
-                .fixed_pos(corner.min)
-                .show(ctx, |ui| {
-                    let (r, resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::drag());
-                    ui.painter().line_segment(
-                        [r.left_bottom() + egui::vec2(4.0, -2.0), r.right_top() + egui::vec2(-2.0, 4.0)],
-                        egui::Stroke::new(1.0_f32, STONE),
-                    );
-                    if resp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-                    }
-                    if resp.drag_started() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(egui::ResizeDirection::SouthEast));
-                    }
-                });
+            let t = 4.0_f32;
+            let c = 12.0_f32;
+            let zones = [
+                ("rz_n", egui::Rect::from_min_max(egui::pos2(sr.left() + c, sr.top()), egui::pos2(sr.right() - c, sr.top() + t)), egui::CursorIcon::ResizeVertical, egui::ResizeDirection::North),
+                ("rz_s", egui::Rect::from_min_max(egui::pos2(sr.left() + c, sr.bottom() - t), egui::pos2(sr.right() - c, sr.bottom())), egui::CursorIcon::ResizeVertical, egui::ResizeDirection::South),
+                ("rz_w", egui::Rect::from_min_max(egui::pos2(sr.left(), sr.top() + c), egui::pos2(sr.left() + t, sr.bottom() - c)), egui::CursorIcon::ResizeHorizontal, egui::ResizeDirection::West),
+                ("rz_e", egui::Rect::from_min_max(egui::pos2(sr.right() - t, sr.top() + c), egui::pos2(sr.right(), sr.bottom() - c)), egui::CursorIcon::ResizeHorizontal, egui::ResizeDirection::East),
+                ("rz_nw", egui::Rect::from_min_max(sr.left_top(), sr.left_top() + egui::vec2(c, c)), egui::CursorIcon::ResizeNwSe, egui::ResizeDirection::NorthWest),
+                ("rz_ne", egui::Rect::from_min_max(egui::pos2(sr.right() - c, sr.top()), egui::pos2(sr.right(), sr.top() + c)), egui::CursorIcon::ResizeNeSw, egui::ResizeDirection::NorthEast),
+                ("rz_sw", egui::Rect::from_min_max(egui::pos2(sr.left(), sr.bottom() - c), egui::pos2(sr.left() + c, sr.bottom())), egui::CursorIcon::ResizeNeSw, egui::ResizeDirection::SouthWest),
+                ("rz_se", egui::Rect::from_min_max(sr.right_bottom() - egui::vec2(c, c), sr.right_bottom()), egui::CursorIcon::ResizeNwSe, egui::ResizeDirection::SouthEast),
+            ];
+            for (id_s, zrect, cursor, dir) in zones {
+                egui::Area::new(egui::Id::new(id_s))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(zrect.min)
+                    .show(ctx, |ui| {
+                        let (r, resp) = ui.allocate_exact_size(zrect.size(), egui::Sense::drag());
+                        if id_s == "rz_se" {
+                            ui.painter().line_segment(
+                                [r.left_bottom() + egui::vec2(3.0, -2.0), r.right_top() + egui::vec2(-2.0, 3.0)],
+                                egui::Stroke::new(1.0_f32, STONE),
+                            );
+                        }
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(cursor);
+                        }
+                        if resp.drag_started() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                        }
+                    });
+            }
         }
 
         if self.mode == AppMode::PcStudio {

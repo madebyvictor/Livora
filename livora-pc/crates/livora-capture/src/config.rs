@@ -147,6 +147,34 @@ pub struct StudioScene {
     pub show_phone_source: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DockPosition {
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Default for DockPosition {
+    fn default() -> Self {
+        Self::Bottom
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PanelId {
+    Sources,
+    Audio,
+    Stream,
+}
+
+fn default_panel_order() -> Vec<PanelId> {
+    vec![PanelId::Sources, PanelId::Audio, PanelId::Stream]
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudioConfig {
     pub active_scene: String,
@@ -189,11 +217,21 @@ pub struct StudioConfig {
     pub float_audio_panel: bool,
     #[serde(default)]
     pub float_output_panel: bool,
+    #[serde(default)]
+    pub float_preview: bool,
+    #[serde(default)]
+    pub dock_position: DockPosition,
+    #[serde(default = "default_panel_order")]
+    pub panel_order: Vec<PanelId>,
+    #[serde(default = "default_one")]
+    pub preview_zoom: f32,
+    #[serde(default = "default_one")]
+    pub ui_scale: f32,
     pub destinations: BTreeMap<PlatformId, SavedDestination>,
 }
 
 fn default_dock_height() -> f32 {
-    178.0
+    220.0
 }
 fn default_split_a() -> f32 {
     0.32
@@ -264,6 +302,11 @@ impl Default for StudioConfig {
             float_scenes_panel: false,
             float_audio_panel: false,
             float_output_panel: false,
+            float_preview: false,
+            dock_position: DockPosition::Bottom,
+            panel_order: default_panel_order(),
+            preview_zoom: 1.0,
+            ui_scale: 1.0,
             destinations,
         }
     }
