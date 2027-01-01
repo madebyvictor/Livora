@@ -27,13 +27,18 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import dev.livora.R
 import dev.livora.core.session.ChatOverlayConfig
 import dev.livora.core.session.ChatOverlayStore
+import dev.livora.core.session.ChatPlatform
+import dev.livora.core.session.LiveChatMessage
+import dev.livora.core.session.YouTubeLiveChatClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -112,11 +117,15 @@ class OverlayControllerService : Service() {
     private var statsView: TextView? = null
     private var statsParams: WindowManager.LayoutParams? = null
 
-    // Lazy floating WebView live chat
+    // Lazy floating live chat (native InnerTube for YouTube; desktop-UA WebView for Kick/Twitch)
     private var chatContainer: FrameLayout? = null
     private var chatHeader: LinearLayout? = null
     private var chatResizeHandle: View? = null
     private var chatWebView: WebView? = null
+    private var chatScrollView: ScrollView? = null
+    private var chatMessagesLayout: LinearLayout? = null
+    private var chatStatusText: TextView? = null
+    private var ytChatJob: Job? = null
     private var chatParams: WindowManager.LayoutParams? = null
     private var chatVisible = false
     private var chatLocked = true
@@ -187,9 +196,14 @@ class OverlayControllerService : Service() {
             ACTION_REFRESH_CHAT -> {
                 chatConfig = chatStore.load()
                 if (chatVisible) {
-                    chatWebView?.let { applyChatOpacity() }
-                    val url = chatConfig.activeUrl
-                    if (url != null) chatWebView?.loadUrl(url)
+                    applyChatOpacity()
+                    if (chatConfig.platform == ChatPlatform.YOUTUBE) {
+                        val vid = ChatOverlayConfig.extractYouTubeVideoId(chatConfig.youtubeInput)
+                        if (vid != null) attachNativeYouTubeChatWindow(vid)
+                    } else {
+                        val url = chatConfig.activeUrl
+                        if (url != null) attachWebChatWindow(url)
+                    }
                 }
             }
         }
@@ -579,7 +593,16 @@ class OverlayControllerService : Service() {
             return
         }
         chatLocked = chatConfig.locked
-        attachChatWindow(url)
+        if (chatConfig.platform == ChatPlatform.YOUTUBE) {
+            val videoId = ChatOverlayConfig.extractYouTubeVideoId(chatConfig.youtubeInput)
+            if (videoId == null) {
+                Toast.makeText(this, "Enter a valid YouTube Video ID or live link in Setup", Toast.LENGTH_SHORT).show()
+                return
+            }
+            attachNativeYouTubeChatWindow(videoId)
+        } else {
+            attachWebChatWindow(url)
+        }
         updateButtonStates(currentTelemetry)
     }
 
@@ -596,12 +619,144 @@ class OverlayControllerService : Service() {
         updateButtonStates(currentTelemetry)
     }
 
-    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
-    private fun attachChatWindow(url: String) {
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachNativeYouTubeChatWindow(videoId: String) {
         val wm = windowManager ?: return
         destroyChatWindow()
 
-        val root = FrameLayout(this).apply {
+        val root = createChatRootFrame()
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+        }
+        val msgList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(28), dp(10), dp(10))
+        }
+        val statusTv = TextView(this).apply {
+            text = "Connecting to YouTube chat..."
+            setTextColor(COLOR_STONE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, chatConfig.fontSize.cssPx.toFloat() - 1f)
+            setShadowLayer(3f, 0f, 1f, COLOR_BLACK)
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        msgList.addView(statusTv)
+        scroll.addView(msgList)
+        root.addView(scroll, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+        val (header, resizeHandle) = addChatChrome(root, onReload = {
+            ytChatJob?.cancel()
+            msgList.removeAllViews()
+            msgList.addView(statusTv)
+            statusTv.visibility = View.VISIBLE
+            statusTv.text = "Reconnecting..."
+            startYouTubeChatLoop(videoId, scroll, msgList, statusTv)
+        })
+
+        val (cx, cy, cw, ch) = loadChatBounds()
+        val params = WindowManager.LayoutParams(
+            cw, ch, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            buildChatFlags(chatLocked), PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = cx; y = cy
+        }
+        bindChatDragAndResize(wm, root, header, resizeHandle, params)
+
+        runCatching {
+            wm.addView(root, params)
+            chatContainer = root
+            chatHeader = header
+            chatResizeHandle = resizeHandle
+            chatScrollView = scroll
+            chatMessagesLayout = msgList
+            chatStatusText = statusTv
+            chatParams = params
+            chatVisible = true
+            startYouTubeChatLoop(videoId, scroll, msgList, statusTv)
+            Log.i(TAG, "[INFO] Native YouTube chat opened (videoId=$videoId, locked=$chatLocked)")
+        }.onFailure { e ->
+            Log.e(TAG, "[FAIL] Failed to attach native YouTube chat: ${e.message}")
+        }
+    }
+
+    private fun startYouTubeChatLoop(
+        videoId: String,
+        scroll: ScrollView,
+        msgList: LinearLayout,
+        statusTv: TextView
+    ) {
+        ytChatJob?.cancel()
+        val client = YouTubeLiveChatClient(
+            videoId = videoId,
+            onStatus = { status ->
+                mainHandler.post {
+                    statusTv.text = status
+                    statusTv.visibility = if (msgList.childCount <= 1 || status.contains("Private", ignoreCase = true) ||
+                        status.contains("unavailable", ignoreCase = true) || status.contains("Could not", ignoreCase = true) ||
+                        status.contains("Disconnected", ignoreCase = true) || status.contains("ended", ignoreCase = true)
+                    ) {
+                        View.VISIBLE
+                    } else {
+                        View.GONE
+                    }
+                }
+            },
+            onMessages = { messages ->
+                mainHandler.post {
+                    appendChatMessages(scroll, msgList, statusTv, messages)
+                }
+            }
+        )
+        ytChatJob = serviceScope.launch {
+            client.run()
+        }
+    }
+
+    private fun appendChatMessages(
+        scroll: ScrollView,
+        msgList: LinearLayout,
+        statusTv: TextView,
+        messages: List<LiveChatMessage>
+    ) {
+        if (messages.isEmpty()) return
+        statusTv.visibility = View.GONE
+        val textSp = chatConfig.fontSize.cssPx.toFloat()
+        for (m in messages) {
+            val row = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
+                setTextColor(COLOR_MARBLE)
+                setShadowLayer(4f, 0f, 1.5f, COLOR_BLACK)
+                setPadding(0, dp(2), 0, dp(2))
+                val prefix = buildString {
+                    if (m.meta.isNotBlank()) append("[${m.meta}] ")
+                    if (m.author.isNotBlank()) append("${m.author}: ")
+                }
+                val spanned = android.text.SpannableStringBuilder(prefix + m.text).apply {
+                    if (prefix.isNotEmpty()) {
+                        setSpan(
+                            android.text.style.ForegroundColorSpan(COLOR_STONE),
+                            0, prefix.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                        setSpan(
+                            android.text.style.StyleSpan(Typeface.BOLD),
+                            0, prefix.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                    }
+                }
+                text = spanned
+            }
+            msgList.addView(row)
+        }
+        // Keep last 60 chat rows to keep memory flat during multi-hour streams
+        while (msgList.childCount > 61) {
+            val child = msgList.getChildAt(1)
+            msgList.removeView(child)
+        }
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun createChatRootFrame(): FrameLayout {
+        return FrameLayout(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 setColor(chatBgColor())
@@ -609,34 +764,9 @@ class OverlayControllerService : Service() {
                 cornerRadius = dp(8).toFloat()
             }
         }
+    }
 
-        val webView = WebView(this).apply {
-            setBackgroundColor(Color.TRANSPARENT)
-            isVerticalScrollBarEnabled = false
-            isHorizontalScrollBarEnabled = false
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                mediaPlaybackRequiresUserGesture = true
-                cacheMode = WebSettings.LOAD_DEFAULT
-                textZoom = 100
-            }
-            webChromeClient = WebChromeClient()
-            webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, loadedUrl: String?) {
-                    injectOledChatCss(view)
-                    mainHandler.postDelayed({ injectOledChatCss(view) }, 1600L)
-                }
-            }
-            loadUrl(url)
-        }
-        val webLp = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
-        )
-        root.addView(webView, webLp)
-
-        // Thin drag header (visible only when unlocked / Move mode)
+    private fun addChatChrome(root: FrameLayout, onReload: () -> Unit): Pair<LinearLayout, View> {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -655,7 +785,7 @@ class OverlayControllerService : Service() {
             setTextColor(COLOR_STONE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setPadding(dp(8), dp(2), dp(8), dp(2))
-            setOnClickListener { webView.reload() }
+            setOnClickListener { onReload() }
         }
         val closeBtn = TextView(this).apply {
             text = "Close"
@@ -672,7 +802,6 @@ class OverlayControllerService : Service() {
         header.addView(closeBtn)
         root.addView(header, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP))
 
-        // Bottom-right resize grip (visible only when unlocked)
         val resizeHandle = TextView(this).apply {
             text = "//"
             gravity = Gravity.CENTER
@@ -682,21 +811,17 @@ class OverlayControllerService : Service() {
             visibility = if (chatLocked) View.GONE else View.VISIBLE
         }
         root.addView(resizeHandle, FrameLayout.LayoutParams(dp(26), dp(22), Gravity.BOTTOM or Gravity.END))
+        return header to resizeHandle
+    }
 
-        val (cx, cy, cw, ch) = loadChatBounds()
-        val params = WindowManager.LayoutParams(
-            cw,
-            ch,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            buildChatFlags(chatLocked),
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = cx
-            y = cy
-        }
-
-        // Drag header listener
+    @SuppressLint("ClickableViewAccessibility")
+    private fun bindChatDragAndResize(
+        wm: WindowManager,
+        root: FrameLayout,
+        header: LinearLayout,
+        resizeHandle: View,
+        params: WindowManager.LayoutParams
+    ) {
         var dRawX = 0f; var dRawY = 0f; var dX = 0; var dY = 0
         header.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
@@ -708,15 +833,10 @@ class OverlayControllerService : Service() {
                     runCatching { wm.updateViewLayout(root, params) }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    saveChatBounds(params.x, params.y, params.width, params.height)
-                    true
-                }
+                MotionEvent.ACTION_UP -> { saveChatBounds(params.x, params.y, params.width, params.height); true }
                 else -> false
             }
         }
-
-        // Resize grip listener
         var rRawX = 0f; var rRawY = 0f; var rW = 0; var rH = 0
         resizeHandle.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
@@ -728,13 +848,52 @@ class OverlayControllerService : Service() {
                     runCatching { wm.updateViewLayout(root, params) }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    saveChatBounds(params.x, params.y, params.width, params.height)
-                    true
-                }
+                MotionEvent.ACTION_UP -> { saveChatBounds(params.x, params.y, params.width, params.height); true }
                 else -> false
             }
         }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    private fun attachWebChatWindow(url: String) {
+        val wm = windowManager ?: return
+        destroyChatWindow()
+
+        val root = createChatRootFrame()
+        val webView = WebView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                mediaPlaybackRequiresUserGesture = true
+                cacheMode = WebSettings.LOAD_DEFAULT
+                textZoom = 100
+                // Use desktop Chrome UA so Kick/Twitch popouts never hit mobile WebView blocks.
+                userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            }
+            webChromeClient = WebChromeClient()
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                    injectOledChatCss(view)
+                    mainHandler.postDelayed({ injectOledChatCss(view) }, 1600L)
+                }
+            }
+            loadUrl(url)
+        }
+        root.addView(webView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        val (header, resizeHandle) = addChatChrome(root) { webView.reload() }
+
+        val (cx, cy, cw, ch) = loadChatBounds()
+        val params = WindowManager.LayoutParams(
+            cw, ch, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            buildChatFlags(chatLocked), PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = cx; y = cy
+        }
+        bindChatDragAndResize(wm, root, header, resizeHandle, params)
 
         runCatching {
             wm.addView(root, params)
@@ -744,7 +903,7 @@ class OverlayControllerService : Service() {
             chatWebView = webView
             chatParams = params
             chatVisible = true
-            Log.i(TAG, "[INFO] Chat overlay opened (${chatConfig.platform.id}, locked=$chatLocked)")
+            Log.i(TAG, "[INFO] Web chat overlay opened (${chatConfig.platform.id}, locked=$chatLocked)")
         }.onFailure { e ->
             Log.e(TAG, "[FAIL] Failed to attach chat overlay: ${e.message}")
             runCatching { webView.destroy() }
@@ -800,18 +959,26 @@ class OverlayControllerService : Service() {
 
     private fun destroyChatWindow() {
         chatVisible = false
+        ytChatJob?.cancel()
+        ytChatJob = null
+        val container = chatContainer
         val wv = chatWebView
+        chatContainer = null
+        chatHeader = null
+        chatResizeHandle = null
         chatWebView = null
+        chatScrollView = null
+        chatMessagesLayout = null
+        chatStatusText = null
+        chatParams = null
+        // Always detach from WindowManager & parent BEFORE calling WebView.destroy()!
+        removeViewSafe(container)
         if (wv != null) {
+            runCatching { container?.removeView(wv) }
             runCatching { wv.stopLoading() }
             runCatching { wv.loadUrl("about:blank") }
             runCatching { wv.destroy() }
         }
-        removeViewSafe(chatContainer)
-        chatContainer = null
-        chatHeader = null
-        chatResizeHandle = null
-        chatParams = null
     }
 
     // -------------------------------------------------------------------------

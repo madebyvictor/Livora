@@ -12,7 +12,8 @@ This chapter documents all three phases of Livora's distraction-free Android gam
 ## 2. Phase 2 — Touch-Passthrough Live Chat (YouTube, Kick, Twitch)
 
 - **[ChatOverlayConfig.kt](../app/src/main/java/dev/livora/core/session/ChatOverlayConfig.kt):** Auto-extracts 11-character YouTube Video IDs from any `youtu.be`, `youtube.com/live`, `watch?v=`, `studio.youtube.com/video`, or `shorts/` link, and builds popout chat URLs for YouTube, Kick, and Twitch.
-- **Lazy transparent `WebView`:** Instantiated only when `Chat` is toggled on; injects pure OLED CSS (`#F5F3EE` crisp readable text over configurable `25%–95%` black opacity with clutter stripped).
+- **[YouTubeLiveChatClient.kt](../app/src/main/java/dev/livora/core/session/YouTubeLiveChatClient.kt):** Native zero-login, zero-API-key YouTube InnerTube `get_live_chat` JSON client (~200 KB RAM vs 80 MB WebView). Renders crisp pure-OLED native chat lines with zero browser chrome or error pages, and reports Private/Unlisted status clearly (Public or Unlisted required for login-free chat).
+- **Desktop-UA `WebView` for Kick & Twitch:** Instantiated lazily only when `Chat` is toggled on, using a desktop Chrome `User-Agent`, injected OLED CSS, and proper detach-before-destroy cleanup (`removeView` before `WebView.destroy()`).
 - **`Chat Lock` (`FLAG_NOT_TOUCHABLE`):** Lets 100% of aiming, scoping, and fire inputs pass directly through the chat window; **`Chat Move`** reveals the draggable header (`Reload` / `Close`) and bottom-right resize grip, saving bounds separately for portrait and landscape.
 - **Android Share Sheet (`ACTION_SEND`):** Sharing any YouTube live link directly to Livora extracts and persists the chat Video ID immediately (and refreshes live chat if already streaming).
 
