@@ -63,7 +63,10 @@ data class StreamSessionConfig(
             return runCatching {
                 android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS)
                     .codecInfos
-                    .any { it.isEncoder && !it.isSoftwareOnly && it.supportsType("video/hevc") }
+                    .any { info ->
+                        info.isEncoder && !info.isSoftwareOnly &&
+                            info.supportedTypes.any { it.equals("video/hevc", ignoreCase = true) }
+                    }
             }.getOrDefault(false)
         }
 
@@ -74,8 +77,9 @@ data class StreamSessionConfig(
         fun resolveEncoder(choice: VideoCodecChoice, profile: DeviceProfile): Pair<String, String> {
             return runCatching {
                 val infos = android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS).codecInfos
-                val hwMatch = infos.firstOrNull {
-                    it.isEncoder && !it.isSoftwareOnly && it.supportsType(choice.mime)
+                val hwMatch = infos.firstOrNull { info ->
+                    info.isEncoder && !info.isSoftwareOnly &&
+                        info.supportedTypes.any { it.equals(choice.mime, ignoreCase = true) }
                 }
                 if (hwMatch != null) {
                     choice.mime to hwMatch.name
