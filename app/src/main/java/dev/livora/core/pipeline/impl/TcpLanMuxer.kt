@@ -131,7 +131,7 @@ class TcpLanMuxer(
     override val isConnected: Boolean
         get() = connectedFlag.get()
 
-    override suspend fun connect(destination: StreamDestination) = withContext(Dispatchers.IO) {
+    override suspend fun connect(destination: StreamDestination): Unit = withContext(Dispatchers.IO) {
         val target = destination as? StreamDestination.TcpLanEndpoint
             ?: throw MuxerConnectionException("TcpLanMuxer requires StreamDestination.TcpLanEndpoint")
 
@@ -218,7 +218,7 @@ class TcpLanMuxer(
         )
     }
 
-    override suspend fun disconnect() = withContext(Dispatchers.IO) {
+    override suspend fun disconnect(): Unit = withContext(Dispatchers.IO) {
         if (connectedFlag.compareAndSet(true, false)) {
             runCatching {
                 txChannel?.trySend(OutPacket(PKT_EOS, 0, 0L, ByteArray(0)))
