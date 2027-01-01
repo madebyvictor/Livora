@@ -37,7 +37,14 @@ class RtmpStreamMuxer(
     private val _isConnected = AtomicBoolean(false)
     private val videoInfoSet = AtomicBoolean(false)
     private val audioInfoSet = AtomicBoolean(false)
+    private val sentFirstKeyframe = AtomicBoolean(false)
+    private val loggedFirstVideo = AtomicBoolean(false)
+    private val loggedFirstAudio = AtomicBoolean(false)
     private val configLock = Any()
+    private val ptsLock = Any()
+    private var sessionOriginUs: Long = 0L
+    private var lastVideoPtsUs: Long = -1L
+    private var lastAudioPtsUs: Long = -1L
 
     // Cached stream metadata so connect()/reconnect() always applies complete headers
     private var pendingWidth: Int = 0
@@ -108,6 +115,14 @@ class RtmpStreamMuxer(
         rtmpClient = client
         videoInfoSet.set(false)
         audioInfoSet.set(false)
+        sentFirstKeyframe.set(false)
+        loggedFirstVideo.set(false)
+        loggedFirstAudio.set(false)
+        synchronized(ptsLock) {
+            sessionOriginUs = 0L
+            lastVideoPtsUs = -1L
+            lastAudioPtsUs = -1L
+        }
         applyCachedConfig(client)
 
         Log.i(TAG, "[INFO] Connecting to $cleanBase/[REDACTED]")
@@ -226,13 +241,22 @@ class RtmpStreamMuxer(
     ): Unit = withContext(Dispatchers.IO) {
         val client = rtmpClient ?: return@withContext
         if (!_isConnected.get() || !videoInfoSet.get()) return@withContext
+        // Always start YouTube/Kick/Twitch FLV ingest cleanly on an IDR keyframe.
+        if (!sentFirstKeyframe.get()) {
+            if (!isKeyFrame) return@withContext
+            sentFirstKeyframe.set(true)
+        }
+        val rebasedPtsUs = nextMonotonicPtsUs(isVideo = true)
         try {
             val buf = ByteBuffer.wrap(data)
             val info = MediaCodec.BufferInfo().apply {
                 offset = 0
                 size = data.size
-                this.presentationTimeUs = presentationTimeUs
+                this.presentationTimeUs = rebasedPtsUs
                 flags = if (isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            }
+            if (loggedFirstVideo.compareAndSet(false, true)) {
+                Log.i(TAG, "[PASS] First RTMP video IDR sent: size=${data.size}B ptsUs=$rebasedPtsUs (rawPtsUs=$presentationTimeUs)")
             }
             client.sendVideo(buf, info)
         } catch (e: Exception) {
@@ -245,22 +269,54 @@ class RtmpStreamMuxer(
         withContext(Dispatchers.IO) {
             val client = rtmpClient ?: return@withContext
             if (!_isConnected.get() || !audioInfoSet.get()) return@withContext
+            val rebasedPtsUs = nextMonotonicPtsUs(isVideo = false)
             runCatching {
                 val buf = ByteBuffer.wrap(data)
                 val info = MediaCodec.BufferInfo().apply {
                     offset = 0
                     size = data.size
-                    this.presentationTimeUs = presentationTimeUs
+                    this.presentationTimeUs = rebasedPtsUs
+                }
+                if (loggedFirstAudio.compareAndSet(false, true)) {
+                    Log.i(TAG, "[PASS] First RTMP audio frame sent: size=${data.size}B ptsUs=$rebasedPtsUs (rawPtsUs=$presentationTimeUs)")
                 }
                 client.sendAudio(buf, info)
             }
             Unit
         }
 
+    /**
+     * Rebase both video and audio onto a single shared zero-based monotonic clock.
+     * Fixes the 112-hour offset between MediaCodec Surface video PTS (CLOCK_MONOTONIC)
+     * and AAC audio encoder PTS (0-based sample counter) that causes black video on YouTube.
+     */
+    private fun nextMonotonicPtsUs(isVideo: Boolean): Long = synchronized(ptsLock) {
+        val nowUs = System.nanoTime() / 1000L
+        if (sessionOriginUs == 0L) {
+            sessionOriginUs = nowUs
+        }
+        val relUs = (nowUs - sessionOriginUs).coerceAtLeast(0L)
+        if (isVideo) {
+            val pts = if (lastVideoPtsUs >= 0L && relUs <= lastVideoPtsUs) lastVideoPtsUs + 1_000L else relUs
+            lastVideoPtsUs = pts
+            pts
+        } else {
+            val pts = if (lastAudioPtsUs >= 0L && relUs <= lastAudioPtsUs) lastAudioPtsUs + 1_000L else relUs
+            lastAudioPtsUs = pts
+            pts
+        }
+    }
+
     override suspend fun disconnect(): Unit = withContext(Dispatchers.IO) {
         _isConnected.set(false)
         videoInfoSet.set(false)
         audioInfoSet.set(false)
+        sentFirstKeyframe.set(false)
+        synchronized(ptsLock) {
+            sessionOriginUs = 0L
+            lastVideoPtsUs = -1L
+            lastAudioPtsUs = -1L
+        }
         rtmpClient?.disconnect()
         rtmpClient = null
         Log.i(TAG, "[INFO] RTMP disconnected cleanly")

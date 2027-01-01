@@ -43,3 +43,15 @@ Updated `StreamConfigScreen.kt` to provide:
 ## 3. Documentation & User Manual
 
 Updated both the built-in offline [UserGuideScreen.kt](../app/src/main/java/dev/livora/ui/screens/UserGuideScreen.kt) and [user-manual.md](user-manual.md) with step-by-step instructions and recommended encoder limits for YouTube, Kick, Twitch, and Custom RTMP.
+
+## 4. Live YouTube Studio Verification Fix (A/V Timestamp Rebasing & Fixed 16:9 Canvas)
+
+During the first live YouTube RTMPS test on Motorola Edge 40 Neo, YouTube accepted the stream (`Excellent`) and acknowledged >32 MB of H.264/AAC data, yet rendered a black preview. Diagnostics uncovered two root causes:
+
+1. **112-hour A/V PTS offset:** `MediaCodec` Surface video emitted `CLOCK_MONOTONIC` uptime timestamps (`~406,030s`), while `MediaCodecAudioEncoder` started at `0 us`. YouTube dropped video frames against the mismatched audio clock.
+2. **Mid-stream resolution flips:** `resizeCaptureLocked()` rebuilt the encoder mid-stream from `1920x1080` to `848x1920` and back on rotation, changing SPS/PPS during an active FLV/RTMP broadcast.
+
+### Fix applied
+
+- **`RtmpStreamMuxer.kt`:** Rebased both video and audio onto a shared zero-based monotonic clock (`nextMonotonicPtsUs()`), gated initial video transmission until the first clean IDR keyframe (`sentFirstKeyframe`), and logged the first rebased video/audio packets once for verification.
+- **`StreamSession.kt`:** Locked `RTMP_ONLY` sessions to a single fixed 16:9 canvas (`resizeCaptureLocked()` skipped when `!isLanMode`) while keeping full dynamic portrait/landscape resize for USB/Wi-Fi PC capture.

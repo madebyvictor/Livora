@@ -204,7 +204,8 @@ class StreamSession(
             // Poll real physical display rotation every ~20 frames (~330ms).
             // Needed on Android 14/15 because OEMs may throttle DisplayListener for background apps during games.
             // Skipped once Android 14/15 single-app onCapturedContentResize drives sizing explicitly.
-            if (activeCaptureMode == CaptureMode.SCREEN && !resizing && !hasExplicitContentSize && (++glFrameTick % 20 == 0)) {
+            // Keep a single fixed encoder canvas in RTMP mode; dynamic resize is for USB/LAN PC capture.
+        if (isLanMode && activeCaptureMode == CaptureMode.SCREEN && !resizing && !hasExplicitContentSize && (++glFrameTick % 20 == 0)) {
                 val nowPortrait = isDisplayPortrait()
                 if (nowPortrait != lastDisplayPortrait) {
                     Log.i(TAG, "[INFO] Orientation change detected via poll: portrait=$nowPortrait")
@@ -814,6 +815,9 @@ class StreamSession(
     }
 
     private fun resizeCaptureLocked(newW: Int, newH: Int, reason: String) {
+        // RTMP platforms (YouTube, Kick, Twitch) require a fixed 16:9 canvas with zero mid-stream
+        // SPS/PPS resolution flips. VirtualDisplay auto-mirrors & scales rotation inside the fixed frame.
+        if (!isLanMode) return
         if (tornDown || resizing || (newW == currentWidth && newH == currentHeight)) return
 
         resizing = true
