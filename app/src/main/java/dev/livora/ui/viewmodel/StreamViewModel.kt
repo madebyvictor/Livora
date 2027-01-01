@@ -86,14 +86,17 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     private var stateJob: kotlinx.coroutines.Job? = null
     private var bitrateJob: kotlinx.coroutines.Job? = null
     private var rttJob: kotlinx.coroutines.Job? = null
+    private var notifJob: kotlinx.coroutines.Job? = null
 
     private fun cancelSessionJobs() {
         stateJob?.cancel()
         bitrateJob?.cancel()
         rttJob?.cancel()
+        notifJob?.cancel()
         stateJob = null
         bitrateJob = null
         rttJob = null
+        notifJob = null
     }
 
     init {
@@ -129,6 +132,23 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 Log.i(TAG, "[INFO] Stopping active session from notification action")
                 stopStream(getApplication())
             }
+        }.launchIn(viewModelScope)
+
+        StreamingForegroundService.clipRequests.onEach {
+            if (activeSession != null) {
+                triggerInstantClip { msg ->
+                    val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                    mainHandler.post {
+                        android.widget.Toast.makeText(getApplication(), msg, android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }.launchIn(viewModelScope)
+
+        StreamingForegroundService.micToggleRequests.onEach {
+            val session = activeSession ?: return@onEach
+            session.toggleMicMute()
+            pushLiveNotification(getApplication())
         }.launchIn(viewModelScope)
     }
 
@@ -375,6 +395,16 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(rttMs = ms) }
         }.launchIn(viewModelScope)
 
+        notifJob = viewModelScope.launch {
+            while (activeSession === session) {
+                kotlinx.coroutines.delay(2000L)
+                val st = _uiState.value.streamState
+                if (st is StreamState.Live || st is StreamState.Degraded) {
+                    pushLiveNotification(context)
+                }
+            }
+        }
+
         val startMs = System.currentTimeMillis()
         _uiState.update { it.copy(sessionStartMs = startMs, rttMs = 0L, measuredBitrateKbps = 0L, error = null) }
         return try {
@@ -394,14 +424,14 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     fun triggerInstantClip(onResult: (String) -> Unit) {
         val session = activeSession
         if (session == null) {
-            onResult("[WARN] No active stream session to clip")
+            onResult("No active session to clip")
             return
         }
         session.saveInstantClip { result ->
             result.onSuccess { clipFile ->
-                onResult("[PASS] Instant clip saved: ${clipFile.name}")
+                onResult("Clip saved: ${clipFile.name}")
             }.onFailure { cause ->
-                onResult("[FAIL] Clip export failed: ${cause.message}")
+                onResult("Clip failed: ${cause.message}")
             }
         }
     }
@@ -414,15 +444,70 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun forwardStateToService(state: StreamState, context: Context) {
-        val statusText = when (state) {
-            is StreamState.Connecting -> "Connecting..."
-            is StreamState.Live -> "Live"
-            is StreamState.Degraded -> "Live (${state.reason})"
-            is StreamState.Reconnecting -> "Reconnecting (attempt ${state.attempt})..."
-            is StreamState.Resumed -> "Reconnected"
+        when (state) {
+            is StreamState.Connecting -> context.startService(
+                StreamingForegroundService.updateStatusIntent(
+                    context = context,
+                    status = "Connecting...",
+                    startMs = _uiState.value.sessionStartMs
+                )
+            )
+            is StreamState.Live, is StreamState.Resumed -> pushLiveNotification(context)
+            is StreamState.Degraded -> pushLiveNotification(context, prefix = "Reduced")
+            is StreamState.Reconnecting -> context.startService(
+                StreamingForegroundService.updateStatusIntent(
+                    context = context,
+                    status = "Reconnecting (attempt ${state.attempt})...",
+                    startMs = _uiState.value.sessionStartMs
+                )
+            )
             is StreamState.Ended, is StreamState.Idle -> return
         }
-        context.startService(StreamingForegroundService.updateStatusIntent(context, statusText))
+    }
+
+    private fun pushLiveNotification(context: Context, prefix: String? = null) {
+        val session = activeSession ?: return
+        val ui = _uiState.value
+        val link = when (ui.targetMode) {
+            StreamTargetMode.PC_USB -> "USB"
+            StreamTargetMode.PC_LAN -> "Wi-Fi"
+            StreamTargetMode.RTMP_ONLY -> "RTMP"
+        }
+        val res = session.liveResolution()
+        val fps = session.targetFps()
+        val codec = session.codecLabel()
+        val micMuted = session.isMicMuted()
+        val micLabel = if (micMuted) "Mic off" else "Mic on"
+        val gameLabel = if (session.gameAudioEnabled()) "Game on" else "Game off"
+        val rateText = if (ui.measuredBitrateKbps > 0) {
+            "%.1f Mbps".format(ui.measuredBitrateKbps / 1000f)
+        } else {
+            "Live"
+        }
+        val rttText = if (ui.rttMs > 0) "${ui.rttMs} ms" else null
+
+        val parts = mutableListOf<String>()
+        if (prefix != null) parts += prefix
+        parts += rateText
+        if (rttText != null) parts += rttText
+        parts += micLabel
+
+        val subText = "$link · $res · ${fps}fps"
+        val body = parts.joinToString(" · ")
+        val detail = "$body\n$codec · $gameLabel · $micLabel"
+
+        runCatching {
+            context.startService(
+                StreamingForegroundService.updateStatusIntent(
+                    context = context,
+                    status = body,
+                    subText = subText,
+                    detail = detail,
+                    micMuted = micMuted,
+                    startMs = ui.sessionStartMs
+                )
+            )
+        }
     }
 
     fun clearError() {

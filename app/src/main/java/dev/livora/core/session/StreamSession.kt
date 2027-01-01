@@ -88,6 +88,7 @@ class StreamSession(
     @Volatile private var lastCodecConfig: ByteArray? = null
     @Volatile private var currentWidth: Int = config.width
     @Volatile private var currentHeight: Int = config.height
+    @Volatile private var micMuted: Boolean = false
     @Volatile private var tornDown: Boolean = false
     @Volatile private var resizing: Boolean = false
     @Volatile private var hasExplicitContentSize: Boolean = false
@@ -137,11 +138,16 @@ class StreamSession(
         ) {
             val activeState = stateMachine.state.value
             val canSend = activeState is StreamState.Live || activeState is StreamState.Degraded
+            val payload = if (trackId == AudioTrackId.MIC && micMuted) {
+                ByteArray(pcmData.size)
+            } else {
+                pcmData
+            }
 
             if (isLanMode && canSend) {
                 muxScope.launch {
                     runCatching {
-                        tcpLanMuxer?.writeAudioTrack(trackId, pcmData, ptsUs, AudioTrackCodec.PCM_S16LE)
+                        tcpLanMuxer?.writeAudioTrack(trackId, payload, ptsUs, AudioTrackCodec.PCM_S16LE)
                     }
                 }
             }
@@ -151,14 +157,14 @@ class StreamSession(
                 when (trackId) {
                     AudioTrackId.GAME -> {
                         if (config.enableMicAudio) {
-                            audioMixer.submitGameStereoPcm(pcmData)
+                            audioMixer.submitGameStereoPcm(payload)
                         } else {
                             // Mic disabled: forward game PCM directly so RTMP/MP4 keep game audio.
-                            audioEncoder.encodePcm(pcmData)
+                            audioEncoder.encodePcm(payload)
                         }
                     }
                     AudioTrackId.MIC -> {
-                        val mixed = audioMixer.mixWithMic(pcmData, channels)
+                        val mixed = audioMixer.mixWithMic(payload, channels)
                         if (mixed.isNotEmpty()) {
                             audioEncoder.encodePcm(mixed)
                         }
@@ -583,6 +589,22 @@ class StreamSession(
             onComplete(result)
         }
     }
+
+    fun isMicMuted(): Boolean = micMuted || !config.enableMicAudio
+
+    fun toggleMicMute(): Boolean {
+        micMuted = !micMuted
+        Log.i(TAG, "[INFO] Mic mute toggled -> $micMuted")
+        return micMuted
+    }
+
+    fun liveResolution(): String = "${currentWidth}x${currentHeight}"
+
+    fun targetFps(): Int = config.fps
+
+    fun codecLabel(): String = if (config.codecMime.contains("hevc", ignoreCase = true)) "HEVC" else "H.264"
+
+    fun gameAudioEnabled(): Boolean = config.enableGameAudio
 
     fun stop() {
         stateMachine.stopByUser()

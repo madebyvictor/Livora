@@ -57,6 +57,13 @@ class StreamingForegroundService : LifecycleService() {
 
     private val binder = LocalBinder()
     private var wakeLock: PowerManager.WakeLock? = null
+    private var sessionStartMs: Long = 0L
+    private var lastTitle: String = "Livora"
+    private var lastBody: String = "Connecting..."
+    private var lastSubText: String = ""
+    private var lastDetail: String = ""
+    private var lastMicMuted: Boolean = false
+    private var showActions: Boolean = false
 
     // -------------------------------------------------------------------------
     // Lifecycle
@@ -97,8 +104,15 @@ class StreamingForegroundService : LifecycleService() {
             }
             ACTION_START -> {
                 val isCameraMode = intent.getBooleanExtra(EXTRA_CAMERA_MODE, false)
+                sessionStartMs = System.currentTimeMillis()
+                lastTitle = "Livora"
+                lastBody = "Connecting..."
+                lastSubText = ""
+                lastDetail = ""
+                lastMicMuted = false
+                showActions = true
                 Log.i(TAG, "[INFO] Service START (camera=$isCameraMode) -- acquiring wake lock and foreground")
-                val notif = buildNotification("Connecting...")
+                val notif = buildNotification()
                 val started = startForegroundSafely(notif, isCameraMode)
                 if (!started) {
                     Log.w(TAG, "[WARN] Unable to promote service to foreground (stale/background restart); stopping cleanly")
@@ -112,9 +126,26 @@ class StreamingForegroundService : LifecycleService() {
                 _isForegroundReady.value = true
             }
             ACTION_UPDATE_STATUS -> {
-                val status = intent.getStringExtra(EXTRA_STATUS) ?: "Live"
-                Log.i(TAG, "[INFO] Notification update: $status")
-                updateNotification(status)
+                lastBody = intent.getStringExtra(EXTRA_STATUS) ?: "Live"
+                intent.getStringExtra(EXTRA_SUBTEXT)?.let { lastSubText = it }
+                intent.getStringExtra(EXTRA_DETAIL)?.let { lastDetail = it }
+                if (intent.hasExtra(EXTRA_MIC_MUTED)) {
+                    lastMicMuted = intent.getBooleanExtra(EXTRA_MIC_MUTED, false)
+                }
+                if (intent.hasExtra(EXTRA_START_MS)) {
+                    val start = intent.getLongExtra(EXTRA_START_MS, 0L)
+                    if (start > 0L) sessionStartMs = start
+                }
+                showActions = true
+                updateNotification()
+            }
+            ACTION_SAVE_CLIP -> {
+                Log.i(TAG, "[INFO] Clip requested from notification")
+                _clipRequests.tryEmit(Unit)
+            }
+            ACTION_TOGGLE_MIC -> {
+                Log.i(TAG, "[INFO] Mic toggle requested from notification")
+                _micToggleRequests.tryEmit(Unit)
             }
             ACTION_STOP_FROM_NOTIFICATION -> {
                 Log.i(TAG, "[INFO] Stop requested from notification")
@@ -225,34 +256,74 @@ class StreamingForegroundService : LifecycleService() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(status: String): Notification {
+    private fun buildNotification(statusOverride: String? = null): Notification {
+        val body = statusOverride ?: lastBody
         val contentIntent = PendingIntent.getActivity(
             this, 0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val stopIntent = PendingIntent.getService(
-            this, 1,
-            Intent(this, StreamingForegroundService::class.java).apply {
-                action = ACTION_STOP_FROM_NOTIFICATION
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
-            .setContentTitle("Livora")
-            .setContentText(status)
+        val builder = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setContentTitle(lastTitle)
+            .setContentText(body)
             .setSmallIcon(R.drawable.ic_stream_notification)
+            .setColor(0xFF000000.toInt())
             .setContentIntent(contentIntent)
-            .addAction(R.drawable.ic_stop, "Stop", stopIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .build()
+
+        if (lastSubText.isNotEmpty()) {
+            builder.setSubText(lastSubText)
+        }
+        if (sessionStartMs > 0L) {
+            builder.setWhen(sessionStartMs)
+                .setShowWhen(true)
+                .setUsesChronometer(true)
+        }
+        if (lastDetail.isNotEmpty()) {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(lastDetail))
+        }
+
+        if (showActions) {
+            val clipIntent = PendingIntent.getService(
+                this, 2,
+                Intent(this, StreamingForegroundService::class.java).apply {
+                    action = ACTION_SAVE_CLIP
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val micIntent = PendingIntent.getService(
+                this, 3,
+                Intent(this, StreamingForegroundService::class.java).apply {
+                    action = ACTION_TOGGLE_MIC
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val stopIntent = PendingIntent.getService(
+                this, 1,
+                Intent(this, StreamingForegroundService::class.java).apply {
+                    action = ACTION_STOP_FROM_NOTIFICATION
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, "Clip", clipIntent)
+            builder.addAction(0, if (lastMicMuted) "Unmute Mic" else "Mute Mic", micIntent)
+            builder.addAction(R.drawable.ic_stop, "Stop", stopIntent)
+        }
+
+        return builder.build()
     }
 
-    fun updateNotification(status: String) {
+    fun updateNotification() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification(status))
+        nm.notify(NOTIFICATION_ID, buildNotification())
     }
 
     // -------------------------------------------------------------------------
@@ -280,9 +351,15 @@ class StreamingForegroundService : LifecycleService() {
         const val ACTION_PREWARM_MIC = "dev.livora.action.PREWARM_MIC"
         const val ACTION_START = "dev.livora.action.START_STREAM"
         const val ACTION_UPDATE_STATUS = "dev.livora.action.UPDATE_STATUS"
+        const val ACTION_SAVE_CLIP = "dev.livora.action.SAVE_CLIP"
+        const val ACTION_TOGGLE_MIC = "dev.livora.action.TOGGLE_MIC"
         const val ACTION_STOP = "dev.livora.action.STOP_STREAM"
         const val ACTION_STOP_FROM_NOTIFICATION = "dev.livora.action.STOP_STREAM_FROM_NOTIFICATION"
         const val EXTRA_STATUS = "status"
+        const val EXTRA_SUBTEXT = "subtext"
+        const val EXTRA_DETAIL = "detail"
+        const val EXTRA_MIC_MUTED = "mic_muted"
+        const val EXTRA_START_MS = "start_ms"
         const val EXTRA_CAMERA_MODE = "camera_mode"
 
         private val _isForegroundReady = MutableStateFlow(false)
@@ -296,6 +373,14 @@ class StreamingForegroundService : LifecycleService() {
         private val _stopRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
         /** Emitted when the user taps Stop in the foreground notification. */
         val stopRequests: SharedFlow<Unit> = _stopRequests.asSharedFlow()
+
+        private val _clipRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        /** Emitted when the user taps Clip in the foreground notification. */
+        val clipRequests: SharedFlow<Unit> = _clipRequests.asSharedFlow()
+
+        private val _micToggleRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        /** Emitted when the user taps Mute/Unmute Mic in the foreground notification. */
+        val micToggleRequests: SharedFlow<Unit> = _micToggleRequests.asSharedFlow()
 
         fun prewarmMicIntent(context: Context): Intent =
             Intent(context, StreamingForegroundService::class.java).apply {
@@ -312,11 +397,22 @@ class StreamingForegroundService : LifecycleService() {
             Intent(context, StreamingForegroundService::class.java)
                 .apply { action = ACTION_STOP }
 
-        fun updateStatusIntent(context: Context, status: String): Intent =
+        fun updateStatusIntent(
+            context: Context,
+            status: String,
+            subText: String = "",
+            detail: String = "",
+            micMuted: Boolean = false,
+            startMs: Long = 0L
+        ): Intent =
             Intent(context, StreamingForegroundService::class.java)
                 .apply {
                     action = ACTION_UPDATE_STATUS
                     putExtra(EXTRA_STATUS, status)
+                    putExtra(EXTRA_SUBTEXT, subText)
+                    putExtra(EXTRA_DETAIL, detail)
+                    putExtra(EXTRA_MIC_MUTED, micMuted)
+                    if (startMs > 0L) putExtra(EXTRA_START_MS, startMs)
                 }
     }
 }

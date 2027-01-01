@@ -34,3 +34,8 @@ Redesigned both the Android and Windows applications around a pure OLED Obsidian
   - Stripped all `(M1)/(M2)/(M3)/(M4)` stamps, neon progress bars, and colored borders.
   - Minimal top-right bar (`Menu`, `Stats`, `Rotate`, `Full`, `Game`, `Mic`, `Guide`).
   - New built-in offline **User Guide** window toggled via `Guide` or `F1`.
+
+### 4. Upgraded Live Foreground Notification (`StreamingForegroundService.kt`)
+- Pure monochrome styling (`#000000` accent), native live ticking chronometer (`setUsesChronometer`), silent updates (`setOnlyAlertOnce`).
+- Real-time collapsed summary (`USB · 1872x848 · 60fps` / `42.4 Mbps · 4 ms · Mic on`) and expanded `BigTextStyle` detail (codec, game audio, mic state).
+- 3 clean mid-game actions without leaving the app: **Clip** (saves 60s Instant Replay), **Mute Mic / Unmute Mic** (zero-latency PCM silence mute), and **Stop** (full session teardown).
