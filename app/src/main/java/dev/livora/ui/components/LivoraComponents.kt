@@ -51,7 +51,7 @@ import dev.livora.ui.theme.TextPrimary
 import dev.livora.ui.theme.TextSecondary
 
 /**
- * Pure monochrome Greek Lambda-Aperture vector emblem.
+ * Pure monochrome "The Bridge" vector emblem: portrait phone linked into a landscape PC display.
  * Crisp at every scale from 18dp wordmark to 96dp splash mark.
  */
 @Composable
@@ -63,45 +63,46 @@ fun LivoraEmblem(
     Canvas(modifier = modifier.size(size)) {
         val w = this.size.width
         val h = this.size.height
-        val inset = w * 0.08f
-        val cut = w * 0.16f
+        val strokeW = w * 0.095f
 
-        val frame = Path().apply {
-            moveTo(inset + cut, inset)
-            lineTo(w - inset - cut, inset)
-            lineTo(w - inset, inset + cut)
-            lineTo(w - inset, h - inset - cut)
-            lineTo(w - inset - cut, h - inset)
-            lineTo(inset + cut, h - inset)
-            lineTo(inset, h - inset - cut)
-            lineTo(inset, inset + cut)
+        // Landscape PC display bracket (right)
+        val pc = Path().apply {
+            moveTo(w * 0.48f, h * 0.28f)
+            lineTo(w * 0.80f, h * 0.28f)
+            quadraticBezierTo(w * 0.90f, h * 0.28f, w * 0.90f, h * 0.38f)
+            lineTo(w * 0.90f, h * 0.62f)
+            quadraticBezierTo(w * 0.90f, h * 0.72f, w * 0.80f, h * 0.72f)
+            lineTo(w * 0.48f, h * 0.72f)
+        }
+        drawPath(
+            path = pc,
+            color = tint,
+            style = Stroke(width = strokeW, join = StrokeJoin.Round)
+        )
+
+        // Portrait phone frame (left)
+        val px = w * 0.10f
+        val py = h * 0.18f
+        val pw = w * 0.29f
+        val ph = h * 0.64f
+        val r = w * 0.06f
+        val phone = Path().apply {
+            moveTo(px + r, py)
+            lineTo(px + pw - r, py)
+            quadraticBezierTo(px + pw, py, px + pw, py + r)
+            lineTo(px + pw, py + ph - r)
+            quadraticBezierTo(px + pw, py + ph, px + pw - r, py + ph)
+            lineTo(px + r, py + ph)
+            quadraticBezierTo(px, py + ph, px, py + ph - r)
+            lineTo(px, py + r)
+            quadraticBezierTo(px, py, px + r, py)
             close()
         }
         drawPath(
-            path = frame,
+            path = phone,
             color = tint,
-            style = Stroke(width = w * 0.055f, join = StrokeJoin.Miter)
+            style = Stroke(width = strokeW, join = StrokeJoin.Round)
         )
-
-        val lambda = Path().apply {
-            moveTo(w * 0.50f, h * 0.27f)
-            lineTo(w * 0.74f, h * 0.74f)
-            lineTo(w * 0.64f, h * 0.74f)
-            lineTo(w * 0.50f, h * 0.45f)
-            lineTo(w * 0.36f, h * 0.74f)
-            lineTo(w * 0.26f, h * 0.74f)
-            close()
-        }
-        drawPath(path = lambda, color = tint)
-
-        val baseBar = Path().apply {
-            moveTo(w * 0.40f, h * 0.70f)
-            lineTo(w * 0.60f, h * 0.70f)
-            lineTo(w * 0.60f, h * 0.74f)
-            lineTo(w * 0.40f, h * 0.74f)
-            close()
-        }
-        drawPath(path = baseBar, color = tint)
     }
 }
 

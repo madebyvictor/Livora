@@ -3,20 +3,20 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Livora Greek Lambda-Aperture Emblem (strict monochrome marble on obsidian) -->
-    <!-- Octagonal Doric aperture frame -->
+    <!-- Livora "The Bridge" emblem: portrait phone slotting into landscape PC display -->
+    <!-- Landscape PC display bracket (right) -->
     <path
         android:fillColor="@android:color/transparent"
         android:strokeColor="#FFF5F3EE"
-        android:strokeWidth="2.8"
-        android:strokeLineJoin="miter"
-        android:pathData="M34,26 L74,26 L82,34 L82,74 L74,82 L34,82 L26,74 L26,34 Z"/>
-    <!-- Architectural Greek Lambda (vision / capture / Livora) -->
+        android:strokeWidth="5.4"
+        android:strokeLineCap="butt"
+        android:strokeLineJoin="round"
+        android:pathData="M52,37 L74,37 Q80,37 80,43 L80,65 Q80,71 74,71 L52,71"/>
+    <!-- Portrait phone frame (left) -->
     <path
-        android:fillColor="#FFF5F3EE"
-        android:pathData="M54,36 L71,72 L64.2,72 L54,49.8 L43.8,72 L37,72 Z"/>
-    <!-- Clean horizontal keystone bar -->
-    <path
-        android:fillColor="#FFF5F3EE"
-        android:pathData="M46.5,72 L61.5,72 L61.5,69 L46.5,69 Z"/>
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFF5F3EE"
+        android:strokeWidth="5.2"
+        android:strokeLineJoin="round"
+        android:pathData="M32,33 L42,33 Q47,33 47,38 L47,70 Q47,75 42,75 L32,75 Q27,75 27,70 L27,38 Q27,33 32,33 Z"/>
 </vector>

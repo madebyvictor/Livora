@@ -13,7 +13,7 @@ Redesigned both the Android and Windows applications around a pure OLED Obsidian
 ## Key Changes
 
 ### 1. Brand Emblem & Icons
-- Replaced the legacy blue/red-dot launcher icon with a crisp monochrome **Greek Lambda-Aperture** mark (octagonal Doric viewfinder framing a clean geometric Lambda).
+- Replaced the legacy blue/red-dot launcher icon with the minimalist monochrome **"The Bridge"** emblem (portrait phone frame linked directly into a landscape PC display bracket).
 - **Android:** Updated `ic_launcher_background.xml` (`#000000`), `ic_launcher_foreground.xml`, `ic_stream_notification.xml`, and `ic_stop.xml`, plus added reusable `LivoraEmblem` Compose vector canvas component.
 - **Windows:** Added procedural `64x64` RGBA `build_livora_icon()` wired directly into `eframe::ViewportBuilder::with_icon(...)`.
 

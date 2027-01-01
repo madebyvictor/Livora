@@ -954,7 +954,8 @@ impl eframe::App for LivoraDesktopApp {
 }
 
 fn build_livora_icon() -> egui::IconData {
-    // Procedural 64x64 monochrome Greek Lambda-Aperture icon on OLED obsidian.
+    // Procedural 64x64 monochrome "The Bridge" icon on OLED obsidian:
+    // portrait phone frame (left) linked into landscape PC display bracket (right).
     const S: usize = 64;
     let mut rgba = vec![0u8; S * S * 4];
     let set_px = |buf: &mut [u8], x: usize, y: usize, r: u8, g: u8, b: u8| {
@@ -966,44 +967,35 @@ fn build_livora_icon() -> egui::IconData {
             buf[i + 3] = 255;
         }
     };
-    let in_octagon = |xf: f32, yf: f32, pad: f32, cut: f32| -> bool {
-        let lo = pad;
-        let hi = (S as f32 - 1.0) - pad;
-        if xf < lo || xf > hi || yf < lo || yf > hi {
+    let in_rrect = |xf: f32, yf: f32, x0: f32, y0: f32, x1: f32, y1: f32, rad: f32| -> bool {
+        if xf < x0 || xf > x1 || yf < y0 || yf > y1 {
             return false;
         }
-        let d1 = (xf - lo) + (yf - lo);
-        let d2 = (hi - xf) + (yf - lo);
-        let d3 = (xf - lo) + (hi - yf);
-        let d4 = (hi - xf) + (hi - yf);
-        d1 >= cut && d2 >= cut && d3 >= cut && d4 >= cut
+        let cx = xf.clamp(x0 + rad, x1 - rad);
+        let cy = yf.clamp(y0 + rad, y1 - rad);
+        let dx = xf - cx;
+        let dy = yf - cy;
+        dx * dx + dy * dy <= rad * rad
     };
     for y in 0..S {
         for x in 0..S {
             let xf = x as f32;
             let yf = y as f32;
-            // Solid obsidian background
             set_px(&mut rgba, x, y, 0, 0, 0);
-            // Octagonal hairline aperture frame
-            let outer = in_octagon(xf, yf, 4.0, 11.0);
-            let inner = in_octagon(xf, yf, 7.0, 10.0);
-            if outer && !inner {
+
+            // Portrait phone ring (left)
+            let p_out = in_rrect(xf, yf, 7.0, 12.0, 25.0, 52.0, 4.0);
+            let p_in = in_rrect(xf, yf, 12.0, 17.0, 20.0, 47.0, 1.5);
+            if p_out && !p_in {
                 set_px(&mut rgba, x, y, 245, 243, 238);
                 continue;
             }
-            // Greek Lambda geometry
-            let top = 16.0;
-            let bot = 48.0;
-            if yf >= top && yf <= bot {
-                let t = (yf - top) / (bot - top);
-                let half_outer = 16.0 * t;
-                let dist = (xf - 31.5).abs();
-                let stroke = 4.6;
-                let in_leg = dist <= half_outer + 0.8 && dist >= (half_outer - stroke).max(0.0);
-                let in_base = yf >= bot - 3.2 && dist <= 9.0;
-                if in_leg || in_base {
-                    set_px(&mut rgba, x, y, 245, 243, 238);
-                }
+
+            // Landscape PC display bracket (right, open on left facing the phone)
+            let m_out = in_rrect(xf, yf, 26.0, 18.0, 57.0, 46.0, 4.0);
+            let m_in = in_rrect(xf, yf, 24.0, 23.0, 52.0, 41.0, 1.5);
+            if m_out && !m_in && xf >= 30.0 {
+                set_px(&mut rgba, x, y, 245, 243, 238);
             }
         }
     }
