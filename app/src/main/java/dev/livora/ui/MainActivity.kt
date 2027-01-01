@@ -338,7 +338,32 @@ class MainActivity : ComponentActivity() {
                             mainUiState.deviceProfile != null -> {
                                 HomeScreen(
                                     deviceProfile = mainUiState.deviceProfile!!,
+                                    targetMode = streamUiState.targetMode,
+                                    selectedPlatform = streamUiState.selectedPlatform,
+                                    platformSaved = streamUiState.platformSaved,
+                                    chatConfig = streamUiState.chatConfig,
+                                    savedProfiles = streamUiState.savedProfiles,
+                                    resolutionLabel = streamUiState.selectedPreset?.displayResolution ?: "",
+                                    fpsLabel = streamUiState.selectedFps,
+                                    bitrateMbps = streamUiState.customBitrateMbps,
+                                    codecLabel = streamUiState.codecChoice.label,
                                     onGoLive = { showConfig = true },
+                                    onQuickSelectPlatform = { platform ->
+                                        streamViewModel.setTargetMode(dev.livora.core.session.StreamTargetMode.RTMP_ONLY)
+                                        streamViewModel.selectPlatform(platform)
+                                        showConfig = true
+                                    },
+                                    onQuickSelectUsb = {
+                                        streamViewModel.setTargetMode(dev.livora.core.session.StreamTargetMode.PC_USB)
+                                        showConfig = true
+                                    },
+                                    onApplyProfile = { profile ->
+                                        streamViewModel.applyProfile(profile)
+                                        showConfig = true
+                                    },
+                                    onRequestMicPermission = {
+                                        permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                    },
                                     onOpenGuide = { showGuide = true }
                                 )
                             }

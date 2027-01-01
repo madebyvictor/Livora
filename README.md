@@ -17,7 +17,8 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **Phase 4A -- Unlocked Perf** | Done (Build verified) | User-unlocked `30/60/90/120` FPS, **HEVC (H.265)** toggle + HEVC SPS parser, `5–100 Mbps` USB/LAN bitrate slider & PC chips, fixed `ThermalGovernor` scale + **Max / Balanced / Cool** modes |
 | **OLED Obsidian UI & Guide** | Implemented | Pure `#000000` monochrome redesign across Android & Windows, zero dots/pulsing animations/colored stamps/emojis, "The Bridge" emblem (Android adaptive icon + Windows titlebar/taskbar icon), hairline segmented controls & toggles, built-in offline **User Guide** (`F1` on PC, `Guide` on phone) |
 | **Direct RTMP Platform Setup** | Done (YouTube verified live) | Real **YouTube**, **Kick**, **Twitch**, and **Custom RTMP/RTMPS** picker, encrypted per-platform keys, redacted logs, zero-based A/V PTS rebasing, fixed 16:9 canvas, H.264 CBR lock, platform bitrate caps |
-| **Floating Gaming Overlay (Phases 1–3)** | Implemented | Round movable Livora button, tap-outside dismiss, `Mic`/`Game Audio`/`Clip`/`Pause` (`STREAM PAUSED` OLED slate)/`Stats`, touch-passthrough **YouTube/Kick/Twitch Live Chat**, live gain & bitrate `More` drawer, saved Profiles, Share-to-Livora, Quick Settings tile |
+| **Floating Gaming Overlay (Phases 1–3)** | Done (device verified) | Round movable Livora button, tap-outside dismiss, `Mic`/`Game Audio`/`Clip`/`Pause` (`STREAM PAUSED` OLED slate)/`Stats`, native login-free **YouTube InnerTube Chat** + desktop-UA Kick/Twitch chat, live gain & bitrate `More` drawer, saved Profiles, Share-to-Livora, Quick Settings tile |
+| **Action-First Studio Home Screen** | Implemented | Replaced raw diagnostic Home table with OLED Obsidian Studio Launcher: Hero Launch Card, 2x2 real-icon **Destinations** (`YouTube`, `Kick`, `Twitch`, `PC Capture`), Saved Profiles, live **Readiness** checklist (`Overlay`, `Microphone`, `Live Chat`, `MediaStore` clip count), and collapsible **Device** hardware details |
 
 ## Project Structure
 
@@ -96,7 +97,8 @@ Requires JDK 17 + Android SDK 35.
 - [Chapter 09 — Phase 4A: Unlocked FPS, HEVC, Power/Thermal Modes & SPS Safety](docs/chapter-09-phase4a-unlocked-fps-hevc-thermal.md)
 - [Chapter 10 — OLED Obsidian UI, The Bridge Emblem & Built-In User Guide](docs/chapter-10-oled-obsidian-ui-and-guide.md)
 - [Chapter 11 — Direct RTMP/RTMPS Streaming: YouTube, Kick, Twitch & Custom Setup](docs/chapter-11-direct-rtmp-youtube-kick.md)
-- [Chapter 12 — Floating Gaming Overlay (Phase 1): Distraction-Free Controls & Privacy Pause](docs/chapter-12-gaming-overlay.md)
+- [Chapter 12 — Floating Gaming Overlay (Phases 1–3): Controls, Live Chat & Instant Setup](docs/chapter-12-gaming-overlay.md)
+- [Chapter 13 — Action-First OLED Studio Home Screen](docs/chapter-13-flagship-home-screen.md)
 - [Chapter 04 — AAC Audio Pipeline & Multistreaming Engine](docs/chapter-04-audio-and-multistreaming.md)
 - [Chapter 05 — Livora 2.0 M1: Dual-Track Audio, LVR1 Transport, and Rust Windows Receiver](docs/chapter-05-livora-2-dual-audio-and-lan-transport.md)
 - [Chapter 06 — Livora 2.0 M2, M3 & M4: Camera2, Spout2, Record/Replay, Multistream & Win11 Virtual Camera](docs/chapter-06-livora-2-m2-m3-m4.md)
