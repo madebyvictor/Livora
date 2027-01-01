@@ -372,8 +372,8 @@ class StreamSession(
                     transportMode = if (destination.isUsbTunnel) "usb" else "lan",
                     captureMode = if (activeCaptureMode == CaptureMode.CAMERA) "camera" else "screen",
                     videoMime = config.codecMime,
-                    width = config.width,
-                    height = config.height,
+                    width = currentWidth,
+                    height = currentHeight,
                     fps = config.fps,
                     gameAudioEnabled = gameStarted,
                     gameSampleRate = gameAudioCapture.sampleRate,
@@ -388,8 +388,19 @@ class StreamSession(
                 controlListener = object : TcpLanControlListener {
                     override fun onConnected() {
                         stateMachine.onConnected()
-                        lastCodecConfig?.let { cfg ->
-                            muxScope.launch {
+                        // Always sync live currentWidth/currentHeight in case rotation happened during connect().
+                        val w = currentWidth
+                        val h = currentHeight
+                        muxScope.launch {
+                            runCatching {
+                                tcpLanMuxer?.sendSessionHelloUpdate(
+                                    width = w,
+                                    height = h,
+                                    colorStandard = encoder.colorStandardName(),
+                                    colorRange = encoder.colorRangeName()
+                                )
+                            }
+                            lastCodecConfig?.let { cfg ->
                                 runCatching { tcpLanMuxer?.writeVideoConfig(cfg, 0L) }
                             }
                         }

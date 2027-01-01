@@ -165,6 +165,10 @@ impl FfmpegNv12Decoder {
         self.backend
     }
 
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     pub fn set_codec_config(&mut self, data: Vec<u8>) {
         self.codec_config = Some(data.clone());
         let _ = self.write_bytes(&data);
@@ -418,4 +422,218 @@ fn starts_with_param_set(codec: VideoCodec, data: &[u8]) -> bool {
             nal_type == 32 || nal_type == 33 || nal_type == 34 // VPS, SPS, or PPS
         }
     }
+}
+
+/// Extract actual coded `(width, height)` from an H.264 Annex-B SPS NAL unit.
+/// Returns `None` for HEVC, non-SPS buffers, or malformed bitstreams.
+pub fn parse_h264_sps_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 0;
+    while i + 4 < data.len() {
+        let sc_len = if data[i..].starts_with(&[0, 0, 0, 1]) {
+            4
+        } else if data[i..].starts_with(&[0, 0, 1]) {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        let nal_start = i + sc_len;
+        if nal_start >= data.len() {
+            break;
+        }
+        let nal_type = data[nal_start] & 0x1F;
+        let mut nal_end = nal_start + 1;
+        while nal_end + 3 <= data.len() {
+            if data[nal_end..].starts_with(&[0, 0, 0, 1])
+                || data[nal_end..].starts_with(&[0, 0, 1])
+            {
+                break;
+            }
+            nal_end += 1;
+        }
+        if nal_end + 3 > data.len() {
+            nal_end = data.len();
+        }
+        if nal_type == 7 {
+            let rbsp = strip_emulation_prevention(&data[nal_start + 1..nal_end]);
+            if let Some(dims) = decode_sps_rbsp(&rbsp) {
+                return Some(dims);
+            }
+        }
+        i = nal_end;
+    }
+    None
+}
+
+fn strip_emulation_prevention(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut zeros = 0u32;
+    for &b in raw {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out.push(b);
+        if b == 0x00 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, bit_pos: 0 }
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        let byte_idx = self.bit_pos / 8;
+        if byte_idx >= self.bytes.len() {
+            return None;
+        }
+        let shift = 7 - (self.bit_pos % 8);
+        self.bit_pos += 1;
+        Some(((self.bytes[byte_idx] >> shift) & 1) as u32)
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | self.read_bit()?;
+        }
+        Some(v)
+    }
+
+    fn skip_bits(&mut self, n: usize) -> Option<()> {
+        if self.bit_pos + n > self.bytes.len() * 8 {
+            return None;
+        }
+        self.bit_pos += n;
+        Some(())
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut zeros = 0usize;
+        while self.read_bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(zeros)?;
+        Some(((1u32 << zeros) - 1).checked_add(suffix)?)
+    }
+
+    fn read_se(&mut self) -> Option<i32> {
+        let code = self.read_ue()?;
+        let val = ((code + 1) / 2) as i32;
+        Some(if code % 2 == 1 { val } else { -val })
+    }
+}
+
+fn decode_sps_rbsp(rbsp: &[u8]) -> Option<(u32, u32)> {
+    let mut r = BitReader::new(rbsp);
+    let profile_idc = r.read_bits(8)?;
+    r.skip_bits(8)?; // constraint flags + reserved
+    r.skip_bits(8)?; // level_idc
+    r.read_ue()?; // seq_parameter_set_id
+
+    let mut chroma_format_idc = 1u32;
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        chroma_format_idc = r.read_ue()?;
+        if chroma_format_idc == 3 {
+            r.skip_bits(1)?; // separate_colour_plane_flag
+        }
+        r.read_ue()?; // bit_depth_luma_minus8
+        r.read_ue()?; // bit_depth_chroma_minus8
+        r.skip_bits(1)?; // qpprime_y_zero_transform_bypass_flag
+        if r.read_bit()? == 1 {
+            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..count {
+                if r.read_bit()? == 1 {
+                    let size = if i < 6 { 16 } else { 64 };
+                    let mut last_scale = 8i32;
+                    let mut next_scale = 8i32;
+                    for _ in 0..size {
+                        if next_scale != 0 {
+                            let delta = r.read_se()?;
+                            next_scale = (last_scale + delta + 256) % 256;
+                        }
+                        last_scale = if next_scale == 0 {
+                            last_scale
+                        } else {
+                            next_scale
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    r.read_ue()?; // log2_max_frame_num_minus4
+    let pic_order_cnt_type = r.read_ue()?;
+    if pic_order_cnt_type == 0 {
+        r.read_ue()?; // log2_max_pic_order_cnt_lsb_minus4
+    } else if pic_order_cnt_type == 1 {
+        r.skip_bits(1)?; // delta_pic_order_always_zero_flag
+        r.read_se()?; // offset_for_non_ref_pic
+        r.read_se()?; // offset_for_top_to_bottom_field
+        let num_ref = r.read_ue()?;
+        if num_ref > 256 {
+            return None;
+        }
+        for _ in 0..num_ref {
+            r.read_se()?;
+        }
+    }
+
+    r.read_ue()?; // max_num_ref_frames
+    r.skip_bits(1)?; // gaps_in_frame_num_value_allowed_flag
+    let pic_width_in_mbs_minus1 = r.read_ue()?;
+    let pic_height_in_map_units_minus1 = r.read_ue()?;
+    let frame_mbs_only_flag = r.read_bit()?;
+    if frame_mbs_only_flag == 0 {
+        r.skip_bits(1)?; // mb_adaptive_frame_field_flag
+    }
+    r.skip_bits(1)?; // direct_8x8_inference_flag
+
+    let mut width = (pic_width_in_mbs_minus1 + 1).checked_mul(16)?;
+    let mut height = (pic_height_in_map_units_minus1 + 1)
+        .checked_mul(16)?
+        .checked_mul(2 - frame_mbs_only_flag)?;
+
+    if r.read_bit()? == 1 {
+        let crop_left = r.read_ue()?;
+        let crop_right = r.read_ue()?;
+        let crop_top = r.read_ue()?;
+        let crop_bottom = r.read_ue()?;
+        let (sub_w, sub_h) = match chroma_format_idc {
+            0 => (1u32, 2 - frame_mbs_only_flag),
+            1 => (2u32, 2 * (2 - frame_mbs_only_flag)),
+            2 => (2u32, 2 - frame_mbs_only_flag),
+            3 => (1u32, 2 - frame_mbs_only_flag),
+            _ => return None,
+        };
+        width = width.checked_sub((crop_left + crop_right).checked_mul(sub_w)?)?;
+        height = height.checked_sub((crop_top + crop_bottom).checked_mul(sub_h)?)?;
+    }
+
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return None;
+    }
+    // Round down to even for NV12.
+    Some((width & !1, height & !1))
 }
