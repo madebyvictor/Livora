@@ -8,6 +8,7 @@ members = [
     "crates/livora-spout",
     "crates/livora-record",
     "crates/livora-vcam",
+    "crates/livora-capture",
     "crates/livora-core",
     "apps/livora-desktop",
 ]

@@ -3,6 +3,9 @@
 //! Game audio and microphone audio arrive on separate tracks so each has
 //! independent gain, mute, and live buffer-fill telemetry.
 
+pub mod pc_capture;
+pub use pc_capture::{list_input_devices, list_output_devices, PcAudioCapture, PcAudioControls};
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use parking_lot::{Mutex, RwLock};

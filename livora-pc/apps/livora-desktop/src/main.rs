@@ -8,6 +8,7 @@
 //! - M4: Windows 11 Virtual Camera shared-memory bridge + real OS/COM status probe
 
 mod nv12_renderer;
+mod studio_ui;
 
 use eframe::egui;
 use livora_audio::AudioTrack;
@@ -18,6 +19,13 @@ use nv12_renderer::livora_video_types::{parse_color_params, Nv12Upload};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use studio_ui::PcStudioState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppMode {
+    PcStudio,
+    PhoneCapture,
+}
 
 #[cfg(windows)]
 fn spawn_replay_hotkey_listener(flag: Arc<AtomicBool>) {
@@ -66,6 +74,8 @@ fn spawn_replay_hotkey_listener(flag: Arc<AtomicBool>) {
 }
 
 struct LivoraDesktopApp {
+    mode: AppMode,
+    studio: PcStudioState,
     engine: ReceiverEngine,
     port_text: String,
     prefer_hw_decode: bool,
@@ -150,6 +160,8 @@ impl LivoraDesktopApp {
         spawn_replay_hotkey_listener(Arc::clone(&replay_hotkey_triggered));
 
         Self {
+            mode: AppMode::PcStudio,
+            studio: PcStudioState::new(),
             engine,
             port_text: DEFAULT_PORT.to_string(),
             prefer_hw_decode: true,
@@ -221,12 +233,6 @@ impl eframe::App for LivoraDesktopApp {
         if self.replay_hotkey_triggered.swap(false, Ordering::AcqRel) {
             self.engine.save_replay_clip();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::H)) && !ctx.wants_keyboard_input() {
-            self.show_hud = !self.show_hud;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.wants_keyboard_input() {
-            self.show_controls = !self.show_controls;
-        }
         if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
             self.show_guide = !self.show_guide;
         }
@@ -234,8 +240,117 @@ impl eframe::App for LivoraDesktopApp {
             self.is_fullscreen = !self.is_fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::R)) && !ctx.wants_keyboard_input() {
-            self.rotation_steps = (self.rotation_steps + 1) % 4;
+        if self.mode == AppMode::PcStudio {
+            if ctx.input(|i| i.key_pressed(egui::Key::F9)) {
+                self.studio.toggle_game_mode();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::F8)) {
+                if self.studio.engine.is_running() {
+                    self.studio.stop_stream();
+                } else {
+                    self.studio.start_stream_or_record(true);
+                }
+            }
+        }
+        if self.mode == AppMode::PhoneCapture {
+            if ctx.input(|i| i.key_pressed(egui::Key::H)) && !ctx.wants_keyboard_input() {
+                self.show_hud = !self.show_hud;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.wants_keyboard_input() {
+                self.show_controls = !self.show_controls;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::R)) && !ctx.wants_keyboard_input() {
+                self.rotation_steps = (self.rotation_steps + 1) % 4;
+            }
+        }
+
+        // Top unified Studio bar (pure OLED Obsidian, zero emojis, zero dots)
+        let marble = egui::Color32::from_rgb(245, 243, 238);
+        let stone = egui::Color32::from_rgb(143, 139, 132);
+        let hairline = egui::Color32::from_rgb(36, 36, 36);
+        let onyx = egui::Color32::from_rgb(10, 10, 10);
+
+        egui::TopBottomPanel::top("livora_top_bar")
+            .exact_height(38.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(onyx)
+                    .stroke(egui::Stroke::new(1.0_f32, hairline))
+                    .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("LIVORA")
+                            .strong()
+                            .color(marble)
+                            .size(14.0),
+                    );
+                    ui.separator();
+                    if ui
+                        .selectable_label(self.mode == AppMode::PcStudio, "PC Studio")
+                        .clicked()
+                    {
+                        self.mode = AppMode::PcStudio;
+                    }
+                    if ui
+                        .selectable_label(self.mode == AppMode::PhoneCapture, "Phone Capture")
+                        .clicked()
+                    {
+                        self.mode = AppMode::PhoneCapture;
+                    }
+                    ui.separator();
+                    if self.mode == AppMode::PcStudio {
+                        let m = &self.studio.metrics;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "RAM {:.1} MB  |  CPU {:.0}%  |  {}",
+                                m.process_ram_mb,
+                                m.cpu_percent,
+                                self.studio.effective_encoder_id()
+                            ))
+                            .small()
+                            .color(stone),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(if self.show_guide { "Close Guide" } else { "Guide" })
+                            .clicked()
+                        {
+                            self.show_guide = !self.show_guide;
+                        }
+                        if self.mode == AppMode::PcStudio {
+                            if ui
+                                .small_button(if self.studio.game_mode {
+                                    "Exit Game Mode"
+                                } else {
+                                    "Game Mode (F9)"
+                                })
+                                .clicked()
+                            {
+                                self.studio.toggle_game_mode();
+                            }
+                        }
+                    });
+                });
+            });
+
+        if self.mode == AppMode::PcStudio {
+            self.studio.render(ctx);
+            if self.show_guide {
+                render_guide_modal(ctx, &mut self.show_guide);
+            }
+            // In Game Mode, repaint once per second to save GPU/CPU for AAA games.
+            let delay_ms = if self.studio.game_mode {
+                1000
+            } else if self.studio.config.preview_enabled {
+                80
+            } else {
+                250
+            };
+            ctx.request_repaint_after(std::time::Duration::from_millis(delay_ms));
+            return;
         }
 
         self.render_frames += 1;
@@ -820,66 +935,7 @@ impl eframe::App for LivoraDesktopApp {
 
                 // Built-in offline User Guide modal
                 if self.show_guide {
-                    egui::Window::new("User Guide")
-                        .collapsible(false)
-                        .resizable(false)
-                        .fixed_size([480.0, 420.0])
-                        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                        .frame(
-                            egui::Frame::none()
-                                .fill(egui::Color32::from_rgb(10, 10, 10))
-                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(50, 50, 50)))
-                                .rounding(8.0)
-                                .inner_margin(20.0),
-                        )
-                        .show(ctx, |ui| {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                for (heading, body) in [
-                                    (
-                                        "USB PLUG-AND-PLAY",
-                                        "Enable USB Debugging on your phone and connect with a USB-C to C or rear USB 3.x data cable. Livora sets up the tunnel and launches capture automatically.",
-                                    ),
-                                    (
-                                        "SINGLE-APP PRIVACY",
-                                        "Choose 'A single app' in Android's share dialog so notifications and chats never appear on stream. Livora rotates portrait and landscape live.",
-                                    ),
-                                    (
-                                        "BLUETOOTH STEREO AUDIO FIX",
-                                        "If Bluetooth headphones sound like a muffled mono phone call, set Windows Sound Output to Headphones (Stereo) and Input to your laptop Microphone Array. Disable the Bluetooth Headset mic in mmsys.cpl -> Recording.",
-                                    ),
-                                    (
-                                        "OBS & YOUTUBE LIVE",
-                                        "Use OBS Window Capture on the Livora window. (Spout2 DXGI texture sharing is pending.) To relay your phone stream to YouTube, Twitch, Kick, or SRT from PC, add targets under Menu -> Multistream.",
-                                    ),
-                                    (
-                                        "PERFORMANCE & HEAT",
-                                        "Select HEVC on your phone for sharper video at lower bitrate and cooler temperatures. Use 30 to 45 Mbps for USB gameplay, or up to 100 Mbps on flagship devices.",
-                                    ),
-                                    (
-                                        "KEYBOARD SHORTCUTS",
-                                        "Tab: Menu   |   H: Stats   |   F11: Fullscreen\nR: Rotate 90 deg   |   F1: Guide   |   Ctrl+Shift+F9: Save 60s Clip",
-                                    ),
-                                ] {
-                                    ui.label(
-                                        egui::RichText::new(heading)
-                                            .small()
-                                            .color(egui::Color32::from_rgb(143, 139, 132)),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new(body)
-                                            .color(egui::Color32::from_rgb(245, 243, 238)),
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.add_space(8.0);
-                                }
-                            });
-                            ui.add_space(8.0);
-                            if ui.button("Close").clicked() {
-                                self.show_guide = false;
-                            }
-                        });
+                    render_guide_modal(ctx, &mut self.show_guide);
                 }
 
                 if self.show_hud {
@@ -956,6 +1012,69 @@ impl eframe::App for LivoraDesktopApp {
 
         ctx.request_repaint_after(std::time::Duration::from_millis(8));
     }
+}
+
+fn render_guide_modal(ctx: &egui::Context, show_guide: &mut bool) {
+    egui::Window::new("User Guide")
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size([520.0, 440.0])
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .frame(
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgb(10, 10, 10))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(50, 50, 50)))
+                .rounding(8.0)
+                .inner_margin(20.0),
+        )
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for (heading, body) in [
+                    (
+                        "PC STUDIO (NO OBS NEEDED)",
+                        "Select a Display or Game Window, save your YouTube / Kick / Twitch / Custom RTMP key (encrypted with Windows DPAPI), and click Go Live. Livora probes your real GPU encoder (NVENC / AMF / QSV) and falls back to x264 only if needed.",
+                    ),
+                    (
+                        "LOW-RAM GAME MODE (F9)",
+                        "Press F9 (or click Game Mode) while playing AAA or competitive multiplayer games. The preview and dashboard docks pause completely and UI refreshes drop to 1 Hz so maximum GPU, VRAM, and RAM stay free for your game.",
+                    ),
+                    (
+                        "PC AUDIO MIXER & NOISE GATE",
+                        "Desktop/Game sound is captured natively via Windows WASAPI Loopback alongside your PC Microphone, with real peak meters, mute toggles, gain sliders, and a hold-smoothed Noise Gate to suppress keyboard clicks and fan noise.",
+                    ),
+                    (
+                        "PHONE CAPTURE CARD MODE",
+                        "Switch to Phone Capture in the top bar anytime to plug in an Android phone over USB-C/USB 3.x or Wi-Fi LAN for zero-watermark gameplay capture, separate Game/Mic tracks, and 60s instant replay.",
+                    ),
+                    (
+                        "BLUETOOTH STEREO AUDIO FIX",
+                        "If Bluetooth headphones sound like a muffled mono phone call, set Windows Sound Output to Headphones (Stereo) and Input to your laptop Microphone Array. Disable the Bluetooth Headset mic in mmsys.cpl -> Recording.",
+                    ),
+                    (
+                        "KEYBOARD SHORTCUTS",
+                        "F9: Game Mode (PC Studio)   |   F8: Record MP4 (PC Studio)\nF1: User Guide   |   F11: Fullscreen\nPhone Mode: Tab Menu | H Stats | R Rotate | Ctrl+Shift+F9 60s Clip",
+                    ),
+                ] {
+                    ui.label(
+                        egui::RichText::new(heading)
+                            .small()
+                            .color(egui::Color32::from_rgb(143, 139, 132)),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(body)
+                            .color(egui::Color32::from_rgb(245, 243, 238)),
+                    );
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                }
+            });
+            ui.add_space(8.0);
+            if ui.button("Close").clicked() {
+                *show_guide = false;
+            }
+        });
 }
 
 fn build_livora_icon() -> egui::IconData {

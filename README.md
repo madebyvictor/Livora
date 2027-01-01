@@ -21,6 +21,7 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **Action-First Studio Home Screen** | Done (device verified) | Zero-duplicate OLED Obsidian **Go Live** launcher, single-row real-icon **Destinations** (`YouTube`, `Kick`, `Twitch`, `PC Capture`), Saved Profiles, live **System** checklist, and collapsible **Device** hardware details |
 | **Broadcast Audio Smoothness Fix** | Implemented | Eliminated rhythmic audio cutting ("railway track" stutter): sample-accurate AAC/video PTS rebasing (zero coroutine jitter), zero-alloc `ShortArray` ring-buffer `AudioMixer` with 40 ms pre-buffer + smooth underrun decay, dedicated `THREAD_PRIORITY_AUDIO` capture threads, 1024-frame AAC-aligned buffers, 192 kbps stereo AAC-LC, and `micCaptureActive` guard |
 | **Bug Hunt & Honesty Hardening** | Implemented | Fixed race conditions & leaks across `LocalMp4Muxer`, `RtmpStreamMuxer`, `MediaCodecVideoEncoder`, `MediaCodecAudioEncoder`, `TcpLanMuxer`, `StreamSession`, `OverlayControllerService`, `YouTubeLiveChatClient`, `CameraCaptureManager`, `Mp4Recorder`, `MultistreamEngine`, and `remux_annexb_to_mp4`; added OS mic-silenced detection (`MIC BLOCKED` overlay telemetry); removed dead code/deps/permissions; aligned docs & built-in guides with exact runtime behavior |
+| **Livora PC Studio (Phase 1)** | Implemented | Native low-RAM OLED OBS replacement for AAA & multiplayer PC games: real Win32 display/window capture, hardware encoder auto-probe (`NVENC` / `AMF` / `QSV` / `x264`), single-encode `-f tee` stream + local MP4 record, **WASAPI Loopback + Mic mixer with Noise Gate**, Windows **DPAPI** encrypted platform keys, real live CPU/RAM telemetry, **Low-RAM Game Mode (`F9`)**, and seamless top-bar switch to **Phone Capture** |
 
 ## Project Structure
 
@@ -44,7 +45,8 @@ livora-pc/        -- Rust workspace (Windows receiver)
   crates/
     livora-protocol/ -- LVR1 framing, CameraCapabilities, ControlMessage, unit tests
     livora-net/      -- tokio TCP server, RTT ping/pong, UsbAutoWatcher, LAN IP enum, adb helper
-    livora-audio/    -- cpal WASAPI mixer, lock-free dual ringbufs, gain/mute, peak meters
+    livora-audio/    -- cpal WASAPI mixer, PC loopback + mic capture, noise gate, peak meters
+    livora-capture/  -- Win32 monitors/windows/metrics, HW encoder probe, DPAPI keys, PcStreamEngine
     livora-video/    -- D3D11VA/SW Annex-B -> NV12 decoder wrapper
     livora-spout/    -- Spout2 v2 SHM registry + BT.709 NV12->BGRA bridge for OBS
     livora-record/   -- 60s EncodedReplayBuffer, 0% CPU Mp4Recorder, MultistreamEngine
@@ -107,6 +109,7 @@ Requires JDK 17 + Android SDK 35.
 - [Chapter 13 — Action-First OLED Studio Home Screen](docs/chapter-13-flagship-home-screen.md)
 - [Chapter 14 — Broadcast Audio Smoothness Fix (Eliminating Rhythmic Cutting)](docs/chapter-14-audio-smoothness-fix.md)
 - [Chapter 15 — Full-Stack Bug Hunt, Dead-Code Cleanup & Honesty Hardening](docs/chapter-15-bug-hunt-and-hardening.md)
+- [Chapter 16 — Livora PC Studio (Phase 1): Low-RAM AAA Game Streaming Dashboard](docs/chapter-16-pc-studio-phase1.md)
 
 ## License
 

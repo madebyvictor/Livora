@@ -1,0 +1,660 @@
+//! Native Win32 system introspection, lightweight dashboard preview capture,
+//! and DPAPI credential encryption (zero extra crates).
+
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+impl MonitorInfo {
+    pub fn label(&self) -> String {
+        let p = if self.is_primary { " [Primary]" } else { "" };
+        format!("Display {} ({}x{}){p}", self.index + 1, self.width, self.height)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SystemMetrics {
+    pub cpu_percent: f32,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+    pub process_ram_mb: f32,
+}
+
+/// Captured thumbnail frame for the live OLED Studio preview (RGBA/BGRA bytes).
+#[derive(Debug, Clone)]
+pub struct PreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+static PREV_IDLE: AtomicU64 = AtomicU64::new(0);
+static PREV_KERNEL: AtomicU64 = AtomicU64::new(0);
+static PREV_USER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+mod ffi {
+    use core::ffi::c_void;
+
+    pub type BOOL = i32;
+    pub type DWORD = u32;
+    pub type HANDLE = *mut c_void;
+    pub type HWND = *mut c_void;
+    pub type HDC = *mut c_void;
+    pub type HBITMAP = *mut c_void;
+    pub type HGDIOBJ = *mut c_void;
+    pub type HMONITOR = *mut c_void;
+    pub type LPARAM = isize;
+    pub type LPWSTR = *mut u16;
+    pub type LPCWSTR = *const u16;
+
+    pub const MONITORINFOF_PRIMARY: DWORD = 0x0000_0001;
+    pub const BI_RGB: DWORD = 0;
+    pub const DIB_RGB_COLORS: u32 = 0;
+    pub const SRCCOPY: DWORD = 0x00CC_0020;
+    pub const HALFTONE: i32 = 4;
+    pub const CRYPTPROTECT_UI_FORBIDDEN: DWORD = 0x01;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct RECT {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[repr(C)]
+    pub struct MONITORINFOEXW {
+        pub cb_size: DWORD,
+        pub rc_monitor: RECT,
+        pub rc_work: RECT,
+        pub dw_flags: DWORD,
+        pub sz_device: [u16; 32],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct FILETIME {
+        pub dw_low_date_time: DWORD,
+        pub dw_high_date_time: DWORD,
+    }
+
+    #[repr(C)]
+    pub struct MEMORYSTATUSEX {
+        pub dw_length: DWORD,
+        pub dw_memory_load: DWORD,
+        pub ull_total_phys: u64,
+        pub ull_avail_phys: u64,
+        pub ull_total_page_file: u64,
+        pub ull_avail_page_file: u64,
+        pub ull_total_virtual: u64,
+        pub ull_avail_virtual: u64,
+        pub ull_avail_extended_virtual: u64,
+    }
+
+    #[repr(C)]
+    pub struct PROCESS_MEMORY_COUNTERS {
+        pub cb: DWORD,
+        pub page_fault_count: DWORD,
+        pub peak_working_set_size: usize,
+        pub working_set_size: usize,
+        pub quota_peak_paged_pool_usage: usize,
+        pub quota_paged_pool_usage: usize,
+        pub quota_peak_non_paged_pool_usage: usize,
+        pub quota_non_paged_pool_usage: usize,
+        pub pagefile_usage: usize,
+        pub peak_pagefile_usage: usize,
+    }
+
+    #[repr(C)]
+    pub struct BITMAPINFOHEADER {
+        pub bi_size: DWORD,
+        pub bi_width: i32,
+        pub bi_height: i32,
+        pub bi_planes: u16,
+        pub bi_bit_count: u16,
+        pub bi_compression: DWORD,
+        pub bi_size_image: DWORD,
+        pub bi_x_pels_per_meter: i32,
+        pub bi_y_pels_per_meter: i32,
+        pub bi_clr_used: DWORD,
+        pub bi_clr_important: DWORD,
+    }
+
+    #[repr(C)]
+    pub struct RGBQUAD {
+        pub blue: u8,
+        pub green: u8,
+        pub red: u8,
+        pub reserved: u8,
+    }
+
+    #[repr(C)]
+    pub struct BITMAPINFO {
+        pub bmi_header: BITMAPINFOHEADER,
+        pub bmi_colors: [RGBQUAD; 1],
+    }
+
+    #[repr(C)]
+    pub struct DATA_BLOB {
+        pub cb_data: DWORD,
+        pub pb_data: *mut u8,
+    }
+
+    pub type MonitorEnumProc =
+        unsafe extern "system" fn(HMONITOR, HDC, *mut RECT, LPARAM) -> BOOL;
+    pub type WndEnumProc = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn EnumDisplayMonitors(
+            hdc: HDC,
+            lprc_clip: *const RECT,
+            lpfn_enum: MonitorEnumProc,
+            dw_data: LPARAM,
+        ) -> BOOL;
+        pub fn GetMonitorInfoW(hmonitor: HMONITOR, lpmi: *mut MONITORINFOEXW) -> BOOL;
+        pub fn EnumWindows(lp_enum_func: WndEnumProc, l_param: LPARAM) -> BOOL;
+        pub fn IsWindowVisible(hwnd: HWND) -> BOOL;
+        pub fn IsIconic(hwnd: HWND) -> BOOL;
+        pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
+        pub fn GetWindowTextW(hwnd: HWND, lp_string: LPWSTR, n_max_count: i32) -> i32;
+        pub fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
+        pub fn GetDC(hwnd: HWND) -> HDC;
+        pub fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+        pub fn GetCurrentProcessId() -> DWORD;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
+        pub fn DeleteDC(hdc: HDC) -> BOOL;
+        pub fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+        pub fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
+        pub fn DeleteObject(ho: HGDIOBJ) -> BOOL;
+        pub fn SetStretchBltMode(hdc: HDC, mode: i32) -> i32;
+        pub fn StretchBlt(
+            hdc_dest: HDC,
+            x_dest: i32,
+            y_dest: i32,
+            w_dest: i32,
+            h_dest: i32,
+            hdc_src: HDC,
+            x_src: i32,
+            y_src: i32,
+            w_src: i32,
+            h_src: i32,
+            rop: DWORD,
+        ) -> BOOL;
+        pub fn GetDIBits(
+            hdc: HDC,
+            hbm: HBITMAP,
+            start: u32,
+            c_lines: u32,
+            lpv_bits: *mut c_void,
+            lpbmi: *mut BITMAPINFO,
+            usage: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetSystemTimes(
+            lp_idle: *mut FILETIME,
+            lp_kernel: *mut FILETIME,
+            lp_user: *mut FILETIME,
+        ) -> BOOL;
+        pub fn GlobalMemoryStatusEx(lp_buffer: *mut MEMORYSTATUSEX) -> BOOL;
+        pub fn GetCurrentProcess() -> HANDLE;
+        pub fn K32GetProcessMemoryInfo(
+            process: HANDLE,
+            ppsmem_counters: *mut PROCESS_MEMORY_COUNTERS,
+            cb: DWORD,
+        ) -> BOOL;
+        pub fn LocalFree(hmem: HANDLE) -> HANDLE;
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        pub fn CryptProtectData(
+            p_data_in: *const DATA_BLOB,
+            sz_data_descr: LPCWSTR,
+            p_optional_entropy: *const DATA_BLOB,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: DWORD,
+            p_data_out: *mut DATA_BLOB,
+        ) -> BOOL;
+        pub fn CryptUnprotectData(
+            p_data_in: *const DATA_BLOB,
+            ppsz_data_descr: *mut LPWSTR,
+            p_optional_entropy: *const DATA_BLOB,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: DWORD,
+            p_data_out: *mut DATA_BLOB,
+        ) -> BOOL;
+    }
+
+    pub fn filetime_u64(ft: FILETIME) -> u64 {
+        ((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64)
+    }
+
+    pub fn wide_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+}
+
+/// Enumerate all connected Windows displays with real coordinates and pixel resolutions.
+pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+    #[cfg(windows)]
+    unsafe {
+        unsafe extern "system" fn cb(
+            hmon: ffi::HMONITOR,
+            _hdc: ffi::HDC,
+            _rect: *mut ffi::RECT,
+            data: ffi::LPARAM,
+        ) -> ffi::BOOL {
+            let list = &mut *(data as *mut Vec<MonitorInfo>);
+            let mut info = ffi::MONITORINFOEXW {
+                cb_size: std::mem::size_of::<ffi::MONITORINFOEXW>() as u32,
+                rc_monitor: ffi::RECT::default(),
+                rc_work: ffi::RECT::default(),
+                dw_flags: 0,
+                sz_device: [0u16; 32],
+            };
+            if ffi::GetMonitorInfoW(hmon, &mut info) != 0 {
+                let w = (info.rc_monitor.right - info.rc_monitor.left).max(0) as u32;
+                let h = (info.rc_monitor.bottom - info.rc_monitor.top).max(0) as u32;
+                if w > 0 && h > 0 {
+                    list.push(MonitorInfo {
+                        index: list.len(),
+                        name: ffi::wide_to_string(&info.sz_device),
+                        x: info.rc_monitor.left,
+                        y: info.rc_monitor.top,
+                        width: w,
+                        height: h,
+                        is_primary: (info.dw_flags & ffi::MONITORINFOF_PRIMARY) != 0,
+                    });
+                }
+            }
+            1
+        }
+        let mut out: Vec<MonitorInfo> = Vec::new();
+        ffi::EnumDisplayMonitors(
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            cb,
+            &mut out as *mut Vec<MonitorInfo> as ffi::LPARAM,
+        );
+        // Sort primary first while keeping stable indices
+        out.sort_by_key(|m| !m.is_primary);
+        for (idx, m) in out.iter_mut().enumerate() {
+            m.index = idx;
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Enumerate visible top-level windows suitable for Game/Window capture.
+pub fn enumerate_windows() -> Vec<WindowInfo> {
+    #[cfg(windows)]
+    unsafe {
+        unsafe extern "system" fn cb(hwnd: ffi::HWND, data: ffi::LPARAM) -> ffi::BOOL {
+            if ffi::IsWindowVisible(hwnd) == 0 || ffi::IsIconic(hwnd) != 0 {
+                return 1;
+            }
+            let len = ffi::GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return 1;
+            }
+            let mut rect = ffi::RECT::default();
+            if ffi::GetWindowRect(hwnd, &mut rect) == 0 {
+                return 1;
+            }
+            let w = (rect.right - rect.left).max(0) as u32;
+            let h = (rect.bottom - rect.top).max(0) as u32;
+            if w < 120 || h < 80 {
+                return 1;
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let read = ffi::GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if read <= 0 {
+                return 1;
+            }
+            let title = String::from_utf16_lossy(&buf[..read as usize])
+                .trim()
+                .to_string();
+            if title.is_empty()
+                || title == "Program Manager"
+                || title == "Windows Input Experience"
+                || title == "Settings"
+            {
+                return 1;
+            }
+            let list = &mut *(data as *mut Vec<WindowInfo>);
+            list.push(WindowInfo {
+                hwnd: hwnd as isize,
+                title,
+                width: w,
+                height: h,
+            });
+            1
+        }
+        let mut out: Vec<WindowInfo> = Vec::new();
+        ffi::EnumWindows(cb, &mut out as *mut Vec<WindowInfo> as ffi::LPARAM);
+        out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Read real OS CPU %, system RAM usage, and Livora's own working-set RAM in MB.
+pub fn sample_system_metrics() -> SystemMetrics {
+    #[cfg(windows)]
+    unsafe {
+        let mut metrics = SystemMetrics::default();
+
+        // CPU %
+        let mut idle = ffi::FILETIME::default();
+        let mut kernel = ffi::FILETIME::default();
+        let mut user = ffi::FILETIME::default();
+        if ffi::GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0 {
+            let i = ffi::filetime_u64(idle);
+            let k = ffi::filetime_u64(kernel);
+            let u = ffi::filetime_u64(user);
+            let pi = PREV_IDLE.swap(i, Ordering::Relaxed);
+            let pk = PREV_KERNEL.swap(k, Ordering::Relaxed);
+            let pu = PREV_USER.swap(u, Ordering::Relaxed);
+            if pi > 0 || pk > 0 || pu > 0 {
+                let d_idle = i.saturating_sub(pi);
+                let d_total = k.saturating_sub(pk).saturating_add(u.saturating_sub(pu));
+                if d_total > 0 {
+                    let busy = d_total.saturating_sub(d_idle);
+                    metrics.cpu_percent = ((busy as f64 / d_total as f64) * 100.0) as f32;
+                }
+            }
+        }
+
+        // System RAM
+        let mut mem = ffi::MEMORYSTATUSEX {
+            dw_length: std::mem::size_of::<ffi::MEMORYSTATUSEX>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if ffi::GlobalMemoryStatusEx(&mut mem) != 0 {
+            metrics.ram_total_mb = mem.ull_total_phys / (1024 * 1024);
+            metrics.ram_used_mb =
+                mem.ull_total_phys.saturating_sub(mem.ull_avail_phys) / (1024 * 1024);
+        }
+
+        // Livora process working set
+        let mut pmc = ffi::PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<ffi::PROCESS_MEMORY_COUNTERS>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        if ffi::K32GetProcessMemoryInfo(ffi::GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+            metrics.process_ram_mb = pmc.working_set_size as f32 / (1024.0 * 1024.0);
+        }
+
+        metrics
+    }
+    #[cfg(not(windows))]
+    {
+        SystemMetrics::default()
+    }
+}
+
+/// Capture a lightweight scaled RGBA thumbnail of a monitor region for the Studio preview.
+/// Called ONLY when Preview is enabled (0% overhead in Game Mode).
+pub fn capture_region_thumbnail(
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    max_width: u32,
+) -> Option<PreviewFrame> {
+    #[cfg(windows)]
+    unsafe {
+        if src_w <= 0 || src_h <= 0 || max_width == 0 {
+            return None;
+        }
+        let dst_w = (src_w as u32).min(max_width).max(2) & !1;
+        let dst_h = (((src_h as u64) * (dst_w as u64)) / (src_w as u64))
+            .max(2) as u32
+            & !1;
+
+        let screen_dc = ffi::GetDC(core::ptr::null_mut());
+        if screen_dc.is_null() {
+            return None;
+        }
+        let mem_dc = ffi::CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ffi::ReleaseDC(core::ptr::null_mut(), screen_dc);
+            return None;
+        }
+        let bmp = ffi::CreateCompatibleBitmap(screen_dc, dst_w as i32, dst_h as i32);
+        if bmp.is_null() {
+            ffi::DeleteDC(mem_dc);
+            ffi::ReleaseDC(core::ptr::null_mut(), screen_dc);
+            return None;
+        }
+
+        let old_obj = ffi::SelectObject(mem_dc, bmp);
+        ffi::SetStretchBltMode(mem_dc, ffi::HALFTONE);
+        let ok = ffi::StretchBlt(
+            mem_dc,
+            0,
+            0,
+            dst_w as i32,
+            dst_h as i32,
+            screen_dc,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            ffi::SRCCOPY,
+        );
+
+        let mut frame = None;
+        if ok != 0 {
+            let mut bmi = ffi::BITMAPINFO {
+                bmi_header: ffi::BITMAPINFOHEADER {
+                    bi_size: std::mem::size_of::<ffi::BITMAPINFOHEADER>() as u32,
+                    bi_width: dst_w as i32,
+                    bi_height: -(dst_h as i32), // top-down
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: ffi::BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [ffi::RGBQUAD {
+                    blue: 0,
+                    green: 0,
+                    red: 0,
+                    reserved: 0,
+                }],
+            };
+            let mut buf = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+            let lines = ffi::GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                dst_h,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut bmi,
+                ffi::DIB_RGB_COLORS,
+            );
+            if lines > 0 {
+                // BGRA -> RGBA in-place for egui ColorImage
+                for px in buf.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
+                frame = Some(PreviewFrame {
+                    width: dst_w,
+                    height: dst_h,
+                    rgba: buf,
+                });
+            }
+        }
+
+        ffi::SelectObject(mem_dc, old_obj);
+        ffi::DeleteObject(bmp);
+        ffi::DeleteDC(mem_dc);
+        ffi::ReleaseDC(core::ptr::null_mut(), screen_dc);
+        frame
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (src_x, src_y, src_w, src_h, max_width);
+        None
+    }
+}
+
+/// Capture a thumbnail of a specific window by its HWND coordinates.
+pub fn capture_window_thumbnail(hwnd: isize, max_width: u32) -> Option<PreviewFrame> {
+    #[cfg(windows)]
+    unsafe {
+        if hwnd == 0 {
+            return None;
+        }
+        let mut rect = ffi::RECT::default();
+        if ffi::GetWindowRect(hwnd as ffi::HWND, &mut rect) == 0 {
+            return None;
+        }
+        capture_region_thumbnail(
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            max_width,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, max_width);
+        None
+    }
+}
+
+/// Encrypt bytes with Windows DPAPI (bound to current Windows user profile).
+pub fn dpapi_protect(plaintext: &[u8]) -> Option<Vec<u8>> {
+    if plaintext.is_empty() {
+        return Some(Vec::new());
+    }
+    #[cfg(windows)]
+    unsafe {
+        let mut input = plaintext.to_vec();
+        let blob_in = ffi::DATA_BLOB {
+            cb_data: input.len() as u32,
+            pb_data: input.as_mut_ptr(),
+        };
+        let mut blob_out = ffi::DATA_BLOB {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        let ok = ffi::CryptProtectData(
+            &blob_in,
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            ffi::CRYPTPROTECT_UI_FORBIDDEN,
+            &mut blob_out,
+        );
+        if ok == 0 || blob_out.pb_data.is_null() {
+            return None;
+        }
+        let out = core::slice::from_raw_parts(blob_out.pb_data, blob_out.cb_data as usize).to_vec();
+        ffi::LocalFree(blob_out.pb_data as ffi::HANDLE);
+        Some(out)
+    }
+    #[cfg(not(windows))]
+    {
+        Some(plaintext.to_vec())
+    }
+}
+
+/// Decrypt bytes previously encrypted with `dpapi_protect`.
+pub fn dpapi_unprotect(ciphertext: &[u8]) -> Option<Vec<u8>> {
+    if ciphertext.is_empty() {
+        return Some(Vec::new());
+    }
+    #[cfg(windows)]
+    unsafe {
+        let mut input = ciphertext.to_vec();
+        let blob_in = ffi::DATA_BLOB {
+            cb_data: input.len() as u32,
+            pb_data: input.as_mut_ptr(),
+        };
+        let mut blob_out = ffi::DATA_BLOB {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        let ok = ffi::CryptUnprotectData(
+            &blob_in,
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            ffi::CRYPTPROTECT_UI_FORBIDDEN,
+            &mut blob_out,
+        );
+        if ok == 0 || blob_out.pb_data.is_null() {
+            return None;
+        }
+        let out = core::slice::from_raw_parts(blob_out.pb_data, blob_out.cb_data as usize).to_vec();
+        ffi::LocalFree(blob_out.pb_data as ffi::HANDLE);
+        Some(out)
+    }
+    #[cfg(not(windows))]
+    {
+        Some(ciphertext.to_vec())
+    }
+}

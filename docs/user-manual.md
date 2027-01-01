@@ -8,6 +8,7 @@ Free, ad-free, watermark-free **Android + Windows** USB/LAN capture card and str
 
 | Feature | Status | Notes |
 |---|---|---|
+| **Livora PC Studio (AAA / Multiplayer PC Streaming)** | **Implemented (Phase 1)** | Direct Windows PC capture & streaming with no OBS needed: Display or Game Window capture, GPU encoder auto-probe (`NVENC` / `AMF` / `QSV` / `x264`), single-encode stream + MP4 record, WASAPI Loopback + Mic mixer with Noise Gate, DPAPI-encrypted keys, and Low-RAM Game Mode (`F9`). Requires `ffmpeg`. |
 | **USB Plug-and-Play Capture Card (`livora-desktop`)** | Ready (needs tools/compile) | Auto-detects phone, installs bundled APK if present, runs `adb reverse`, auto-launches app, clean full-bleed preview |
 | **Game + Mic Separate Audio (PC)** | Ready (Android 10+ for Game audio) | Independent WASAPI volume sliders, mute toggles, and real peak meters on PC |
 | **OBS Studio (Window / Game Capture)** | **Works today** | Use clean full-bleed Capture Card view (`Tab` hides panel, `H` hides HUD) |
@@ -98,7 +99,9 @@ Use this when you don't want a cable (expect ~25–45 ms latency vs ~15–25 ms 
 
 | Control / Key | Action |
 |---|---|
-| **`Tab`** | Show / hide the full Menu side panel |
+| **`F8`** | PC Studio: start / stop local MP4 recording |
+| **`F9`** | PC Studio: toggle **Low-RAM Game Mode** (pauses preview & docks, drops UI refresh to 1 Hz) |
+| **`Tab`** | Phone Capture: show / hide the full Menu side panel |
 | **`H`** | Show / hide the live Latency / FPS / Bitrate / Audio Stats overlay |
 | **`F11`** | Toggle Fullscreen capture card view |
 | **`R`** | Rotate video 90° clockwise (0° / 90° / 180° / 270°) |

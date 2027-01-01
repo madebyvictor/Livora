@@ -1,0 +1,376 @@
+//! PC Game Streaming & Recording Engine (`PcStreamEngine`).
+//! Runs a single hardware-encoded FFmpeg pipeline with loopback TCP audio fed
+//! directly from Livora's real WASAPI Loopback + Mic mixer (`cpal`).
+
+use crate::encoder::{build_ffmpeg_args, StreamJobSpec};
+use parking_lot::RwLock;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Default)]
+pub struct PcStreamStats {
+    pub is_running: bool,
+    pub is_streaming: bool,
+    pub is_recording: bool,
+    pub encoder_id: String,
+    pub fps: f32,
+    pub bitrate_kbps: f32,
+    pub dropped_frames: u64,
+    pub uptime_secs: u64,
+    pub last_status: String,
+    pub record_path: Option<PathBuf>,
+}
+
+struct LoopbackPcmSender {
+    port: u16,
+    stop_flag: Arc<AtomicBool>,
+    tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LoopbackPcmSender {
+    fn start() -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop_flag);
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
+
+        let thread = std::thread::Builder::new()
+            .name(format!("livora-pc-audio-{port}"))
+            .spawn(move || {
+                let mut stream = loop {
+                    if stop_thread.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                while !stop_thread.load(Ordering::Relaxed) {
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(chunk) => {
+                            if stream.write_all(&chunk).is_err() {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            port,
+            stop_flag,
+            tx: Some(tx),
+            thread: Some(thread),
+        })
+    }
+
+    fn endpoint(&self) -> String {
+        format!("tcp://127.0.0.1:{}", self.port)
+    }
+
+    fn send(&self, pcm_s16le: &[u8]) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(pcm_s16le.to_vec());
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        self.tx.take();
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub type SharedPcmSender = Arc<parking_lot::Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>;
+
+pub struct PcStreamEngine {
+    child: Option<Child>,
+    audio_sender: Option<LoopbackPcmSender>,
+    audio_tx_slot: SharedPcmSender,
+    stderr_thread: Option<JoinHandle<()>>,
+    stats: Arc<RwLock<PcStreamStats>>,
+    started_at: Option<Instant>,
+}
+
+impl PcStreamEngine {
+    pub fn new() -> Self {
+        Self {
+            child: None,
+            audio_sender: None,
+            audio_tx_slot: Arc::new(parking_lot::Mutex::new(None)),
+            stderr_thread: None,
+            stats: Arc::new(RwLock::new(PcStreamStats::default())),
+            started_at: None,
+        }
+    }
+
+    /// Thread-safe handle allowing `PcAudioCapture` to push PCM directly to the active encode.
+    pub fn audio_tx_slot(&self) -> SharedPcmSender {
+        Arc::clone(&self.audio_tx_slot)
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return true,
+                Ok(Some(status)) => {
+                    let mut st = self.stats.write();
+                    st.is_running = false;
+                    st.is_streaming = false;
+                    st.is_recording = false;
+                    if st.last_status.starts_with("Live") || st.last_status.starts_with("Recording") {
+                        st.last_status = if status.success() {
+                            "Stopped cleanly".to_string()
+                        } else {
+                            format!("Exited ({status})")
+                        };
+                    }
+                    self.child = None;
+                    *self.audio_tx_slot.lock() = None;
+                    if let Some(mut sender) = self.audio_sender.take() {
+                        sender.stop();
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    pub fn start(&mut self, mut spec: StreamJobSpec, include_audio: bool) -> Result<(), String> {
+        self.stop();
+        if spec.stream_endpoints.is_empty() && spec.record_path.is_none() {
+            return Err("Enable a stream destination or recording first".to_string());
+        }
+        if let Some(ref rec) = spec.record_path {
+            if let Some(parent) = rec.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create folder: {e}"))?;
+            }
+        }
+
+        let audio_sender = if include_audio {
+            let s = LoopbackPcmSender::start().map_err(|e| format!("Audio pipe failed: {e}"))?;
+            spec.audio_tcp_endpoint = Some(s.endpoint());
+            *self.audio_tx_slot.lock() = s.tx.clone();
+            Some(s)
+        } else {
+            spec.audio_tcp_endpoint = None;
+            *self.audio_tx_slot.lock() = None;
+            None
+        };
+
+        let args = build_ffmpeg_args(&spec);
+        info!("[INFO] Starting PC Studio encode: encoder={}", spec.encoder_id);
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("ffmpeg launch failed (is ffmpeg installed?): {e}"))?;
+
+        let is_streaming = !spec.stream_endpoints.is_empty();
+        let is_recording = spec.record_path.is_some();
+        let status_label = match (is_streaming, is_recording) {
+            (true, true) => "Live + Recording",
+            (true, false) => "Live",
+            (false, true) => "Recording",
+            (false, false) => "Idle",
+        };
+
+        {
+            let mut st = self.stats.write();
+            *st = PcStreamStats {
+                is_running: true,
+                is_streaming,
+                is_recording,
+                encoder_id: spec.encoder_id.clone(),
+                fps: 0.0,
+                bitrate_kbps: 0.0,
+                dropped_frames: 0,
+                uptime_secs: 0,
+                last_status: status_label.to_string(),
+                record_path: spec.record_path.clone(),
+            };
+        }
+
+        let stats_arc = Arc::clone(&self.stats);
+        let stderr_thread = child.stderr.take().and_then(|err_pipe| {
+            std::thread::Builder::new()
+                .name("livora-pc-stats".to_string())
+                .spawn(move || {
+                    let reader = BufReader::new(err_pipe);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if trimmed.contains("fps=") && trimmed.contains("bitrate=") {
+                            let mut st = stats_arc.write();
+                            if let Some(fps) = parse_kv_f32(trimmed, "fps=") {
+                                st.fps = fps;
+                            }
+                            if let Some(br) = parse_bitrate_kbps(trimmed) {
+                                st.bitrate_kbps = br;
+                            }
+                            if let Some(drop) = parse_kv_u64(trimmed, "drop=") {
+                                st.dropped_frames = drop;
+                            }
+                        } else if trimmed.contains("Error")
+                            || trimmed.contains("failed")
+                            || trimmed.contains("Connection refused")
+                            || trimmed.contains("Invalid")
+                            || trimmed.contains("Cannot")
+                            || trimmed.contains("No NVENC")
+                        {
+                            warn!("[WARN] ffmpeg-pc: {trimmed}");
+                            stats_arc.write().last_status = trimmed.chars().take(120).collect();
+                        }
+                    }
+                })
+                .ok()
+        });
+
+        self.child = Some(child);
+        self.audio_sender = audio_sender;
+        self.stderr_thread = stderr_thread;
+        self.started_at = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Push mixed 48 kHz stereo PCM-16LE bytes from WASAPI Loopback + Mic capture.
+    pub fn push_audio_pcm(&self, pcm_s16le: &[u8]) {
+        if let Some(ref sender) = self.audio_sender {
+            sender.send(pcm_s16le);
+        }
+    }
+
+    pub fn stats(&mut self) -> PcStreamStats {
+        let running = self.is_running();
+        let mut st = self.stats.read().clone();
+        st.is_running = running;
+        st.uptime_secs = if running {
+            self.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0)
+        } else {
+            0
+        };
+        st
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // Ask ffmpeg nicely with 'q' on stdin so MP4 moov atoms finalize cleanly.
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(b"q\n");
+                let _ = stdin.flush();
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+        *self.audio_tx_slot.lock() = None;
+        if let Some(mut sender) = self.audio_sender.take() {
+            sender.stop();
+        }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
+        self.started_at = None;
+        let mut st = self.stats.write();
+        st.is_running = false;
+        st.is_streaming = false;
+        st.is_recording = false;
+        st.fps = 0.0;
+        st.bitrate_kbps = 0.0;
+    }
+}
+
+impl Default for PcStreamEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PcStreamEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn parse_kv_f32(line: &str, key: &str) -> Option<f32> {
+    let idx = line.find(key)?;
+    let rest = line[idx + key.len()..].trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(rest.len());
+    rest[..end].parse::<f32>().ok()
+}
+
+fn parse_kv_u64(line: &str, key: &str) -> Option<u64> {
+    let idx = line.find(key)?;
+    let rest = line[idx + key.len()..].trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse::<u64>().ok()
+}
+
+fn parse_bitrate_kbps(line: &str) -> Option<f32> {
+    let idx = line.find("bitrate=")?;
+    let rest = line[idx + 8..].trim_start();
+    if rest.starts_with("N/A") {
+        return Some(0.0);
+    }
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(rest.len());
+    let val = rest[..end].parse::<f32>().ok()?;
+    let unit = rest[end..].trim_start();
+    if unit.starts_with("Mbits") {
+        Some(val * 1000.0)
+    } else {
+        Some(val)
+    }
+}
