@@ -1066,15 +1066,17 @@ mod tests {
         let mut mixer = RecordingAudioMixer::new();
         // Game stereo: +20000, +20000
         let game = [20_000i16.to_le_bytes(), 20_000i16.to_le_bytes()].concat();
-        // Mic mono: +20000 -> duplicated to stereo -> +20000 + 20000 clamps to 32767
+        // Mic mono: +20000 -> duplicated to stereo -> +20000 + 20000 soft-limits smoothly just under 32767
         let mic = 20_000i16.to_le_bytes();
         mixer.push_game(&game, 2, 1.0, false);
         mixer.push_mic(&mic, 1, 1.0, false);
 
         let mixed = mixer.drain_mixed_s16le().expect("should mix aligned frames");
         assert_eq!(mixed.len(), 4);
-        assert_eq!(i16::from_le_bytes([mixed[0], mixed[1]]), 32_767);
-        assert_eq!(i16::from_le_bytes([mixed[2], mixed[3]]), 32_767);
+        let l = i16::from_le_bytes([mixed[0], mixed[1]]);
+        let r = i16::from_le_bytes([mixed[2], mixed[3]]);
+        assert!(l >= 32_750 && l <= 32_767, "expected soft-limited peak, got {l}");
+        assert_eq!(l, r);
     }
 
     #[test]
