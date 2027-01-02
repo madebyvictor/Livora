@@ -43,4 +43,5 @@ This chapter completes the three core slices of Livora `v0.2.0`, turning the ini
 ## Verification Notes
 
 - Verified pure OLED monochrome styling with zero emojis, zero glowing dots, and zero mock/fallback telemetry.
-- Local Cargo unit test & check + GitHub Actions CI run across Windows (`livora-desktop.exe` + `livora-engine.exe` + workspace tests) and Android (`app-debug.apk`).
+- Pushed as `4639408` and verified green on GitHub Actions run `53284855717` (`Test & Build Windows Receiver EXE`, `Build Android APK`, and `Package Plug-and-Play Windows Bundle`).
+- Unified release version strings bumped to `0.2.0` (`versionCode = 2`, `CURRENT_WINDOWS_BUILD = 2`), tagged `v0.2.0`, and published alongside `livora-engine.exe` on GitHub Releases and `livora.atlasresearchlabs.online`.

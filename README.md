@@ -1,4 +1,4 @@
-# Livora (`v0.1.0`)
+# Livora (`v0.2.0`)
 
 Free, ad-free, watermark-free **Windows + Android** screen/game streaming and facecam platform with zero capture card required.
 
@@ -30,7 +30,7 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **Sprint 2 & 3 (DSP, Overlays, Dual Canvas, Replay)** | Implemented | PC audio device pickers, 80 Hz high-pass, 7.1/5.1/quad downmix, word-boundary BT call-mode warning, wired `StudioScene` audio flags, VBR/CQP-aware platform warnings, single auto-reconnect supervisor, close-while-live confirmation modal, Win32 folder picker, 6s USB fast-replug check, rolling **Stats sparklines**, **60s PC Instant Replay** (in-app `Ctrl+Shift+F10`, background export), optional **Text/PNG Overlays** (explicit Windows `fontfile=`, unified `gdigrab` + `ddagrab`), **Dual-Canvas 9:16 vertical MKV**, `*.rtmps.youtube.com` TLS fix, FFmpeg 9.1 `tcp://` fix, full stderr secret redaction |
 | **Live-Switch Pipe, Health, Console & Deep Audit** | Done (CI verified) | Reusable **`PrintWindow`/BitBlt BGRA TCP pipe** (0 ms live switching, zero File Explorer black bar / `error 8`, OLED fallback slate), **`Apply Live`** mismatch guard on GPU `ddagrab`, dockable **`Stream Health`** panel (`FPS`, `Speed x`, `q`, `dup/drop`, `capture_fps`, audio stats, 60s sparklines), unified timestamped redacted **`Console Log`** (`LogSource` App/FFmpeg split, `Copy Filtered`, rotating 5 MB `%APPDATA%\Livora\pc_studio.log`), plus full PC + Android audit hardening |
 | **`v0.1.0` Baseline, Updaters & Support** | Done (Released & Live) | Unified `0.1.0` version line across Android, Windows, and web manifest; in-app update checkers backed by `https://livora.atlasresearchlabs.online/api/version.json`; BT Hands-Free manual fix; subtle `About` / `System` links to optional UPI, Ko-fi, and GitHub Sponsors support; first tagged GitHub Release (`v0.1.0`) |
-| **`v0.2.0` Headless Engine, Thin Client & Touch Deck** | In Progress | Full `livora-engine` media worker (`PcAudioCapture` + `PcStreamEngine` + live scene switch + replay + logs) bundled in CI/releases, `livora-desktop` `EngineClient` with **`Keep Engine Live`** exit option, and Android **PC Touch Deck** (`LivoraIpcClient.kt` + `TouchDeckScreen.kt`) over USB/LAN |
+| **`v0.2.0` Headless Engine, Thin Client & Touch Deck** | Done (Released & Live) | Full `livora-engine` media worker (`PcAudioCapture` + `PcStreamEngine` + live scene switch + replay + logs) bundled in CI/releases, `livora-desktop` `EngineClient` with **`Keep Engine Live`** exit option, and Android **PC Touch Deck** (`LivoraIpcClient.kt` + `TouchDeckScreen.kt`) over USB/LAN |
 
 ## Project Structure
 

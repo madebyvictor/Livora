@@ -13,7 +13,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const UPDATE_MANIFEST_URL: &str = "https://livora.atlasresearchlabs.online/api/version.json";
 pub const UPDATE_DOWNLOAD_PAGE_URL: &str = "https://livora.atlasresearchlabs.online/download";
-pub const CURRENT_WINDOWS_BUILD: u32 = 1;
+pub const CURRENT_WINDOWS_BUILD: u32 = 2;
 pub const CURRENT_WINDOWS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Deserialize)]

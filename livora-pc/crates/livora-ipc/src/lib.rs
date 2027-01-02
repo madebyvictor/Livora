@@ -189,7 +189,7 @@ mod tests {
             id: 42,
             version: IPC_PROTOCOL_VERSION,
             body: EngineResponse::Pong {
-                engine_version: "0.1.0".to_string(),
+                engine_version: "0.2.0".to_string(),
                 uptime_ms: 1234,
             },
         };
