@@ -248,11 +248,10 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
     };
 
     // Audio input (48 kHz stereo PCM-16LE from WASAPI Loopback + Mic mixer)
+    // Do NOT pass `-thread_queue_size`: FFmpeg 9.1 rejects it on `tcp://` s16le inputs (Invalid argument).
     let audio_idx = if let Some(ref tcp_url) = spec.audio_tcp_endpoint {
         let idx = if using_ddagrab { 0 } else { 1 };
         args.extend([
-            "-thread_queue_size".into(),
-            "1024".into(),
             "-f".into(),
             "s16le".into(),
             "-ar".into(),

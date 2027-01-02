@@ -34,6 +34,7 @@ This chapter documents the combined Sprint 2 (core usability & reliability) and 
 - **YouTube RTMPS TLS Hostname Fix & Persistent PC Log (`config.rs`, `engine.rs`, `studio_ui.rs`, `StreamPlatform.kt`, `StreamConfigScreen.kt`):**
   - Fixed default/backup YouTube RTMPS endpoints from `rtmps://a.rtmp.youtube.com` / `b.rtmp.youtube.com` to **`rtmps://a.rtmps.youtube.com:443/live2`** / **`b.rtmps.youtube.com:443/live2?backup=1`** to match YouTube's TLS certificate SAN (`*.rtmps.youtube.com`, which caused FFmpeg 9.1 `gnutls` hostname verification failure). Added automatic URL migration in `StudioConfig::load()`.
   - Persisted redacted FFmpeg console output to `%APPDATA%\Livora\pc_studio.log` (reset on each session start) so live stream errors can always be inspected.
+  - Removed `-thread_queue_size 1024` from the `tcp://` `s16le` audio input in `encoder.rs` (rejected by FFmpeg 9.1 with `Invalid argument`).
   - Added CQP-while-streaming warning in `ingest_warning()` (`YouTube/Kick/Twitch prefer CBR`).
 
 ## 2. Sprint 3 — Flagship Differentiators (Free Forever)
