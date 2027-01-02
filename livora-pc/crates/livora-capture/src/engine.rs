@@ -2,8 +2,10 @@
 //! Runs a single hardware-encoded FFmpeg pipeline with loopback TCP audio fed
 //! directly from Livora's real WASAPI Loopback + Mic mixer (`cpal`).
 
-use crate::encoder::{build_ffmpeg_args, StreamJobSpec};
+use crate::config::ProcessPriority;
+use crate::encoder::{build_ffmpeg_args, redact_stream_secrets, StreamJobSpec};
 use parking_lot::RwLock;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -20,6 +22,12 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+#[cfg(windows)]
+const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+
+const MAX_LOG_LINES: usize = 200;
 
 #[derive(Debug, Clone, Default)]
 pub struct PcStreamStats {
@@ -116,6 +124,7 @@ pub struct PcStreamEngine {
     audio_tx_slot: SharedPcmSender,
     stderr_thread: Option<JoinHandle<()>>,
     stats: Arc<RwLock<PcStreamStats>>,
+    logs: Arc<RwLock<VecDeque<String>>>,
     started_at: Option<Instant>,
 }
 
@@ -127,8 +136,25 @@ impl PcStreamEngine {
             audio_tx_slot: Arc::new(parking_lot::Mutex::new(None)),
             stderr_thread: None,
             stats: Arc::new(RwLock::new(PcStreamStats::default())),
+            logs: Arc::new(RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             started_at: None,
         }
+    }
+
+    pub fn recent_logs(&self) -> Vec<String> {
+        self.logs.read().iter().cloned().collect()
+    }
+
+    pub fn clear_logs(&self) {
+        self.logs.write().clear();
+    }
+
+    fn push_log(logs: &Arc<RwLock<VecDeque<String>>>, line: String) {
+        let mut guard = logs.write();
+        if guard.len() >= MAX_LOG_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(line);
     }
 
     /// Thread-safe handle allowing `PcAudioCapture` to push PCM directly to the active encode.
@@ -187,7 +213,9 @@ impl PcStreamEngine {
         };
 
         let args = build_ffmpeg_args(&spec);
+        let safe_cmd = redact_stream_secrets(&args);
         info!("[INFO] Starting PC Studio encode: encoder={}", spec.encoder_id);
+        Self::push_log(&self.logs, format!("[INFO] ffmpeg {safe_cmd}"));
 
         let mut cmd = Command::new("ffmpeg");
         cmd.args(&args)
@@ -196,7 +224,14 @@ impl PcStreamEngine {
             .stderr(Stdio::piped());
 
         #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        {
+            let prio = match spec.process_priority {
+                ProcessPriority::Normal => 0,
+                ProcessPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
+                ProcessPriority::High => HIGH_PRIORITY_CLASS,
+            };
+            cmd.creation_flags(CREATE_NO_WINDOW | prio);
+        }
 
         let mut child = cmd
             .spawn()
@@ -228,6 +263,7 @@ impl PcStreamEngine {
         }
 
         let stats_arc = Arc::clone(&self.stats);
+        let logs_arc = Arc::clone(&self.logs);
         let stderr_thread = child.stderr.take().and_then(|err_pipe| {
             std::thread::Builder::new()
                 .name("livora-pc-stats".to_string())
@@ -249,15 +285,18 @@ impl PcStreamEngine {
                             if let Some(drop) = parse_kv_u64(trimmed, "drop=") {
                                 st.dropped_frames = drop;
                             }
-                        } else if trimmed.contains("Error")
-                            || trimmed.contains("failed")
-                            || trimmed.contains("Connection refused")
-                            || trimmed.contains("Invalid")
-                            || trimmed.contains("Cannot")
-                            || trimmed.contains("No NVENC")
-                        {
-                            warn!("[WARN] ffmpeg-pc: {trimmed}");
-                            stats_arc.write().last_status = trimmed.chars().take(120).collect();
+                        } else {
+                            Self::push_log(&logs_arc, trimmed.chars().take(240).collect());
+                            if trimmed.contains("Error")
+                                || trimmed.contains("failed")
+                                || trimmed.contains("Connection refused")
+                                || trimmed.contains("Invalid")
+                                || trimmed.contains("Cannot")
+                                || trimmed.contains("No NVENC")
+                            {
+                                warn!("[WARN] ffmpeg-pc: {trimmed}");
+                                stats_arc.write().last_status = trimmed.chars().take(120).collect();
+                            }
                         }
                     }
                 })

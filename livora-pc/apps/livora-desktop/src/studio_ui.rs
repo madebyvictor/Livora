@@ -1,10 +1,11 @@
-//! Fully customizable, draggable, resizable OLED Obsidian PC Studio dashboard.
+//! Fully customizable, no-limit OLED Obsidian PC Studio dashboard (Phase 3).
 //!
-//! - Visible 8px horizontal & vertical drag splitters (smoothly slide Preview vs Dock from 12%..80%!).
-//! - Switch dock position anytime: Bottom | Left | Right.
-//! - Reorder panels (`<` / `>`) inside the dock, Hide/Show any panel, or `Pop` out into
-//!   independent draggable, resizable, collapsible floating windows (including Preview!).
-//! - Preview zoom selector (`Fit`, `75%`, `50%`) + live UI scale (`0.85x`, `1.0x`, `1.15x`).
+//! - Unlocked video quality: 720p / 1080p / 1440p / 4K / Custom, 30..240 fps,
+//!   1.5..150 Mbps, CBR / VBR / CQP, P1..P7, Ultra-Low / Balanced / Max Quality,
+//!   H.264 / HEVC / AV1 (real probed GPU encoders), Lanczos/Bicubic/Bilinear, BT.709/BT.601,
+//!   Limited/Full range, MKV/MP4/MOV, 128..320 kbps AAC, Windows process priority.
+//! - Rich draggable/resizable dialog suite: Settings (7 tabs), Quality Presets,
+//!   Console Log (redacted), Scene Manager, Stats & Hardware, About.
 //! - Zero emojis, zero pulsing dots, zero mock/fake numbers.
 
 use eframe::egui;
@@ -12,11 +13,13 @@ use livora_audio::{PcAudioCapture, PcAudioControls};
 use livora_capture::{
     capture_region_thumbnail, capture_window_thumbnail, default_pc_recordings_dir,
     enumerate_monitors, enumerate_windows, probe_encoders, sample_system_metrics,
-    CaptureSourceKind, DockPosition, EncoderProbeResult, MonitorInfo, OutputResolution, PanelId,
-    PcStreamEngine, PlatformId, PreviewFrame, StreamJobSpec, StudioConfig, SystemMetrics,
-    WindowInfo,
+    CaptureSourceKind, ColorMatrix, ColorRange, DockPosition, EncoderPreset, EncoderProbeResult,
+    LatencyTune, MonitorInfo, OutputResolution, PanelId, PcStreamEngine, PlatformId, PreviewFrame,
+    ProcessPriority, RateControl, RecordFormat, ScaleFilter, StreamJobSpec, StudioConfig,
+    StudioScene, SystemMetrics, WindowInfo,
 };
 use parking_lot::Mutex;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -76,8 +79,10 @@ fn subtle_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     StreamKeys,
-    Output,
+    Video,
+    Encoder,
     Audio,
+    Recording,
     Layout,
     Hotkeys,
 }
@@ -87,6 +92,7 @@ struct PreviewTarget {
     source_kind: CaptureSourceKind,
     monitor: Option<MonitorInfo>,
     hwnd: isize,
+    preview_fps: u32,
 }
 
 pub struct PcStudioState {
@@ -103,11 +109,19 @@ pub struct PcStudioState {
     pub draft_url: String,
     pub draft_key: String,
     pub show_key_text: bool,
+    pub new_scene_name: String,
+    pub new_scene_kind: CaptureSourceKind,
     pub status_message: String,
     pub game_mode: bool,
+    // Dialog visibility flags
     pub show_settings: bool,
     pub settings_tab: SettingsTab,
     pub show_stats: bool,
+    pub show_presets: bool,
+    pub show_console: bool,
+    pub show_scenes_mgr: bool,
+    pub show_about: bool,
+    // Background lightweight preview thread
     preview_target: Arc<Mutex<PreviewTarget>>,
     preview_frame: Arc<Mutex<Option<PreviewFrame>>>,
     preview_stop: Arc<AtomicBool>,
@@ -151,6 +165,7 @@ impl PcStudioState {
             source_kind: config.source_kind,
             monitor: init_mon,
             hwnd: 0,
+            preview_fps: config.preview_fps.clamp(5, 60),
         }));
         let preview_frame: Arc<Mutex<Option<PreviewFrame>>> = Arc::new(Mutex::new(None));
         let preview_stop = Arc::new(AtomicBool::new(false));
@@ -162,14 +177,15 @@ impl PcStudioState {
             .name("livora-pc-preview".to_string())
             .spawn(move || {
                 while !ps.load(Ordering::Relaxed) {
-                    let (active, kind, mon, hwnd) = {
+                    let (active, kind, mon, hwnd, pfps) = {
                         let t = pt.lock();
-                        (t.active, t.source_kind, t.monitor.clone(), t.hwnd)
+                        (t.active, t.source_kind, t.monitor.clone(), t.hwnd, t.preview_fps)
                     };
                     if !active {
                         std::thread::sleep(Duration::from_millis(200));
                         continue;
                     }
+                    let start = Instant::now();
                     let frame = match kind {
                         CaptureSourceKind::Display => mon.and_then(|m| {
                             capture_region_thumbnail(m.x, m.y, m.width as i32, m.height as i32, 640)
@@ -179,7 +195,11 @@ impl PcStudioState {
                     if let Some(f) = frame {
                         *pf.lock() = Some(f);
                     }
-                    std::thread::sleep(Duration::from_millis(90));
+                    let target_ms = (1000 / pfps.clamp(5, 60)) as u64;
+                    let elapsed = start.elapsed().as_millis() as u64;
+                    if target_ms > elapsed {
+                        std::thread::sleep(Duration::from_millis(target_ms - elapsed));
+                    }
                 }
             })
             .ok();
@@ -204,11 +224,17 @@ impl PcStudioState {
             draft_url,
             draft_key: String::new(),
             show_key_text: false,
+            new_scene_name: String::new(),
+            new_scene_kind: CaptureSourceKind::Display,
             status_message,
             game_mode: false,
             show_settings: false,
             settings_tab: SettingsTab::StreamKeys,
             show_stats: false,
+            show_presets: false,
+            show_console: false,
+            show_scenes_mgr: false,
+            show_about: false,
             preview_target,
             preview_frame,
             preview_stop,
@@ -247,6 +273,15 @@ impl PcStudioState {
         }
     }
 
+    pub fn active_recordings_dir(&self) -> PathBuf {
+        let custom = self.config.recordings_dir.trim();
+        if !custom.is_empty() {
+            PathBuf::from(custom)
+        } else {
+            default_pc_recordings_dir()
+        }
+    }
+
     pub fn refresh_sources(&mut self) {
         self.monitors = enumerate_monitors();
         self.windows = enumerate_windows();
@@ -270,6 +305,7 @@ impl PcStudioState {
         t.source_kind = self.config.source_kind;
         t.monitor = mon;
         t.hwnd = hwnd;
+        t.preview_fps = self.config.preview_fps.clamp(5, 60);
     }
 
     pub fn toggle_game_mode(&mut self) {
@@ -364,7 +400,10 @@ impl PcStudioState {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            Some(default_pc_recordings_dir().join(format!("livora_pc_{secs}.mp4")))
+            Some(self.active_recordings_dir().join(format!(
+                "livora_pc_{secs}.{}",
+                self.config.record_format.ext()
+            )))
         } else {
             None
         };
@@ -391,12 +430,24 @@ impl PcStudioState {
             monitor: mon,
             window_title: self.config.selected_window_title.clone(),
             use_dxgi,
+            capture_cursor: self.config.capture_cursor,
             encoder_id: self.effective_encoder_id(),
             output_width: self.config.output_width,
             output_height: self.config.output_height,
             fps: self.config.fps,
             bitrate_kbps: self.config.bitrate_kbps,
             keyframe_secs: self.config.keyframe_secs,
+            rate_control: self.config.rate_control,
+            cqp_qp: self.config.cqp_qp,
+            latency_tune: self.config.latency_tune,
+            encoder_preset: self.config.encoder_preset,
+            b_frames: self.config.b_frames,
+            scale_filter: self.config.scale_filter,
+            color_matrix: self.config.color_matrix,
+            color_range: self.config.color_range,
+            record_format: self.config.record_format,
+            audio_bitrate_kbps: self.config.audio_bitrate_kbps,
+            process_priority: self.config.process_priority,
             audio_tcp_endpoint: None,
             stream_endpoints: endpoints,
             record_path,
@@ -444,7 +495,7 @@ impl PcStudioState {
             }
         }
 
-        // Always keep Action Strip pinned cleanly at the bottom (never overlapped, always easy to reach)
+        // Clean Action Bar pinned at bottom
         egui::TopBottomPanel::bottom("livora_action_strip")
             .exact_height(40.0)
             .frame(
@@ -461,26 +512,19 @@ impl PcStudioState {
                             egui::Button::new(egui::RichText::new(main_label).color(OBSIDIAN).strong().size(12.0))
                                 .fill(MARBLE)
                                 .rounding(4.0)
-                                .min_size(egui::vec2(92.0, 26.0)),
+                                .min_size(egui::vec2(88.0, 26.0)),
                         )
                         .clicked()
                     {
-                        if stats.is_running {
-                            self.stop_stream();
-                        } else {
-                            self.start_stream_or_record(false);
-                        }
+                        if stats.is_running { self.stop_stream(); } else { self.start_stream_or_record(false); }
                     }
                     if !stats.is_running && pill_button(ui, "Record", false).clicked() {
                         self.start_stream_or_record(true);
                     }
-                    if pill_button(
-                        ui,
-                        if self.config.preview_enabled { "Hide Preview" } else { "Show Preview" },
-                        false,
-                    )
-                    .clicked()
-                    {
+                    if pill_button(ui, "Presets", self.show_presets).clicked() {
+                        self.show_presets = !self.show_presets;
+                    }
+                    if pill_button(ui, if self.config.preview_enabled { "Hide Preview" } else { "Show Preview" }, false).clicked() {
                         self.toggle_preview();
                     }
                     if self.config.preview_enabled && !self.game_mode {
@@ -491,13 +535,7 @@ impl PcStudioState {
                                 self.config.save();
                             }
                         }
-                        if pill_button(
-                            ui,
-                            if self.config.float_preview { "Dock Preview" } else { "Pop Preview" },
-                            self.config.float_preview,
-                        )
-                        .clicked()
-                        {
+                        if pill_button(ui, if self.config.float_preview { "Dock Preview" } else { "Pop Preview" }, self.config.float_preview).clicked() {
                             self.config.float_preview = !self.config.float_preview;
                             self.config.save();
                         }
@@ -508,7 +546,7 @@ impl PcStudioState {
                             let mm = stats.uptime_secs / 60;
                             let ss = stats.uptime_secs % 60;
                             format!(
-                                "{}  ·  {:02}:{:02}  ·  {:.1} fps  ·  {:.0} kbps  ·  drop {}",
+                                "{} · {:02}:{:02} · {:.1} fps · {:.0}k · drop {}",
                                 stats.last_status, mm, ss, stats.fps, stats.bitrate_kbps, stats.dropped_frames
                             )
                         } else {
@@ -519,14 +557,8 @@ impl PcStudioState {
                 });
             });
 
-        // Main Workspace Area: custom visible draggable splitters between Preview & Dock!
-        let docked_ids: Vec<PanelId> = self
-            .config
-            .panel_order
-            .iter()
-            .copied()
-            .filter(|&id| self.is_panel_docked(id))
-            .collect();
+        // Main Workspace Area with big visible draggable splitters
+        let docked_ids: Vec<PanelId> = self.config.panel_order.iter().copied().filter(|&id| self.is_panel_docked(id)).collect();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(OBSIDIAN).inner_margin(egui::Margin::same(8.0)))
@@ -542,9 +574,7 @@ impl PcStudioState {
                             ui.add_space(6.0);
                             ui.label(egui::RichText::new("Preview and panels paused to keep GPU, VRAM, and RAM free for your game.").color(STONE));
                             ui.add_space(12.0);
-                            if pill_button(ui, "Exit Game Mode (F9)", true).clicked() {
-                                self.toggle_game_mode();
-                            }
+                            if pill_button(ui, "Exit Game Mode (F9)", true).clicked() { self.toggle_game_mode(); }
                         });
                     });
                     return;
@@ -553,21 +583,17 @@ impl PcStudioState {
                 let full = ui.available_rect_before_wrap();
                 let show_docked_preview = !self.config.float_preview && self.config.preview_enabled;
 
-                // Case 1: Only dock (Preview is hidden or floated) -- Dock gets 100% of breathing room!
                 if !show_docked_preview && !docked_ids.is_empty() {
                     let mut dock_ui = ui.new_child(egui::UiBuilder::new().max_rect(full));
                     self.render_dock_area(&mut dock_ui, &docked_ids, self.config.dock_position != DockPosition::Bottom);
                     return;
                 }
-
-                // Case 2: Only Preview (all panels hidden or floated)
                 if docked_ids.is_empty() {
                     let mut prev_ui = ui.new_child(egui::UiBuilder::new().max_rect(full));
-                    self.render_preview_surface(&mut prev_ui, true);
+                    self.render_preview_surface(&mut prev_ui);
                     return;
                 }
 
-                // Case 3: Both Preview & Dock with BIG VISIBLE 10px draggable splitter (slide 15%..85%!)
                 let grip = 10.0_f32;
                 match self.config.dock_position {
                     DockPosition::Bottom => {
@@ -583,24 +609,15 @@ impl PcStudioState {
 
                         let resp = ui.interact(splitter_rect, ui.id().with("main_h_split"), egui::Sense::drag());
                         let hot = resp.hovered() || resp.dragged();
-                        if hot {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                        }
-                        if resp.dragged() {
-                            self.config.dock_height = (dock_h - resp.drag_delta().y).clamp(min_dock, max_dock);
-                        }
-                        if resp.drag_stopped() {
-                            self.config.save();
-                        }
+                        if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical); }
+                        if resp.dragged() { self.config.dock_height = (dock_h - resp.drag_delta().y).clamp(min_dock, max_dock); }
+                        if resp.drag_stopped() { self.config.save(); }
 
-                        // Visible horizontal divider + centered drag grip pill
-                        let line_col = if hot { MARBLE } else { HAIRLINE };
-                        ui.painter().line_segment([egui::pos2(full.left(), split_y), egui::pos2(full.right(), split_y)], egui::Stroke::new(1.0, line_col));
-                        let pill = egui::Rect::from_center_size(egui::pos2(full.center().x, split_y), egui::vec2(48.0, 3.0));
-                        ui.painter().rect_filled(pill, 2.0, if hot { MARBLE } else { STRONG_LINE });
+                        ui.painter().line_segment([egui::pos2(full.left(), split_y), egui::pos2(full.right(), split_y)], egui::Stroke::new(1.0, if hot { MARBLE } else { HAIRLINE }));
+                        ui.painter().rect_filled(egui::Rect::from_center_size(egui::pos2(full.center().x, split_y), egui::vec2(48.0, 3.0)), 2.0, if hot { MARBLE } else { STRONG_LINE });
 
                         let mut p_ui = ui.new_child(egui::UiBuilder::new().max_rect(preview_rect));
-                        self.render_preview_surface(&mut p_ui, false);
+                        self.render_preview_surface(&mut p_ui);
                         let mut d_ui = ui.new_child(egui::UiBuilder::new().max_rect(dock_rect));
                         self.render_dock_area(&mut d_ui, &docked_ids, false);
                     }
@@ -627,50 +644,36 @@ impl PcStudioState {
 
                         let resp = ui.interact(splitter_rect, ui.id().with("main_v_split"), egui::Sense::drag());
                         let hot = resp.hovered() || resp.dragged();
-                        if hot {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                        }
+                        if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
                         if resp.dragged() {
                             let delta = if is_left { resp.drag_delta().x } else { -resp.drag_delta().x };
                             self.config.dock_height = (dock_w + delta).clamp(min_dock, max_dock);
                         }
-                        if resp.drag_stopped() {
-                            self.config.save();
-                        }
+                        if resp.drag_stopped() { self.config.save(); }
 
-                        let line_col = if hot { MARBLE } else { HAIRLINE };
-                        ui.painter().line_segment([egui::pos2(split_x, full.top()), egui::pos2(split_x, full.bottom())], egui::Stroke::new(1.0, line_col));
-                        let pill = egui::Rect::from_center_size(egui::pos2(split_x, full.center().y), egui::vec2(3.0, 48.0));
-                        ui.painter().rect_filled(pill, 2.0, if hot { MARBLE } else { STRONG_LINE });
+                        ui.painter().line_segment([egui::pos2(split_x, full.top()), egui::pos2(split_x, full.bottom())], egui::Stroke::new(1.0, if hot { MARBLE } else { HAIRLINE }));
+                        ui.painter().rect_filled(egui::Rect::from_center_size(egui::pos2(split_x, full.center().y), egui::vec2(3.0, 48.0)), 2.0, if hot { MARBLE } else { STRONG_LINE });
 
                         let mut d_ui = ui.new_child(egui::UiBuilder::new().max_rect(dock_rect));
                         self.render_dock_area(&mut d_ui, &docked_ids, true);
                         let mut p_ui = ui.new_child(egui::UiBuilder::new().max_rect(preview_rect));
-                        self.render_preview_surface(&mut p_ui, false);
+                        self.render_preview_surface(&mut p_ui);
                     }
                 }
             });
 
-        // Floating Pop-Out Windows (draggable, resizable from any edge, collapsible!)
+        // Floating Panels
         if !self.game_mode {
             if self.config.float_preview && self.config.preview_enabled {
                 let mut open = self.config.float_preview;
                 let mut redock = false;
-                egui::Window::new("Preview")
-                    .open(&mut open)
-                    .resizable(true)
-                    .collapsible(true)
-                    .default_size([480.0, 290.0])
-                    .frame(floating_window_frame())
-                    .show(ctx, |ui| {
-                        if subtle_btn(ui, "Dock Preview").clicked() {
-                            redock = true;
-                        }
-                        ui.separator();
-                        let r = ui.available_rect_before_wrap();
-                        let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(r));
-                        self.render_preview_surface(&mut pui, false);
-                    });
+                egui::Window::new("Preview").open(&mut open).resizable(true).collapsible(true).default_size([480.0, 290.0]).frame(floating_window_frame()).show(ctx, |ui| {
+                    if subtle_btn(ui, "Dock Preview").clicked() { redock = true; }
+                    ui.separator();
+                    let r = ui.available_rect_before_wrap();
+                    let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                    self.render_preview_surface(&mut pui);
+                });
                 self.config.float_preview = open && !redock;
                 if redock { self.config.save(); }
             }
@@ -689,45 +692,36 @@ impl PcStudioState {
                 };
                 let mut open = true;
                 let mut redock = false;
-                egui::Window::new(title)
-                    .open(&mut open)
-                    .resizable(true)
-                    .collapsible(true)
-                    .default_size(def_size)
-                    .frame(floating_window_frame())
-                    .show(ctx, |ui| {
-                        if subtle_btn(ui, "Dock back").clicked() {
-                            redock = true;
-                        }
-                        ui.separator();
-                        match id {
-                            PanelId::Sources => self.render_sources_body(ui),
-                            PanelId::Audio => self.render_audio_body(ui),
-                            PanelId::Stream => self.render_stream_summary_body(ui),
-                        }
-                    });
+                egui::Window::new(title).open(&mut open).resizable(true).collapsible(true).default_size(def_size).frame(floating_window_frame()).show(ctx, |ui| {
+                    if subtle_btn(ui, "Dock back").clicked() { redock = true; }
+                    ui.separator();
+                    match id {
+                        PanelId::Sources => self.render_sources_body(ui),
+                        PanelId::Audio => self.render_audio_body(ui),
+                        PanelId::Stream => self.render_stream_summary_body(ui),
+                    }
+                });
                 if !open { self.set_panel_visible(id, false); }
                 if redock { self.set_panel_float(id, false); }
             }
         }
 
-        if self.show_settings {
-            self.render_settings_dialog(ctx);
-        }
-        if self.show_stats {
-            self.render_stats_dialog(ctx, &stats);
-        }
+        // Full Dialog Suite
+        if self.show_settings { self.render_settings_dialog(ctx); }
+        if self.show_stats { self.render_stats_dialog(ctx, &stats); }
+        if self.show_presets { self.render_presets_dialog(ctx); }
+        if self.show_console { self.render_console_dialog(ctx); }
+        if self.show_scenes_mgr { self.render_scene_manager_dialog(ctx); }
+        if self.show_about { self.render_about_dialog(ctx); }
     }
 
-    fn render_preview_surface(&mut self, ui: &mut egui::Ui, _solo: bool) {
+    fn render_preview_surface(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
         ui.painter().rect_filled(rect, 6.0, OBSIDIAN);
         ui.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.0_f32, HAIRLINE));
 
         if !self.config.preview_enabled {
-            ui.centered_and_justified(|ui| {
-                ui.label(egui::RichText::new("Preview paused").color(STONE));
-            });
+            ui.centered_and_justified(|ui| { ui.label(egui::RichText::new("Preview paused").color(STONE)); });
             return;
         }
         if let Some(ref tex) = self.preview_tex {
@@ -751,9 +745,7 @@ impl PcStudioState {
                 egui::Color32::WHITE,
             );
         } else {
-            ui.centered_and_justified(|ui| {
-                ui.label(egui::RichText::new("Select a Display or Game Window").color(STONE));
-            });
+            ui.centered_and_justified(|ui| { ui.label(egui::RichText::new("Select a Display or Game Window").color(STONE)); });
         }
     }
 
@@ -764,7 +756,6 @@ impl PcStudioState {
         let inner = full.shrink(8.0);
 
         if vertical_stack {
-            // Left / Right stacked sidebar layout
             let count = docked_ids.len().max(1) as f32;
             let gap = 10.0;
             let cell_h = (inner.height() - gap * (count - 1.0)) / count;
@@ -780,7 +771,6 @@ impl PcStudioState {
             return;
         }
 
-        // Bottom horizontal columns with draggable vertical splitters!
         let total_w = inner.width().max(260.0);
         let grip = 10.0_f32;
         let rects: Vec<(usize, PanelId, egui::Rect)> = if docked_ids.len() == 3 {
@@ -793,9 +783,7 @@ impl PcStudioState {
                 let sr = egui::Rect::from_min_max(egui::pos2(x_pos - grip * 0.5, inner.top()), egui::pos2(x_pos + grip * 0.5, inner.bottom()));
                 let r = ui.interact(sr, ui.id().with(id_s), egui::Sense::drag());
                 let hot = r.hovered() || r.dragged();
-                if hot {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                }
+                if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
                 if r.dragged() {
                     if is_first {
                         self.config.dock_split_a = (sa + r.drag_delta().x / total_w).clamp(0.18, sb - 0.18);
@@ -803,12 +791,9 @@ impl PcStudioState {
                         self.config.dock_split_b = (sb + r.drag_delta().x / total_w).clamp(sa + 0.18, 0.82);
                     }
                 }
-                if r.drag_stopped() {
-                    self.config.save();
-                }
+                if r.drag_stopped() { self.config.save(); }
                 ui.painter().line_segment([egui::pos2(x_pos, inner.top()), egui::pos2(x_pos, inner.bottom())], egui::Stroke::new(1.0, if hot { MARBLE } else { HAIRLINE }));
-                let pill = egui::Rect::from_center_size(egui::pos2(x_pos, inner.center().y), egui::vec2(2.5, 30.0));
-                ui.painter().rect_filled(pill, 1.5, if hot { MARBLE } else { STRONG_LINE });
+                ui.painter().rect_filled(egui::Rect::from_center_size(egui::pos2(x_pos, inner.center().y), egui::vec2(2.5, 30.0)), 1.5, if hot { MARBLE } else { STRONG_LINE });
             }
 
             vec![
@@ -819,14 +804,10 @@ impl PcStudioState {
         } else {
             let n = docked_ids.len() as f32;
             let col_w = (total_w - (n - 1.0) * 16.0) / n;
-            docked_ids
-                .iter()
-                .enumerate()
-                .map(|(i, &id)| {
-                    let lx = inner.left() + i as f32 * (col_w + 16.0);
-                    (i, id, egui::Rect::from_min_max(egui::pos2(lx, inner.top()), egui::pos2(lx + col_w, inner.bottom())))
-                })
-                .collect()
+            docked_ids.iter().enumerate().map(|(i, &id)| {
+                let lx = inner.left() + i as f32 * (col_w + 16.0);
+                (i, id, egui::Rect::from_min_max(egui::pos2(lx, inner.top()), egui::pos2(lx + col_w, inner.bottom())))
+            }).collect()
         };
 
         for (idx, id, rect) in rects {
@@ -845,18 +826,14 @@ impl PcStudioState {
         child.horizontal(|ui| {
             ui.label(egui::RichText::new(title).small().strong().color(STONE));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if subtle_btn(ui, "×").on_hover_text("Hide panel").clicked() { hide = true; }
-                if subtle_btn(ui, "Pop").on_hover_text("Pop out as floating window").clicked() { pop = true; }
+                if subtle_btn(ui, "×").on_hover_text("Hide").clicked() { hide = true; }
+                if subtle_btn(ui, "Pop").on_hover_text("Pop out window").clicked() { pop = true; }
                 if idx + 1 < total && subtle_btn(ui, ">").on_hover_text("Move right").clicked() { move_dir = 1; }
                 if idx > 0 && subtle_btn(ui, "<").on_hover_text("Move left").clicked() { move_dir = -1; }
             });
         });
         child.add_space(4.0);
-        let salt = match id {
-            PanelId::Sources => "ps_s",
-            PanelId::Audio => "pa_s",
-            PanelId::Stream => "po_s",
-        };
+        let salt = match id { PanelId::Sources => "ps_s", PanelId::Audio => "pa_s", PanelId::Stream => "po_s" };
         egui::ScrollArea::vertical().id_salt(salt).show(&mut child, |ui| match id {
             PanelId::Sources => self.render_sources_body(ui),
             PanelId::Audio => self.render_audio_body(ui),
@@ -878,9 +855,8 @@ impl PcStudioState {
                 self.refresh_sources();
                 self.config.save();
             }
-            if subtle_btn(ui, "Refresh").clicked() {
-                self.refresh_sources();
-            }
+            if subtle_btn(ui, "Refresh").clicked() { self.refresh_sources(); }
+            if subtle_btn(ui, "Manage").clicked() { self.show_scenes_mgr = true; }
         });
         ui.add_space(5.0);
         match self.config.source_kind {
@@ -895,12 +871,8 @@ impl PcStudioState {
                     }
                 });
                 ui.add_space(4.0);
-                if self.probe.has_ddagrab {
-                    if ui.checkbox(&mut self.config.prefer_dxgi, "DXGI GPU capture").changed() {
-                        self.config.save();
-                    }
-                } else {
-                    ui.label(egui::RichText::new("GDI capture (ddagrab N/A)").small().color(STONE));
+                if self.probe.has_ddagrab && ui.checkbox(&mut self.config.prefer_dxgi, "DXGI GPU capture").changed() {
+                    self.config.save();
                 }
             }
             CaptureSourceKind::Window => {
@@ -944,7 +916,7 @@ impl PcStudioState {
             self.config.save();
         }
         ui.add(egui::ProgressBar::new(self.audio_controls.desktop_peak()).desired_height(3.0).fill(MARBLE));
-        ui.add_space(5.0);
+        ui.add_space(4.0);
 
         ui.horizontal(|ui| {
             if ui.checkbox(&mut self.config.mic_audio_enabled, "Mic").changed() { restart = true; self.config.save(); }
@@ -959,7 +931,7 @@ impl PcStudioState {
             self.config.save();
         }
         ui.add(egui::ProgressBar::new(self.audio_controls.mic_peak()).desired_height(3.0).fill(egui::Color32::from_rgb(190, 186, 178)));
-        ui.add_space(5.0);
+        ui.add_space(4.0);
 
         let gate_txt = if self.audio_controls.is_gate_open() { "open" } else { "closed" };
         if ui.add(egui::Slider::new(&mut self.config.mic_noise_gate_db, -80.0..=-10.0).text(format!("Gate ({gate_txt})"))).changed() {
@@ -980,7 +952,23 @@ impl PcStudioState {
         let dest_text = if active_names.is_empty() { "No destination enabled".to_string() } else { active_names.join(" + ") };
         ui.label(egui::RichText::new(dest_text).color(MARBLE).size(12.5).strong());
         let res_str = if self.config.output_width == 0 { "Native".to_string() } else { format!("{}x{}", self.config.output_width, self.config.output_height) };
-        ui.label(egui::RichText::new(format!("{} · {} @ {}f · {}k", self.effective_encoder_id(), res_str, self.config.fps, self.config.bitrate_kbps)).small().color(STONE));
+        let rc_txt = if self.config.rate_control == RateControl::Cqp {
+            format!("QP {}", self.config.cqp_qp)
+        } else {
+            format!("{} {}k", self.config.rate_control.label(), self.config.bitrate_kbps)
+        };
+        ui.label(
+            egui::RichText::new(format!(
+                "{} · {} @ {}f · {} · {}",
+                self.effective_encoder_id(),
+                res_str,
+                self.config.fps,
+                rc_txt,
+                self.config.encoder_preset.label()
+            ))
+            .small()
+            .color(STONE),
+        );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             for p in PlatformId::ALL {
@@ -996,16 +984,15 @@ impl PcStudioState {
         });
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if pill_button(ui, "Configure Keys & Output", false).clicked() {
-                self.open_settings(SettingsTab::StreamKeys);
-            }
-            if ui.checkbox(&mut self.config.record_mp4, "Record MP4").changed() {
+            if pill_button(ui, "Configure Keys", false).clicked() { self.open_settings(SettingsTab::StreamKeys); }
+            if pill_button(ui, "Encoder", false).clicked() { self.open_settings(SettingsTab::Encoder); }
+            if ui.checkbox(&mut self.config.record_mp4, format!("Record {}", self.config.record_format.ext().to_uppercase())).changed() {
                 self.config.save();
             }
         });
     }
 
-    fn render_full_output_settings(&mut self, ui: &mut egui::Ui) {
+    fn render_full_stream_keys(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             for p in PlatformId::ALL {
                 let saved = self.config.destinations.get(&p).is_some_and(|d| d.has_key());
@@ -1028,6 +1015,11 @@ impl PcStudioState {
                 if dest.has_key() { ui.label(egui::RichText::new("DPAPI encrypted").small().color(MARBLE)); }
             });
             ui.add(egui::TextEdit::singleline(&mut self.draft_url).hint_text("rtmps://...").desired_width((ui.available_width() - 8.0).max(200.0)));
+            if let Some(backup) = self.selected_platform.backup_url() {
+                if subtle_btn(ui, "Use Backup / Alternate Server").clicked() {
+                    self.draft_url = backup.to_string();
+                }
+            }
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.draft_key).password(!self.show_key_text).hint_text("Paste stream key").desired_width((ui.available_width() - 150.0).max(120.0)));
                 if pill_button(ui, if self.show_key_text { "Hide" } else { "Show" }, false).clicked() { self.show_key_text = !self.show_key_text; }
@@ -1057,14 +1049,16 @@ impl PcStudioState {
             .open(&mut open)
             .resizable(true)
             .collapsible(false)
-            .default_size([520.0, 360.0])
+            .default_size([560.0, 420.0])
             .frame(floating_window_frame())
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (tab, label) in [
                         (SettingsTab::StreamKeys, "Stream Keys"),
-                        (SettingsTab::Output, "Output"),
+                        (SettingsTab::Video, "Video"),
+                        (SettingsTab::Encoder, "Encoder"),
                         (SettingsTab::Audio, "Audio"),
+                        (SettingsTab::Recording, "Recording"),
                         (SettingsTab::Layout, "Layout"),
                         (SettingsTab::Hotkeys, "Hotkeys"),
                     ] {
@@ -1078,27 +1072,11 @@ impl PcStudioState {
                 ui.add_space(8.0);
 
                 egui::ScrollArea::vertical().show(ui, |ui| match self.settings_tab {
-                    SettingsTab::StreamKeys => self.render_full_output_settings(ui),
-                    SettingsTab::Output => {
-                        ui.horizontal(|ui| {
-                            ui.label("Encoder:");
-                            let cur_enc = if self.config.encoder_id == "auto" { format!("Auto ({})", self.probe.recommended_id) } else { self.config.encoder_id.clone() };
-                            egui::ComboBox::from_id_salt("set_enc").selected_text(cur_enc).show_ui(ui, |ui| {
-                                if ui.selectable_label(self.config.encoder_id == "auto", format!("Auto ({})", self.probe.recommended_id)).clicked() {
-                                    self.config.encoder_id = "auto".into();
-                                    self.config.save();
-                                }
-                                for e in &self.probe.encoders {
-                                    if ui.selectable_label(self.config.encoder_id == e.id, &e.label).clicked() {
-                                        self.config.encoder_id = e.id.clone();
-                                        self.config.save();
-                                    }
-                                }
-                            });
-                        });
+                    SettingsTab::StreamKeys => self.render_full_stream_keys(ui),
+                    SettingsTab::Video => {
+                        ui.label(egui::RichText::new("RESOLUTION & FRAME RATE (UNLOCKED)").small().color(STONE));
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Resolution:");
+                        ui.horizontal_wrapped(|ui| {
                             let res_label = if self.config.output_width == 0 { "Native".into() } else { format!("{}x{}", self.config.output_width, self.config.output_height) };
                             egui::ComboBox::from_id_salt("set_res").selected_text(res_label).show_ui(ui, |ui| {
                                 for r in OutputResolution::presets() {
@@ -1109,13 +1087,136 @@ impl PcStudioState {
                                     }
                                 }
                             });
+                            if ui.add(egui::DragValue::new(&mut self.config.output_width).range(0..=7680).prefix("W: ")).changed() { self.config.save(); }
+                            if ui.add(egui::DragValue::new(&mut self.config.output_height).range(0..=4320).prefix("H: ")).changed() { self.config.save(); }
+                        });
+                        ui.add_space(8.0);
+                        ui.label("Frame Rate (FPS):");
+                        ui.horizontal_wrapped(|ui| {
+                            for fps in [30u32, 60, 90, 120, 144, 165, 240] {
+                                if pill_button(ui, &format!("{fps}"), self.config.fps == fps).clicked() {
+                                    self.config.fps = fps;
+                                    self.config.save();
+                                }
+                            }
+                            if ui.add(egui::DragValue::new(&mut self.config.fps).range(15..=240).suffix(" fps")).changed() {
+                                self.config.save();
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Scale Filter:");
+                            for f in ScaleFilter::ALL {
+                                if pill_button(ui, f.label(), self.config.scale_filter == f).clicked() {
+                                    self.config.scale_filter = f;
+                                    self.config.save();
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Color:");
+                            for c in [ColorMatrix::Bt709, ColorMatrix::Bt601] {
+                                if pill_button(ui, c.label(), self.config.color_matrix == c).clicked() {
+                                    self.config.color_matrix = c;
+                                    self.config.save();
+                                }
+                            }
+                            for r in [ColorRange::Limited, ColorRange::Full] {
+                                if pill_button(ui, r.label(), self.config.color_range == r).clicked() {
+                                    self.config.color_range = r;
+                                    self.config.save();
+                                }
+                            }
                         });
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.label("FPS:");
-                            for fps in [30u32, 60, 120] {
-                                if pill_button(ui, &format!("{fps}"), self.config.fps == fps).clicked() {
-                                    self.config.fps = fps;
+                            ui.label("Preview FPS:");
+                            for pf in [15u32, 30, 60] {
+                                if pill_button(ui, &format!("{pf}"), self.config.preview_fps == pf).clicked() {
+                                    self.config.preview_fps = pf;
+                                    self.config.save();
+                                }
+                            }
+                            ui.add_space(12.0);
+                            if ui.checkbox(&mut self.config.capture_cursor, "Capture mouse cursor").changed() {
+                                self.config.save();
+                            }
+                        });
+                    }
+                    SettingsTab::Encoder => {
+                        ui.label(egui::RichText::new("HARDWARE ENCODER (H.264 / HEVC / AV1)").small().color(STONE));
+                        ui.add_space(6.0);
+                        let cur_enc = if self.config.encoder_id == "auto" { format!("Auto ({})", self.probe.recommended_id) } else { self.config.encoder_id.clone() };
+                        egui::ComboBox::from_id_salt("set_enc_pro").selected_text(cur_enc).width(280.0).show_ui(ui, |ui| {
+                            if ui.selectable_label(self.config.encoder_id == "auto", format!("Auto ({})", self.probe.recommended_id)).clicked() {
+                                self.config.encoder_id = "auto".into();
+                                self.config.save();
+                            }
+                            for e in &self.probe.encoders {
+                                if ui.selectable_label(self.config.encoder_id == e.id, format!("{} [{}]", e.label, e.codec_family)).clicked() {
+                                    self.config.encoder_id = e.id.clone();
+                                    self.config.save();
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Latency Tune:");
+                            for t in LatencyTune::ALL {
+                                if pill_button(ui, t.label(), self.config.latency_tune == t).clicked() {
+                                    self.config.latency_tune = t;
+                                    if t == LatencyTune::UltraLow { self.config.b_frames = 0; }
+                                    self.config.save();
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Preset:");
+                            for p in EncoderPreset::ALL {
+                                if pill_button(ui, p.label(), self.config.encoder_preset == p).clicked() {
+                                    self.config.encoder_preset = p;
+                                    self.config.save();
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Rate Control:");
+                            for rc in RateControl::ALL {
+                                if pill_button(ui, rc.label(), self.config.rate_control == rc).clicked() {
+                                    self.config.rate_control = rc;
+                                    self.config.save();
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        if self.config.rate_control == RateControl::Cqp {
+                            if ui.add(egui::Slider::new(&mut self.config.cqp_qp, 12..=36).text("CQP QP (lower = sharper)")).changed() {
+                                self.config.save();
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Slider::new(&mut self.config.bitrate_kbps, 1500..=150_000).logarithmic(true).step_by(500.0).text("kbps")).changed() {
+                                    self.config.save();
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                for br in [6000u32, 9000, 15000, 25000, 50000, 80000, 120000] {
+                                    if pill_button(ui, &format!("{}M", br / 1000), self.config.bitrate_kbps == br).clicked() {
+                                        self.config.bitrate_kbps = br;
+                                        self.config.save();
+                                    }
+                                }
+                            });
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("B-Frames:");
+                            for bf in [0u32, 2, 4] {
+                                if pill_button(ui, &format!("{bf}"), self.config.b_frames == bf).clicked() {
+                                    self.config.b_frames = bf;
                                     self.config.save();
                                 }
                             }
@@ -1129,19 +1230,59 @@ impl PcStudioState {
                             }
                         });
                         ui.add_space(6.0);
-                        if ui.add(egui::Slider::new(&mut self.config.bitrate_kbps, 1500..=25_000).step_by(500.0).text("Bitrate (kbps)")).changed() {
-                            self.config.save();
-                        }
-                        if ui.checkbox(&mut self.config.record_mp4, "Record MP4 simultaneously (-f tee)").changed() {
-                            self.config.save();
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Encoder Priority:");
+                            for pr in ProcessPriority::ALL {
+                                if pill_button(ui, pr.label(), self.config.process_priority == pr).clicked() {
+                                    self.config.process_priority = pr;
+                                    self.config.save();
+                                }
+                            }
+                        });
                     }
                     SettingsTab::Audio => {
                         self.render_audio_body(ui);
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("AAC Bitrate:");
+                            for ab in [128u32, 192, 256, 320] {
+                                if pill_button(ui, &format!("{ab}k"), self.config.audio_bitrate_kbps == ab).clicked() {
+                                    self.config.audio_bitrate_kbps = ab;
+                                    self.config.save();
+                                }
+                            }
+                        });
                         if let Some(ref cap) = self.audio_capture {
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                             ui.label(egui::RichText::new(format!("Loopback: {}", cap.desktop_device_label)).small().color(STONE));
                             ui.label(egui::RichText::new(format!("Mic: {}", cap.mic_device_label)).small().color(STONE));
+                        }
+                    }
+                    SettingsTab::Recording => {
+                        ui.label("Container Format:");
+                        ui.horizontal_wrapped(|ui| {
+                            for fmt in RecordFormat::ALL {
+                                if pill_button(ui, fmt.label(), self.config.record_format == fmt).clicked() {
+                                    self.config.record_format = fmt;
+                                    self.config.save();
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.label("Output Folder (blank = Videos\\Livora):");
+                        if ui.add(egui::TextEdit::singleline(&mut self.config.recordings_dir).hint_text(default_pc_recordings_dir().to_string_lossy().as_ref()).desired_width((ui.available_width() - 8.0).max(200.0))).changed() {
+                            self.config.save();
+                        }
+                        ui.add_space(6.0);
+                        if ui.checkbox(&mut self.config.record_mp4, "Auto-record locally when going live (-f tee)").changed() {
+                            self.config.save();
+                        }
+                        ui.add_space(6.0);
+                        if pill_button(ui, "Open Recordings Folder", false).clicked() {
+                            let dir = self.active_recordings_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            #[cfg(windows)]
+                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
                         }
                     }
                     SettingsTab::Layout => {
@@ -1166,16 +1307,12 @@ impl PcStudioState {
                             }
                         });
                         ui.add_space(8.0);
-                        ui.label(format!("Livora RAM: {:.1} MB  ·  System: {}/{} MB  ·  CPU: {:.0}%", self.metrics.process_ram_mb, self.metrics.ram_used_mb, self.metrics.ram_total_mb, self.metrics.cpu_percent));
-                        ui.add_space(10.0);
-                        if pill_button(ui, "Reset Full Layout", false).clicked() {
-                            self.reset_layout();
-                        }
+                        if pill_button(ui, "Reset Full Layout", false).clicked() { self.reset_layout(); }
                     }
                     SettingsTab::Hotkeys => {
                         for (k, d) in [
                             ("F9", "Toggle Low-RAM Game Mode"),
-                            ("F8", "Start / Stop local MP4 recording"),
+                            ("F8", "Start / Stop local recording"),
                             ("F1", "Toggle User Guide"),
                             ("F11", "Toggle Fullscreen"),
                             ("Tab", "Phone Capture: toggle Menu"),
@@ -1194,26 +1331,206 @@ impl PcStudioState {
         self.show_settings = open;
     }
 
-    fn render_stats_dialog(&mut self, ctx: &egui::Context, stats: &livora_capture::PcStreamStats) {
-        let mut open = self.show_stats;
-        egui::Window::new("Stats")
+    fn render_presets_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_presets;
+        egui::Window::new("Quality Presets")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_size([440.0, 320.0])
+            .frame(floating_window_frame())
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("One-click tuning profiles for streaming or master recording.").small().color(STONE));
+                ui.add_space(8.0);
+                let presets: [(&str, &str, u32, u32, u32, u32, RateControl, u32, LatencyTune, EncoderPreset, u32, ScaleFilter, RecordFormat, u32); 6] = [
+                    ("Competitive Low-Latency", "1080p60 · CBR 8M · P3 · Ultra-Low · 0 B-frames", 1920, 1080, 60, 8000, RateControl::Cbr, 20, LatencyTune::UltraLow, EncoderPreset::Fast, 0, ScaleFilter::Bilinear, RecordFormat::Mkv, 192),
+                    ("1080p120 High-FPS", "1080p120 · VBR 18M · P4 · Ultra-Low · 0 B-frames", 1920, 1080, 120, 18000, RateControl::Vbr, 19, LatencyTune::UltraLow, EncoderPreset::Balanced, 0, ScaleFilter::Bicubic, RecordFormat::Mkv, 256),
+                    ("1440p60 Crisp Stream", "1440p60 · VBR 24M · P6 · Balanced · Lanczos", 2560, 1440, 60, 24000, RateControl::Vbr, 18, LatencyTune::Balanced, EncoderPreset::Quality, 2, ScaleFilter::Lanczos, RecordFormat::Mkv, 256),
+                    ("Max Quality Master (No Limit)", "Native · 60f · CQP 16 · P7 Max · MKV · 320k audio", 0, 0, 60, 80000, RateControl::Cqp, 16, LatencyTune::MaxQuality, EncoderPreset::MaxQuality, 2, ScaleFilter::Lanczos, RecordFormat::Mkv, 320),
+                    ("YouTube 1080p60 Standard", "1080p60 · CBR 9M · P6 · Balanced · 2s GOP", 1920, 1080, 60, 9000, RateControl::Cbr, 20, LatencyTune::Balanced, EncoderPreset::Quality, 2, ScaleFilter::Bicubic, RecordFormat::Mp4, 192),
+                    ("Kick / Twitch 1080p60", "1080p60 · CBR 7.5M · P6 · Balanced · 2s GOP", 1920, 1080, 60, 7500, RateControl::Cbr, 20, LatencyTune::Balanced, EncoderPreset::Quality, 2, ScaleFilter::Bicubic, RecordFormat::Mp4, 160),
+                ];
+                for (name, desc, w, h, fps, br, rc, qp, tune, preset, bf, sf, rf, ab) in presets {
+                    egui::Frame::none().fill(BASALT).stroke(egui::Stroke::new(1.0, HAIRLINE)).rounding(5.0).inner_margin(8.0).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(name).color(MARBLE).strong().size(12.0));
+                                ui.label(egui::RichText::new(desc).color(STONE).size(10.5));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if pill_button(ui, "Apply", false).clicked() {
+                                    self.config.output_width = w;
+                                    self.config.output_height = h;
+                                    self.config.fps = fps;
+                                    self.config.bitrate_kbps = br;
+                                    self.config.rate_control = rc;
+                                    self.config.cqp_qp = qp;
+                                    self.config.latency_tune = tune;
+                                    self.config.encoder_preset = preset;
+                                    self.config.b_frames = bf;
+                                    self.config.scale_filter = sf;
+                                    self.config.record_format = rf;
+                                    self.config.audio_bitrate_kbps = ab;
+                                    self.config.save();
+                                    self.status_message = format!("Applied preset: {name}");
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        self.show_presets = open;
+    }
+
+    fn render_console_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_console;
+        let lines = self.engine.recent_logs();
+        egui::Window::new("Console Log")
             .open(&mut open)
             .resizable(true)
             .collapsible(true)
-            .default_size([290.0, 195.0])
+            .default_size([620.0, 280.0])
+            .frame(floating_window_frame())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if pill_button(ui, "Copy All", false).clicked() {
+                        ui.ctx().copy_text(lines.join("\n"));
+                    }
+                    if pill_button(ui, "Clear", false).clicked() {
+                        self.engine.clear_logs();
+                    }
+                    ui.label(egui::RichText::new(format!("{} lines (keys redacted)", lines.len())).small().color(STONE));
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                    ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                    if lines.is_empty() {
+                        ui.label(egui::RichText::new("No encoder output yet. Click Go Live or Record to inspect logs.").color(STONE));
+                    } else {
+                        for line in &lines {
+                            ui.label(egui::RichText::new(line).size(11.0).color(MARBLE));
+                        }
+                    }
+                });
+            });
+        self.show_console = open;
+    }
+
+    fn render_scene_manager_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_scenes_mgr;
+        egui::Window::new("Scene Manager")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_size([380.0, 280.0])
+            .frame(floating_window_frame())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.new_scene_name).hint_text("New scene name").desired_width(150.0));
+                    if pill_button(ui, "Display", self.new_scene_kind == CaptureSourceKind::Display).clicked() {
+                        self.new_scene_kind = CaptureSourceKind::Display;
+                    }
+                    if pill_button(ui, "Window", self.new_scene_kind == CaptureSourceKind::Window).clicked() {
+                        self.new_scene_kind = CaptureSourceKind::Window;
+                    }
+                    if pill_button(ui, "Add", true).clicked() {
+                        let name = self.new_scene_name.trim().to_string();
+                        if !name.is_empty() && !self.config.scenes.iter().any(|s| s.name == name) {
+                            self.config.scenes.push(StudioScene {
+                                name,
+                                source_kind: self.new_scene_kind,
+                                show_desktop_audio: true,
+                                show_mic_audio: true,
+                                show_phone_source: false,
+                            });
+                            self.new_scene_name.clear();
+                            self.config.save();
+                        }
+                    }
+                });
+                ui.separator();
+                let mut remove_idx: Option<usize> = None;
+                let mut select_scene: Option<(String, CaptureSourceKind)> = None;
+                for (idx, sc) in self.config.scenes.iter().enumerate() {
+                    let active = self.config.active_scene == sc.name;
+                    ui.horizontal(|ui| {
+                        let kind = if sc.source_kind == CaptureSourceKind::Display { "Display" } else { "Window" };
+                        if pill_button(ui, &format!("{} ({kind})", sc.name), active).clicked() {
+                            select_scene = Some((sc.name.clone(), sc.source_kind));
+                        }
+                        if self.config.scenes.len() > 1 && subtle_btn(ui, "Remove").clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                }
+                if let Some((name, kind)) = select_scene {
+                    self.config.active_scene = name;
+                    self.config.source_kind = kind;
+                    self.config.save();
+                }
+                if let Some(i) = remove_idx {
+                    let removed = self.config.scenes.remove(i);
+                    if self.config.active_scene == removed.name {
+                        if let Some(first) = self.config.scenes.first() {
+                            self.config.active_scene = first.name.clone();
+                            self.config.source_kind = first.source_kind;
+                        }
+                    }
+                    self.config.save();
+                }
+            });
+        self.show_scenes_mgr = open;
+    }
+
+    fn render_stats_dialog(&mut self, ctx: &egui::Context, stats: &livora_capture::PcStreamStats) {
+        let mut open = self.show_stats;
+        egui::Window::new("Stats & Hardware")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(true)
+            .default_size([340.0, 260.0])
             .frame(floating_window_frame())
             .show(ctx, |ui| {
                 ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
                 ui.label(format!("STATE   : {}", stats.last_status));
-                ui.label(format!("ENC     : {}", self.effective_encoder_id()));
-                ui.label(format!("FPS     : {:.1}", stats.fps));
+                ui.label(format!("ENC     : {} ({})", self.effective_encoder_id(), self.config.encoder_preset.label()));
+                ui.label(format!("RC/TUNE : {} / {}", self.config.rate_control.label(), self.config.latency_tune.label()));
+                ui.label(format!("FPS     : {:.1} (target {})", stats.fps, self.config.fps));
                 ui.label(format!("BITRATE : {:.0} kbps", stats.bitrate_kbps));
                 ui.label(format!("DROPPED : {}", stats.dropped_frames));
                 ui.label(format!("RAM     : {:.1} MB", self.metrics.process_ram_mb));
+                ui.label(format!("SYS RAM : {}/{} MB", self.metrics.ram_used_mb, self.metrics.ram_total_mb));
                 ui.label(format!("CPU     : {:.0}%", self.metrics.cpu_percent));
                 ui.label(format!("GATE    : {}", if self.audio_controls.is_gate_open() { "OPEN" } else { "CLOSED" }));
+                ui.separator();
+                ui.label(format!("PROBED  : {} encoders", self.probe.encoders.len()));
+                for e in &self.probe.encoders {
+                    ui.label(format!("  {} [{}]", e.id, if e.is_hardware { "HW" } else { "SW" }));
+                }
             });
         self.show_stats = open;
+    }
+
+    fn render_about_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_about;
+        egui::Window::new("About Livora")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_size([400.0, 200.0])
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(floating_window_frame())
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("LIVORA 2.0").size(16.0).strong().color(MARBLE));
+                ui.label(egui::RichText::new("Free, ad-free, watermark-free PC Game Studio & USB Capture Card.").color(STONE));
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(format!("Config : {}", StudioConfig::config_path().display())).small().color(STONE));
+                ui.label(egui::RichText::new(format!("Videos : {}", self.active_recordings_dir().display())).small().color(STONE));
+                ui.label(egui::RichText::new(format!("FFmpeg : {}", if self.probe.ffmpeg_ready { "Detected" } else { "Missing" })).small().color(STONE));
+                ui.label(egui::RichText::new(format!("DXGI   : {}", if self.probe.has_ddagrab { "ddagrab ready" } else { "GDI fallback" })).small().color(STONE));
+            });
+        self.show_about = open;
     }
 }
 

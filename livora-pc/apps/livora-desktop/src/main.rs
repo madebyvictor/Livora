@@ -332,7 +332,7 @@ impl eframe::App for LivoraDesktopApp {
                     // Clean clickable menu buttons (isolated from drag handle!)
                     ui.menu_button(egui::RichText::new("File").color(STONE).size(11.5), |ui| {
                         if ui.button("Open Recordings").clicked() {
-                            let dir = livora_capture::default_pc_recordings_dir();
+                            let dir = self.studio.active_recordings_dir();
                             let _ = std::fs::create_dir_all(&dir);
                             #[cfg(windows)]
                             let _ = std::process::Command::new("explorer").arg(dir).spawn();
@@ -397,6 +397,25 @@ impl eframe::App for LivoraDesktopApp {
                             }
                             if ui.button("Reset Layout").clicked() {
                                 self.studio.reset_layout();
+                                ui.close_menu();
+                            }
+                        });
+                        ui.menu_button(egui::RichText::new("Tools").color(STONE).size(11.5), |ui| {
+                            if ui.checkbox(&mut self.studio.show_presets, "Quality Presets").clicked() {
+                                ui.close_menu();
+                            }
+                            if ui.checkbox(&mut self.studio.show_scenes_mgr, "Scene Manager").clicked() {
+                                ui.close_menu();
+                            }
+                            if ui.checkbox(&mut self.studio.show_console, "Console Log").clicked() {
+                                ui.close_menu();
+                            }
+                            if ui.checkbox(&mut self.studio.show_stats, "Stats & Hardware").clicked() {
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("About Livora").clicked() {
+                                self.studio.show_about = true;
                                 ui.close_menu();
                             }
                         });

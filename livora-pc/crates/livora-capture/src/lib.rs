@@ -1,8 +1,9 @@
 //! Livora PC Game Streaming Studio crate.
 //!
 //! Provides real Win32 display/window enumeration, hardware GPU encoder probing
-//! (NVENC / AMF / QSV / x264), Windows DPAPI encrypted destination storage,
-//! lightweight dashboard thumbnail preview, and single-encode FFmpeg streaming/recording.
+//! (H.264 / HEVC / AV1 via NVENC / AMF / QSV / x264), Windows DPAPI encrypted
+//! destination storage, lightweight dashboard thumbnail preview, and unlocked
+//! single-encode FFmpeg streaming/recording.
 
 pub mod config;
 pub mod encoder;
@@ -10,10 +11,14 @@ pub mod engine;
 pub mod win32_sys;
 
 pub use config::{
-    CaptureSourceKind, DockPosition, OutputResolution, PanelId, PlatformId, SavedDestination,
-    StudioConfig, StudioScene,
+    CaptureSourceKind, ColorMatrix, ColorRange, DockPosition, EncoderPreset, LatencyTune,
+    OutputResolution, PanelId, PlatformId, ProcessPriority, RateControl, RecordFormat,
+    SavedDestination, ScaleFilter, StudioConfig, StudioScene,
 };
-pub use encoder::{build_ffmpeg_args, default_pc_recordings_dir, escape_tee_path, probe_encoders, EncoderInfo, EncoderProbeResult, StreamJobSpec};
+pub use encoder::{
+    build_ffmpeg_args, default_pc_recordings_dir, escape_tee_path, probe_encoders,
+    redact_stream_secrets, EncoderInfo, EncoderProbeResult, StreamJobSpec,
+};
 pub use engine::{PcStreamEngine, PcStreamStats};
 pub use win32_sys::{
     capture_region_thumbnail, capture_window_thumbnail, enumerate_monitors, enumerate_windows,
@@ -24,9 +29,8 @@ pub use win32_sys::{
 mod tests {
     use super::*;
 
-    #[test]
-    fn builds_nvenc_single_rtmp_args() {
-        let spec = StreamJobSpec {
+    fn sample_spec() -> StreamJobSpec {
+        StreamJobSpec {
             source_kind: CaptureSourceKind::Display,
             monitor: Some(MonitorInfo {
                 index: 0,
@@ -39,46 +43,59 @@ mod tests {
             }),
             window_title: String::new(),
             use_dxgi: false,
+            capture_cursor: true,
             encoder_id: "h264_nvenc".into(),
             output_width: 1920,
             output_height: 1080,
-            fps: 60,
-            bitrate_kbps: 6000,
+            fps: 120,
+            bitrate_kbps: 18000,
             keyframe_secs: 2,
+            rate_control: RateControl::Cbr,
+            cqp_qp: 18,
+            latency_tune: LatencyTune::UltraLow,
+            encoder_preset: EncoderPreset::Balanced,
+            b_frames: 0,
+            scale_filter: ScaleFilter::Lanczos,
+            color_matrix: ColorMatrix::Bt709,
+            color_range: ColorRange::Limited,
+            record_format: RecordFormat::Mkv,
+            audio_bitrate_kbps: 192,
+            process_priority: ProcessPriority::AboveNormal,
             audio_tcp_endpoint: Some("tcp://127.0.0.1:45123".into()),
-            stream_endpoints: vec!["rtmps://a.rtmp.youtube.com:443/live2/TEST".into()],
+            stream_endpoints: vec!["rtmps://a.rtmp.youtube.com:443/live2/SECRET_KEY".into()],
             record_path: None,
-        };
-        let args = build_ffmpeg_args(&spec);
-        assert!(args.contains(&"h264_nvenc".to_string()));
-        assert!(args.contains(&"cbr".to_string()));
-        assert!(args.contains(&"120".to_string())); // 60 fps * 2s GOP
-        assert!(args.contains(&"flv".to_string()));
+        }
     }
 
     #[test]
-    fn builds_single_encode_tee_for_stream_and_record() {
-        let spec = StreamJobSpec {
-            source_kind: CaptureSourceKind::Window,
-            monitor: None,
-            window_title: "Counter-Strike 2".into(),
-            use_dxgi: false,
-            encoder_id: "libx264".into(),
-            output_width: 1280,
-            output_height: 720,
-            fps: 60,
-            bitrate_kbps: 4500,
-            keyframe_secs: 2,
-            audio_tcp_endpoint: None,
-            stream_endpoints: vec!["rtmps://a.rtmp.youtube.com:443/live2/K1".into()],
-            record_path: Some(std::path::PathBuf::from(r"C:\Videos\Livora\test.mp4")),
-        };
+    fn builds_nvenc_120fps_ultra_low_args() {
+        let args = build_ffmpeg_args(&sample_spec());
+        assert!(args.contains(&"h264_nvenc".to_string()));
+        assert!(args.contains(&"ll".to_string()));
+        assert!(args.contains(&"cbr".to_string()));
+        assert!(args.contains(&"240".to_string())); // 120 fps * 2s GOP
+        assert!(args.contains(&"flv".to_string()));
+        assert!(redact_stream_secrets(&args).contains("[REDACTED]"));
+        assert!(!redact_stream_secrets(&args).contains("SECRET_KEY"));
+    }
+
+    #[test]
+    fn builds_nvenc_max_quality_cqp_mkv_tee() {
+        let mut spec = sample_spec();
+        spec.encoder_id = "hevc_nvenc".into();
+        spec.encoder_preset = EncoderPreset::MaxQuality;
+        spec.latency_tune = LatencyTune::MaxQuality;
+        spec.rate_control = RateControl::Cqp;
+        spec.cqp_qp = 16;
+        spec.b_frames = 2;
+        spec.record_path = Some(std::path::PathBuf::from(r"C:\Videos\Livora\master.mkv"));
         let args = build_ffmpeg_args(&spec);
+        assert!(args.contains(&"p7".to_string()));
+        assert!(args.contains(&"fullres".to_string()));
+        assert!(args.contains(&"constqp".to_string()));
+        assert!(args.contains(&"16".to_string()));
         assert!(args.contains(&"tee".to_string()));
-        let tee_arg = args.last().unwrap();
-        assert!(tee_arg.contains("flv"));
-        assert!(tee_arg.contains("mp4"));
-        assert!(tee_arg.contains("title=Counter-Strike 2") || args.contains(&"title=Counter-Strike 2".to_string()));
+        assert!(args.last().unwrap().contains("matroska"));
     }
 
     #[test]

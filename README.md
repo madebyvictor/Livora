@@ -22,7 +22,8 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **Broadcast Audio Smoothness Fix** | Implemented | Eliminated rhythmic audio cutting ("railway track" stutter): sample-accurate AAC/video PTS rebasing (zero coroutine jitter), zero-alloc `ShortArray` ring-buffer `AudioMixer` with 40 ms pre-buffer + smooth underrun decay, dedicated `THREAD_PRIORITY_AUDIO` capture threads, 1024-frame AAC-aligned buffers, 192 kbps stereo AAC-LC, and `micCaptureActive` guard |
 | **Bug Hunt & Honesty Hardening** | Implemented | Fixed race conditions & leaks across `LocalMp4Muxer`, `RtmpStreamMuxer`, `MediaCodecVideoEncoder`, `MediaCodecAudioEncoder`, `TcpLanMuxer`, `StreamSession`, `OverlayControllerService`, `YouTubeLiveChatClient`, `CameraCaptureManager`, `Mp4Recorder`, `MultistreamEngine`, and `remux_annexb_to_mp4`; added OS mic-silenced detection (`MIC BLOCKED` overlay telemetry); removed dead code/deps/permissions; aligned docs & built-in guides with exact runtime behavior |
 | **Livora PC Studio (Phase 1)** | Implemented (Device verified) | Native low-RAM OLED OBS replacement for AAA & multiplayer PC games: real Win32 display/window capture, hardware encoder auto-probe (`NVENC` / `AMF` / `QSV` / `x264`), single-encode `-f tee` stream + local MP4 record, **WASAPI Loopback + Mic mixer with Noise Gate**, Windows **DPAPI** encrypted platform keys, real live CPU/RAM telemetry, **Low-RAM Game Mode (`F9`)**, and seamless top-bar switch to **Phone Capture** |
-| **PC Studio UI Overhaul** | Implemented | Pure frameless `#000000` OLED title bar with vector emblem & OBS-style menus (`File`, `Panels`, `Settings`, `Guide`), fixed high-contrast `pill_button()` controls, zero-overlap partitioned layout, resizable dock & vertical column splitters, per-panel **Pop Out / Dock** floating windows, draggable **Settings** & **Stats** dialogs, lazy `ReceiverEngine` init, and 640px lightweight preview |
+| **PC Studio UI Overhaul** | Implemented | Pure frameless `#000000` OLED title bar with vector emblem & OBS-style menus (`File`, `Panels`, `Tools`, `Settings`, `Guide`), fixed high-contrast `pill_button()` controls, zero-overlap partitioned layout, resizable dock & vertical column splitters, per-panel **Pop Out / Dock** floating windows, lazy `ReceiverEngine` init, and 640px lightweight preview |
+| **PC Studio Phase 3 (No-Limit Engine)** | Implemented | Unlocked **H.264 / HEVC / AV1** probe, **720p/1080p/1440p/4K/Custom**, **30–240 fps**, **1.5–150 Mbps**, **CBR / VBR / CQP**, **P1–P7**, **Ultra-Low / Balanced / Max Quality**, **Lanczos/Bicubic/Bilinear**, **BT.709/BT.601**, **Limited/Full**, **MKV/MP4/MOV**, **128–320k AAC**, Windows process priority, 7-tab `Settings`, plus **Quality Presets**, **Scene Manager**, **Console Log** (redacted), **Stats & Hardware**, and **About** dialogs |
 
 ## Project Structure
 
@@ -112,6 +113,7 @@ Requires JDK 17 + Android SDK 35.
 - [Chapter 15 — Full-Stack Bug Hunt, Dead-Code Cleanup & Honesty Hardening](docs/chapter-15-bug-hunt-and-hardening.md)
 - [Chapter 16 — Livora PC Studio (Phase 1): Low-RAM AAA Game Streaming Dashboard](docs/chapter-16-pc-studio-phase1.md)
 - [Chapter 17 — PC Studio UI Overhaul: Frameless OLED Title Bar, Resizable/Floatable Docks & High-Contrast Controls](docs/chapter-17-pc-studio-frameless-docks.md)
+- [Chapter 18 — PC Studio Phase 3: No-Limit Quality, Ultra-Low Latency & Dialog Suite](docs/chapter-18-pc-studio-no-limit-engine.md)
 
 ## License
 

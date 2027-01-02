@@ -1,4 +1,5 @@
-//! Persistent PC Studio configuration with Windows DPAPI-encrypted stream keys.
+//! Persistent PC Studio configuration with Windows DPAPI-encrypted stream keys
+//! and unlocked no-limit video/encoder/audio/layout tuning.
 
 use crate::win32_sys::{dpapi_protect, dpapi_unprotect};
 use serde::{Deserialize, Serialize};
@@ -39,20 +40,28 @@ impl PlatformId {
         }
     }
 
+    pub fn backup_url(self) -> Option<&'static str> {
+        match self {
+            Self::YouTube => Some("rtmps://b.rtmp.youtube.com:443/live2?backup=1"),
+            Self::Twitch => Some("rtmp://live.twitch.tv/app"),
+            _ => None,
+        }
+    }
+
     pub fn max_bitrate_kbps(self) -> u32 {
         match self {
             Self::YouTube => 51_000,
             Self::Kick => 8_000,
             Self::Twitch => 8_000,
-            Self::Custom => 50_000,
+            Self::Custom => 150_000,
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::YouTube => "YouTube Studio -> Go Live -> Stream. Recommended: 4500-9000 kbps for 1080p60.",
-            Self::Kick => "Kick assigns a unique RTMPS URL per account (Creator Dashboard -> Settings -> Stream). Max 8000 kbps.",
-            Self::Twitch => "Creator Dashboard -> Settings -> Stream -> Primary Stream Key. Max 8000 kbps.",
+            Self::YouTube => "YouTube Studio -> Go Live -> Stream. Supports H.264, HEVC, and AV1 (up to 51 Mbps).",
+            Self::Kick => "Kick assigns a unique RTMPS URL per account (Creator Dashboard -> Settings -> Stream). Recommended max: 8000 kbps.",
+            Self::Twitch => "Creator Dashboard -> Settings -> Stream -> Primary Stream Key. Recommended max: 8000 kbps H.264.",
             Self::Custom => "Enter any rtmp://, rtmps://, or srt:// ingest URL and stream key.",
         }
     }
@@ -63,7 +72,6 @@ pub struct SavedDestination {
     pub platform: PlatformId,
     pub enabled: bool,
     pub url: String,
-    /// Hex-encoded DPAPI ciphertext of the stream key (never plaintext on disk).
     pub encrypted_key_hex: String,
 }
 
@@ -120,6 +128,143 @@ pub enum CaptureSourceKind {
     Window,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DockPosition {
+    Bottom,
+    Left,
+    Right,
+}
+impl Default for DockPosition { fn default() -> Self { Self::Bottom } }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PanelId {
+    Sources,
+    Audio,
+    Stream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RateControl {
+    Cbr,
+    Vbr,
+    Cqp,
+}
+impl Default for RateControl { fn default() -> Self { Self::Cbr } }
+impl RateControl {
+    pub const ALL: [RateControl; 3] = [Self::Cbr, Self::Vbr, Self::Cqp];
+    pub fn label(self) -> &'static str {
+        match self { Self::Cbr => "CBR", Self::Vbr => "VBR", Self::Cqp => "CQP" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LatencyTune {
+    UltraLow,
+    Balanced,
+    MaxQuality,
+}
+impl Default for LatencyTune { fn default() -> Self { Self::UltraLow } }
+impl LatencyTune {
+    pub const ALL: [LatencyTune; 3] = [Self::UltraLow, Self::Balanced, Self::MaxQuality];
+    pub fn label(self) -> &'static str {
+        match self { Self::UltraLow => "Ultra-Low", Self::Balanced => "Balanced", Self::MaxQuality => "Max Quality" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncoderPreset {
+    Fastest,
+    Fast,
+    Balanced,
+    Quality,
+    MaxQuality,
+}
+impl Default for EncoderPreset { fn default() -> Self { Self::Balanced } }
+impl EncoderPreset {
+    pub const ALL: [EncoderPreset; 5] = [Self::Fastest, Self::Fast, Self::Balanced, Self::Quality, Self::MaxQuality];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fastest => "P1 Fastest",
+            Self::Fast => "P3 Fast",
+            Self::Balanced => "P4 Balanced",
+            Self::Quality => "P6 Quality",
+            Self::MaxQuality => "P7 Max",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScaleFilter {
+    Bilinear,
+    Bicubic,
+    Lanczos,
+}
+impl Default for ScaleFilter { fn default() -> Self { Self::Bicubic } }
+impl ScaleFilter {
+    pub const ALL: [ScaleFilter; 3] = [Self::Bilinear, Self::Bicubic, Self::Lanczos];
+    pub fn label(self) -> &'static str {
+        match self { Self::Bilinear => "Bilinear (Fast)", Self::Bicubic => "Bicubic", Self::Lanczos => "Lanczos (Sharp)" }
+    }
+    pub fn ffmpeg_flag(self) -> &'static str {
+        match self { Self::Bilinear => "bilinear", Self::Bicubic => "bicubic", Self::Lanczos => "lanczos" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColorMatrix {
+    Bt709,
+    Bt601,
+}
+impl Default for ColorMatrix { fn default() -> Self { Self::Bt709 } }
+impl ColorMatrix {
+    pub fn label(self) -> &'static str {
+        match self { Self::Bt709 => "BT.709 (HD/4K)", Self::Bt601 => "BT.601" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColorRange {
+    Limited,
+    Full,
+}
+impl Default for ColorRange { fn default() -> Self { Self::Limited } }
+impl ColorRange {
+    pub fn label(self) -> &'static str {
+        match self { Self::Limited => "Limited (TV)", Self::Full => "Full (PC)" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecordFormat {
+    Mp4,
+    Mkv,
+    Mov,
+}
+impl Default for RecordFormat { fn default() -> Self { Self::Mkv } }
+impl RecordFormat {
+    pub const ALL: [RecordFormat; 3] = [Self::Mkv, Self::Mp4, Self::Mov];
+    pub fn ext(self) -> &'static str {
+        match self { Self::Mp4 => "mp4", Self::Mkv => "mkv", Self::Mov => "mov" }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Self::Mkv => "MKV (Crash-safe)", Self::Mp4 => "MP4", Self::Mov => "MOV" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessPriority {
+    Normal,
+    AboveNormal,
+    High,
+}
+impl Default for ProcessPriority { fn default() -> Self { Self::AboveNormal } }
+impl ProcessPriority {
+    pub const ALL: [ProcessPriority; 3] = [Self::Normal, Self::AboveNormal, Self::High];
+    pub fn label(self) -> &'static str {
+        match self { Self::Normal => "Normal", Self::AboveNormal => "Above Normal", Self::High => "High" }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputResolution {
     pub label: String,
@@ -131,9 +276,10 @@ impl OutputResolution {
     pub fn presets() -> Vec<Self> {
         vec![
             Self { label: "Native".into(), width: 0, height: 0 },
-            Self { label: "1920x1080".into(), width: 1920, height: 1080 },
-            Self { label: "1280x720".into(), width: 1280, height: 720 },
-            Self { label: "2560x1440".into(), width: 2560, height: 1440 },
+            Self { label: "1280x720 (720p)".into(), width: 1280, height: 720 },
+            Self { label: "1920x1080 (1080p)".into(), width: 1920, height: 1080 },
+            Self { label: "2560x1440 (1440p)".into(), width: 2560, height: 1440 },
+            Self { label: "3840x2160 (4K)".into(), width: 3840, height: 2160 },
         ]
     }
 }
@@ -147,33 +293,15 @@ pub struct StudioScene {
     pub show_phone_source: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DockPosition {
-    Bottom,
-    Left,
-    Right,
-}
-
-impl Default for DockPosition {
-    fn default() -> Self {
-        Self::Bottom
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PanelId {
-    Sources,
-    Audio,
-    Stream,
-}
-
-fn default_panel_order() -> Vec<PanelId> {
-    vec![PanelId::Sources, PanelId::Audio, PanelId::Stream]
-}
-
-fn default_one() -> f32 {
-    1.0
-}
+fn default_panel_order() -> Vec<PanelId> { vec![PanelId::Sources, PanelId::Audio, PanelId::Stream] }
+fn default_dock_height() -> f32 { 220.0 }
+fn default_split_a() -> f32 { 0.32 }
+fn default_split_b() -> f32 { 0.66 }
+fn default_true() -> bool { true }
+fn default_one() -> f32 { 1.0 }
+fn default_cqp_qp() -> u32 { 20 }
+fn default_audio_kbps() -> u32 { 192 }
+fn default_preview_fps() -> u32 { 15 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudioConfig {
@@ -183,12 +311,42 @@ pub struct StudioConfig {
     pub selected_window_title: String,
     pub source_kind: CaptureSourceKind,
     pub prefer_dxgi: bool,
-    pub encoder_id: String, // "auto", "h264_nvenc", "h264_amf", "h264_qsv", "libx264"
-    pub output_width: u32,  // 0 = native monitor size
+    pub encoder_id: String,
+    pub output_width: u32,
     pub output_height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub keyframe_secs: u32,
+    // Phase 3 No-Limit Quality & Latency tuning
+    #[serde(default)]
+    pub rate_control: RateControl,
+    #[serde(default = "default_cqp_qp")]
+    pub cqp_qp: u32,
+    #[serde(default)]
+    pub latency_tune: LatencyTune,
+    #[serde(default)]
+    pub encoder_preset: EncoderPreset,
+    #[serde(default)]
+    pub b_frames: u32,
+    #[serde(default)]
+    pub scale_filter: ScaleFilter,
+    #[serde(default)]
+    pub color_matrix: ColorMatrix,
+    #[serde(default)]
+    pub color_range: ColorRange,
+    #[serde(default)]
+    pub record_format: RecordFormat,
+    #[serde(default)]
+    pub recordings_dir: String,
+    #[serde(default = "default_audio_kbps")]
+    pub audio_bitrate_kbps: u32,
+    #[serde(default = "default_preview_fps")]
+    pub preview_fps: u32,
+    #[serde(default)]
+    pub process_priority: ProcessPriority,
+    #[serde(default = "default_true")]
+    pub capture_cursor: bool,
+    // Audio
     pub desktop_audio_enabled: bool,
     pub desktop_gain: f32,
     pub desktop_muted: bool,
@@ -196,9 +354,10 @@ pub struct StudioConfig {
     pub mic_gain: f32,
     pub mic_muted: bool,
     pub mic_noise_gate_db: f32,
+    // Preview & recording
     pub preview_enabled: bool,
     pub record_mp4: bool,
-    // Dock / Window layout state (persisted so user's custom layout sticks)
+    // Layout state
     #[serde(default = "default_dock_height")]
     pub dock_height: f32,
     #[serde(default = "default_split_a")]
@@ -228,19 +387,6 @@ pub struct StudioConfig {
     #[serde(default = "default_one")]
     pub ui_scale: f32,
     pub destinations: BTreeMap<PlatformId, SavedDestination>,
-}
-
-fn default_dock_height() -> f32 {
-    220.0
-}
-fn default_split_a() -> f32 {
-    0.32
-}
-fn default_split_b() -> f32 {
-    0.66
-}
-fn default_true() -> bool {
-    true
 }
 
 impl Default for StudioConfig {
@@ -277,13 +423,27 @@ impl Default for StudioConfig {
             selected_monitor_idx: 0,
             selected_window_title: String::new(),
             source_kind: CaptureSourceKind::Display,
-            prefer_dxgi: false, // GDI is universally reliable on first launch; user can toggle DXGI
+            prefer_dxgi: false,
             encoder_id: "auto".to_string(),
             output_width: 1920,
             output_height: 1080,
             fps: 60,
-            bitrate_kbps: 6000,
+            bitrate_kbps: 8000,
             keyframe_secs: 2,
+            rate_control: RateControl::Cbr,
+            cqp_qp: default_cqp_qp(),
+            latency_tune: LatencyTune::UltraLow,
+            encoder_preset: EncoderPreset::Balanced,
+            b_frames: 0,
+            scale_filter: ScaleFilter::Bicubic,
+            color_matrix: ColorMatrix::Bt709,
+            color_range: ColorRange::Limited,
+            record_format: RecordFormat::Mkv,
+            recordings_dir: String::new(),
+            audio_bitrate_kbps: 192,
+            preview_fps: 15,
+            process_priority: ProcessPriority::AboveNormal,
+            capture_cursor: true,
             desktop_audio_enabled: true,
             desktop_gain: 1.0,
             desktop_muted: false,
@@ -331,6 +491,9 @@ impl StudioConfig {
             cfg.destinations
                 .entry(p)
                 .or_insert_with(|| SavedDestination::empty(p));
+        }
+        if cfg.panel_order.len() != 3 {
+            cfg.panel_order = default_panel_order();
         }
         cfg
     }

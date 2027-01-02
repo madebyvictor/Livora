@@ -1,6 +1,9 @@
-//! Real hardware video encoder probe & FFmpeg command builder.
+//! Real hardware video encoder probe (H.264 / HEVC / AV1) & no-limit FFmpeg builder.
 
-use crate::config::CaptureSourceKind;
+use crate::config::{
+    CaptureSourceKind, ColorMatrix, ColorRange, EncoderPreset, LatencyTune, ProcessPriority,
+    RateControl, RecordFormat, ScaleFilter,
+};
 use crate::win32_sys::MonitorInfo;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -15,6 +18,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct EncoderInfo {
     pub id: String,
     pub label: String,
+    pub codec_family: String,
     pub is_hardware: bool,
 }
 
@@ -37,7 +41,7 @@ impl Default for EncoderProbeResult {
     }
 }
 
-/// Probe real installed FFmpeg encoders & DXGI `ddagrab` filter support.
+/// Probe real installed FFmpeg hardware encoders (H.264, HEVC, AV1) & `ddagrab`.
 pub fn probe_encoders() -> EncoderProbeResult {
     let mut enc_cmd = Command::new("ffmpeg");
     enc_cmd
@@ -56,29 +60,38 @@ pub fn probe_encoders() -> EncoderProbeResult {
     let text = String::from_utf8_lossy(&out.stdout);
 
     let candidates = [
-        ("h264_nvenc", "NVIDIA NVENC (H.264)", true),
-        ("h264_amf", "AMD AMF (H.264)", true),
-        ("h264_qsv", "Intel QuickSync (H.264)", true),
-        ("libx264", "CPU x264 (Fallback)", false),
+        ("h264_nvenc", "NVIDIA NVENC H.264", "H.264", true),
+        ("hevc_nvenc", "NVIDIA NVENC HEVC", "HEVC", true),
+        ("av1_nvenc", "NVIDIA NVENC AV1", "AV1", true),
+        ("h264_amf", "AMD AMF H.264", "H.264", true),
+        ("hevc_amf", "AMD AMF HEVC", "HEVC", true),
+        ("av1_amf", "AMD AMF AV1", "AV1", true),
+        ("h264_qsv", "Intel QSV H.264", "H.264", true),
+        ("hevc_qsv", "Intel QSV HEVC", "HEVC", true),
+        ("av1_qsv", "Intel QSV AV1", "AV1", true),
+        ("libx264", "CPU x264 (Fallback)", "H.264", false),
+        ("libx265", "CPU x265 (Fallback)", "HEVC", false),
     ];
 
     let mut found = Vec::new();
-    for (id, label, is_hw) in candidates {
+    for (id, label, fam, is_hw) in candidates {
         if text.contains(id) {
             found.push(EncoderInfo {
                 id: id.to_string(),
                 label: label.to_string(),
+                codec_family: fam.to_string(),
                 is_hardware: is_hw,
             });
         }
     }
 
-    let recommended_id = found
-        .first()
-        .map(|e| e.id.clone())
+    // Prefer fastest widely-compatible hardware H.264 encoder for Auto.
+    let recommended_id = ["h264_nvenc", "h264_amf", "h264_qsv", "hevc_nvenc", "libx264"]
+        .iter()
+        .find(|&&id| found.iter().any(|e| e.id == id))
+        .map(|s| (*s).to_string())
         .unwrap_or_else(|| "libx264".to_string());
 
-    // Probe ddagrab (Windows DXGI Desktop Duplication filter)
     let mut flt_cmd = Command::new("ffmpeg");
     flt_cmd
         .args(["-hide_banner", "-filters"])
@@ -105,18 +118,30 @@ pub struct StreamJobSpec {
     pub monitor: Option<MonitorInfo>,
     pub window_title: String,
     pub use_dxgi: bool,
+    pub capture_cursor: bool,
     pub encoder_id: String,
     pub output_width: u32,
     pub output_height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub keyframe_secs: u32,
+    pub rate_control: RateControl,
+    pub cqp_qp: u32,
+    pub latency_tune: LatencyTune,
+    pub encoder_preset: EncoderPreset,
+    pub b_frames: u32,
+    pub scale_filter: ScaleFilter,
+    pub color_matrix: ColorMatrix,
+    pub color_range: ColorRange,
+    pub record_format: RecordFormat,
+    pub audio_bitrate_kbps: u32,
+    pub process_priority: ProcessPriority,
     pub audio_tcp_endpoint: Option<String>,
     pub stream_endpoints: Vec<String>,
     pub record_path: Option<std::path::PathBuf>,
 }
 
-/// Build low-latency, single-encode FFmpeg arguments for streaming and/or recording.
+/// Build unlocked, no-limit low-latency or max-quality FFmpeg args.
 pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
@@ -127,24 +152,30 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         "-y".into(),
     ];
 
-    let fps = spec.fps.clamp(15, 120);
+    let fps = spec.fps.clamp(15, 240);
     let gop = (fps * spec.keyframe_secs.clamp(1, 4)).max(fps);
-    let bitrate_k = spec.bitrate_kbps.clamp(1000, 51_000);
-    let bufsize_k = bitrate_k * 2;
+    let bitrate_k = spec.bitrate_kbps.clamp(1000, 150_000);
+    let bufsize_k = if spec.rate_control == RateControl::Vbr {
+        bitrate_k * 2
+    } else {
+        bitrate_k
+    };
+    let cursor_flag = if spec.capture_cursor { "1" } else { "0" };
+    let sws = spec.scale_filter.ffmpeg_flag();
 
     // Video capture input
     let using_ddagrab = spec.source_kind == CaptureSourceKind::Display && spec.use_dxgi;
     if using_ddagrab {
         let idx = spec.monitor.as_ref().map(|m| m.index).unwrap_or(0);
         let scale_part = if spec.output_width > 0 && spec.output_height > 0 {
-            format!(",scale={}:{}", spec.output_width & !1, spec.output_height & !1)
+            format!(",scale={}:{}:flags={sws}", spec.output_width & !1, spec.output_height & !1)
         } else {
             String::new()
         };
         args.extend([
             "-filter_complex".into(),
             format!(
-                "ddagrab=output_idx={idx}:framerate={fps}:draw_mouse=1,hwdownload,format=bgra{scale_part},format=nv12[vout]"
+                "ddagrab=output_idx={idx}:framerate={fps}:draw_mouse={cursor_flag},hwdownload,format=bgra{scale_part},format=nv12[vout]"
             ),
         ]);
     } else {
@@ -154,7 +185,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             "-framerate".into(),
             fps.to_string(),
             "-draw_mouse".into(),
-            "1".into(),
+            cursor_flag.into(),
         ]);
         match spec.source_kind {
             CaptureSourceKind::Display => {
@@ -171,18 +202,17 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
                 args.extend(["-i".into(), "desktop".into()]);
             }
             CaptureSourceKind::Window => {
-                let target = format!("title={}", spec.window_title.trim());
-                args.extend(["-i".into(), target]);
+                args.extend(["-i".into(), format!("title={}", spec.window_title.trim())]);
             }
         }
     }
 
-    // Audio input (48 kHz stereo PCM-16LE from Livora's real WASAPI Loopback + Mic mixer)
+    // Audio input (48 kHz stereo PCM-16LE from WASAPI Loopback + Mic mixer)
     let audio_idx = if let Some(ref tcp_url) = spec.audio_tcp_endpoint {
         let idx = if using_ddagrab { 0 } else { 1 };
         args.extend([
             "-thread_queue_size".into(),
-            "512".into(),
+            "1024".into(),
             "-f".into(),
             "s16le".into(),
             "-ar".into(),
@@ -197,7 +227,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         None
     };
 
-    // Map streams
+    // Map & scale filter
     if using_ddagrab {
         args.extend(["-map".into(), "[vout]".into()]);
     } else {
@@ -207,7 +237,9 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             let h = spec.output_height & !1;
             args.extend([
                 "-vf".into(),
-                format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"),
+                format!(
+                    "scale={w}:{h}:force_original_aspect_ratio=decrease:flags={sws},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
+                ),
             ]);
         } else {
             args.extend(["-vf".into(), "format=yuv420p".into()]);
@@ -218,65 +250,146 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         args.extend(["-map".into(), format!("{aidx}:a:0")]);
     }
 
-    // Hardware encoder tuning (CBR, 0 B-frames / low-latency, exact GOP)
-    args.extend(["-c:v".into(), spec.encoder_id.clone()]);
-    match spec.encoder_id.as_str() {
-        "h264_nvenc" => {
-            args.extend([
-                "-preset".into(), "p4".into(),
-                "-tune".into(), "ll".into(),
-                "-rc".into(), "cbr".into(),
-                "-bf".into(), "0".into(),
-                "-zerolatency".into(), "1".into(),
-                "-pix_fmt".into(), "yuv420p".into(),
-            ]);
+    let enc = spec.encoder_id.as_str();
+    let is_nvenc = enc.contains("nvenc");
+    let is_amf = enc.contains("amf");
+    let is_qsv = enc.contains("qsv");
+    let bf = if spec.latency_tune == LatencyTune::UltraLow {
+        0
+    } else {
+        spec.b_frames.min(4)
+    };
+    let qp = spec.cqp_qp.clamp(12, 36);
+
+    args.extend(["-c:v".into(), enc.to_string()]);
+    if is_nvenc {
+        let preset = match spec.encoder_preset {
+            EncoderPreset::Fastest => "p1",
+            EncoderPreset::Fast => "p3",
+            EncoderPreset::Balanced => "p4",
+            EncoderPreset::Quality => "p6",
+            EncoderPreset::MaxQuality => "p7",
+        };
+        args.extend(["-preset".into(), preset.into()]);
+        match spec.latency_tune {
+            LatencyTune::UltraLow => {
+                args.extend(["-tune".into(), "ll".into(), "-zerolatency".into(), "1".into(), "-rc-lookahead".into(), "0".into()]);
+            }
+            LatencyTune::Balanced => {
+                args.extend(["-tune".into(), "hq".into(), "-rc-lookahead".into(), "16".into()]);
+            }
+            LatencyTune::MaxQuality => {
+                args.extend([
+                    "-tune".into(), "hq".into(),
+                    "-multipass".into(), "fullres".into(),
+                    "-spatial-aq".into(), "1".into(),
+                    "-temporal-aq".into(), "1".into(),
+                    "-rc-lookahead".into(), "24".into(),
+                ]);
+            }
         }
-        "h264_amf" => {
-            args.extend([
-                "-usage".into(), "lowlatency".into(),
-                "-rc".into(), "cbr".into(),
-                "-quality".into(), "speed".into(),
-                "-bf".into(), "0".into(),
-                "-pix_fmt".into(), "yuv420p".into(),
-            ]);
+        match spec.rate_control {
+            RateControl::Cbr => {
+                args.extend(["-rc".into(), "cbr".into(), "-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{bitrate_k}k"), "-bufsize".into(), format!("{bufsize_k}k")]);
+            }
+            RateControl::Vbr => {
+                args.extend(["-rc".into(), "vbr".into(), "-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{}k", (bitrate_k * 3) / 2), "-bufsize".into(), format!("{bufsize_k}k")]);
+            }
+            RateControl::Cqp => {
+                args.extend(["-rc".into(), "constqp".into(), "-qp".into(), qp.to_string()]);
+            }
         }
-        "h264_qsv" => {
-            args.extend([
-                "-preset".into(), "veryfast".into(),
-                "-async_depth".into(), "1".into(),
-                "-bf".into(), "0".into(),
-                "-pix_fmt".into(), "yuv420p".into(),
-            ]);
+        args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), "yuv420p".into()]);
+    } else if is_amf {
+        let quality = match spec.encoder_preset {
+            EncoderPreset::Fastest | EncoderPreset::Fast => "speed",
+            EncoderPreset::Balanced => "balanced",
+            EncoderPreset::Quality | EncoderPreset::MaxQuality => "quality",
+        };
+        let usage = if spec.latency_tune == LatencyTune::UltraLow { "lowlatency" } else { "transcoding" };
+        args.extend(["-usage".into(), usage.into(), "-quality".into(), quality.into()]);
+        match spec.rate_control {
+            RateControl::Cbr => {
+                args.extend(["-rc".into(), "cbr".into(), "-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{bitrate_k}k"), "-bufsize".into(), format!("{bufsize_k}k")]);
+            }
+            RateControl::Vbr => {
+                args.extend(["-rc".into(), "vbr_latency".into(), "-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{}k", (bitrate_k * 3) / 2), "-bufsize".into(), format!("{bufsize_k}k")]);
+            }
+            RateControl::Cqp => {
+                args.extend(["-rc".into(), "cqp".into(), "-qp_i".into(), qp.to_string(), "-qp_p".into(), qp.to_string()]);
+            }
         }
-        _ => {
-            args.extend([
-                "-preset".into(), "veryfast".into(),
-                "-tune".into(), "zerolatency".into(),
-                "-bf".into(), "0".into(),
-                "-pix_fmt".into(), "yuv420p".into(),
-            ]);
+        args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), "yuv420p".into()]);
+    } else if is_qsv {
+        let preset = match spec.encoder_preset {
+            EncoderPreset::Fastest => "veryfast",
+            EncoderPreset::Fast => "faster",
+            EncoderPreset::Balanced => "medium",
+            EncoderPreset::Quality => "slow",
+            EncoderPreset::MaxQuality => "veryslow",
+        };
+        args.extend(["-preset".into(), preset.into()]);
+        if spec.latency_tune == LatencyTune::UltraLow {
+            args.extend(["-async_depth".into(), "1".into()]);
         }
+        match spec.rate_control {
+            RateControl::Cqp => {
+                args.extend(["-global_quality".into(), qp.to_string()]);
+            }
+            _ => {
+                args.extend(["-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{bitrate_k}k"), "-bufsize".into(), format!("{bufsize_k}k")]);
+            }
+        }
+        args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), "yuv420p".into()]);
+    } else {
+        let preset = match spec.encoder_preset {
+            EncoderPreset::Fastest => "ultrafast",
+            EncoderPreset::Fast => "superfast",
+            EncoderPreset::Balanced => "veryfast",
+            EncoderPreset::Quality => "fast",
+            EncoderPreset::MaxQuality => "medium",
+        };
+        args.extend(["-preset".into(), preset.into()]);
+        if spec.latency_tune == LatencyTune::UltraLow {
+            args.extend(["-tune".into(), "zerolatency".into()]);
+        }
+        match spec.rate_control {
+            RateControl::Cqp => args.extend(["-crf".into(), qp.to_string()]),
+            _ => args.extend(["-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{bitrate_k}k"), "-bufsize".into(), format!("{bufsize_k}k")]),
+        }
+        args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), "yuv420p".into()]);
     }
 
+    // Color tagging
+    let (cs, cp, ct) = match spec.color_matrix {
+        ColorMatrix::Bt709 => ("bt709", "bt709", "bt709"),
+        ColorMatrix::Bt601 => ("smpte170m", "smpte170m", "smpte170m"),
+    };
+    let cr = match spec.color_range {
+        ColorRange::Limited => "tv",
+        ColorRange::Full => "pc",
+    };
     args.extend([
-        "-b:v".into(), format!("{bitrate_k}k"),
-        "-maxrate".into(), format!("{bitrate_k}k"),
-        "-bufsize".into(), format!("{bufsize_k}k"),
+        "-colorspace".into(), cs.into(),
+        "-color_primaries".into(), cp.into(),
+        "-color_trc".into(), ct.into(),
+        "-color_range".into(), cr.into(),
         "-g".into(), gop.to_string(),
         "-keyint_min".into(), gop.to_string(),
         "-r".into(), fps.to_string(),
     ]);
 
     if audio_idx.is_some() {
+        let ab = spec.audio_bitrate_kbps.clamp(96, 320);
         args.extend([
             "-c:a".into(), "aac".into(),
-            "-b:a".into(), "192k".into(),
+            "-b:a".into(), format!("{ab}k"),
             "-ar".into(), "48000".into(),
             "-ac".into(), "2".into(),
         ]);
     }
 
-    // Outputs: single direct output OR single-encode `-f tee` fan-out
+    // Outputs
     let mut tee_parts: Vec<String> = Vec::new();
     for url in &spec.stream_endpoints {
         let fmt = if url.starts_with("srt://") { "mpegts" } else { "flv" };
@@ -284,10 +397,11 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
     }
     if let Some(ref rec) = spec.record_path {
         let rec_str = rec.to_string_lossy().replace('\\', "/");
-        tee_parts.push(format!(
-            "[f=mp4:movflags=+faststart:onfail=ignore]{}",
-            escape_tee_path(&rec_str)
-        ));
+        match spec.record_format {
+            RecordFormat::Mkv => tee_parts.push(format!("[f=matroska:onfail=ignore]{}", escape_tee_path(&rec_str))),
+            RecordFormat::Mov => tee_parts.push(format!("[f=mov:onfail=ignore]{}", escape_tee_path(&rec_str))),
+            RecordFormat::Mp4 => tee_parts.push(format!("[f=mp4:movflags=+faststart:onfail=ignore]{}", escape_tee_path(&rec_str))),
+        }
     }
 
     if tee_parts.len() == 1 {
@@ -295,11 +409,10 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             let fmt = if url.starts_with("srt://") { "mpegts" } else { "flv" };
             args.extend(["-f".into(), fmt.into(), url.clone()]);
         } else if let Some(ref rec) = spec.record_path {
-            args.extend([
-                "-movflags".into(),
-                "+faststart".into(),
-                rec.to_string_lossy().into_owned(),
-            ]);
+            if spec.record_format == RecordFormat::Mp4 {
+                args.extend(["-movflags".into(), "+faststart".into()]);
+            }
+            args.push(rec.to_string_lossy().into_owned());
         }
     } else if tee_parts.len() > 1 {
         args.extend(["-flags".into(), "+global_header".into(), "-f".into(), "tee".into(), tee_parts.join("|")]);
@@ -310,6 +423,22 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
 
 pub fn escape_tee_path(s: &str) -> String {
     s.replace(':', "\\:")
+}
+
+pub fn redact_stream_secrets(args: &[String]) -> String {
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        if a.contains("rtmp://") || a.contains("rtmps://") {
+            if let Some(idx) = a.rfind('/') {
+                if idx > 10 {
+                    out.push(format!("{}/[REDACTED]", &a[..idx]));
+                    continue;
+                }
+            }
+        }
+        out.push(a.clone());
+    }
+    out.join(" ")
 }
 
 pub fn default_pc_recordings_dir() -> std::path::PathBuf {
