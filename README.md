@@ -25,6 +25,7 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **PC Studio UI Overhaul** | Implemented | Pure frameless `#000000` OLED title bar with vector emblem & OBS-style menus (`File`, `Panels`, `Tools`, `Settings`, `Guide`), fixed high-contrast `pill_button()` controls, zero-overlap partitioned layout, resizable dock & vertical column splitters, per-panel **Pop Out / Dock** floating windows, lazy `ReceiverEngine` init, and 640px lightweight preview |
 | **PC Studio Phase 3 (No-Limit Engine)** | Implemented | Unlocked **H.264 / HEVC / AV1** probe, **720p/1080p/1440p/4K/Custom**, **30–240 fps**, **1.5–150 Mbps**, **CBR / VBR / CQP**, **P1–P7**, **Ultra-Low / Balanced / Max Quality**, **Lanczos/Bicubic/Bilinear**, **BT.709/BT.601**, **Limited/Full**, **MKV/MP4/MOV**, **128–320k AAC**, Windows process priority, 7-tab `Settings`, plus **Quality Presets**, **Scene Manager**, **Console Log** (redacted), **Stats & Hardware**, and **About** dialogs |
 | **PC Studio Phase 4 (Modular Dock & Quality Fix)** | Implemented | Unified **10-panel** workspace where **Settings, Presets, Scenes, Console, Stats, About, Preview, Sources, Audio, and Stream** can ALL dock into **Center Tabs, Left, Right, Bottom**, **Float**, or detach as **true standalone OS windows** (multi-monitor ready), with drag-and-drop drop zones, dynamic splitters, 5 layout presets, and custom layout save/load. Fixed sharp **1080p / Native 1:1 `BitBlt` preview** (up to 60 fps), explicit **BT.709/BT.601** matrix conversion, monotonic **`ddagrab` `fps=` + zero-copy `nv12`**, clean `-b:v 0` CQP, and **3s Quality Test** clip |
+| **PC Studio Phase 5 (Isolated Window & Fluid Dock)** | Implemented | True isolated **Single Window** preview via **`PrintWindow` (`PW_RENDERFULLCONTENT`)**, DWM cloaked/overlay/self-PID window filtering, tofu-free display titles, **`Entire Screen` / `Single Window`** controls, hold-and-drag docking with **live sliding gaps**, drag-out **OS Window** detach, vector header icons, and **60–144 Hz micro-animations** (panel reflow glide, sliding tab underline, pill transitions, damped ghost card, smooth audio peak decay) |
 
 ## Project Structure
 
@@ -116,6 +117,7 @@ Requires JDK 17 + Android SDK 35.
 - [Chapter 17 — PC Studio UI Overhaul: Frameless OLED Title Bar, Resizable/Floatable Docks & High-Contrast Controls](docs/chapter-17-pc-studio-frameless-docks.md)
 - [Chapter 18 — PC Studio Phase 3: No-Limit Quality, Ultra-Low Latency & Dialog Suite](docs/chapter-18-pc-studio-no-limit-engine.md)
 - [Chapter 19 — PC Studio Phase 4: Unified Modular Dock, Multi-Monitor OS Windows & Real Quality Fix](docs/chapter-19-pc-studio-modular-dock-and-quality.md)
+- [Chapter 20 — PC Studio Phase 5: Isolated Single-Window Capture & Fluid Drag-to-Dock Animations](docs/chapter-20-isolated-window-capture-and-fluid-dock.md)
 
 ## License
 

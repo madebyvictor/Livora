@@ -1,16 +1,18 @@
-//! Fully modular OLED Obsidian PC Studio workspace (Phase 4).
+//! Fully modular, smoothly animated OLED Obsidian PC Studio workspace (Phase 5).
 //!
-//! - Unified 10-panel system (`Preview`, `Sources`, `Audio`, `Stream`, `Settings`,
-//!   `Presets`, `Scenes`, `Console`, `Stats`, `About`).
-//! - Every single panel can be placed anywhere:
-//!     * `Center` tab (inside the main workspace beside Preview)
-//!     * `Left` sidebar (resizable outer + row splitters)
-//!     * `Right` sidebar (resizable outer + row splitters)
-//!     * `Bottom` dock (resizable outer + column splitters)
-//!     * `Float` inside Livora (draggable/resizable in-app window)
-//!     * `OsWindow` (true standalone OS window you can drag anywhere / 2nd monitor)
-//! - Drag-and-drop panel headers straight onto Left / Right / Bottom / Center zones.
-//! - Crisp zero-blur preview (`BitBlt` 1:1 native or 1080p/720p/640p at 15/30/60 fps).
+//! - True isolated Single Window capture (`PrintWindow` PW_RENDERFULLCONTENT) with
+//!   clean window filtering (no Livora self-window, console, cloaked UWP, or overlays)
+//!   and tofu-free display titles.
+//! - Hold-and-drag ANY panel header or Center tab to place it directly where you want:
+//!     * Drop between any two panels -> neighbors smoothly slide apart to open space!
+//!     * Drop on Left / Right / Bottom / Center edges -> zone smoothly expands!
+//!     * Drop outside window or onto "Pop Out OS Window" -> detaches as a real OS window!
+//! - Smooth 60-144 fps micro-animations (frame-rate independent exponential damping):
+//!     * Animated panel reflow on dock / reorder / hide / show / layout preset switch
+//!     * Sliding Center tab underline indicator
+//!     * Smooth pill hover & selection transitions
+//!     * Smooth ghost preview card while dragging
+//!     * Fast-attack, smooth-decay audio peak meters
 //! - Zero emojis, zero pulsing dots, zero mock/fake numbers.
 
 use eframe::egui;
@@ -24,6 +26,7 @@ use livora_capture::{
     StreamJobSpec, StudioConfig, StudioScene, SystemMetrics, WindowInfo,
 };
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -33,29 +36,68 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const OBSIDIAN: egui::Color32 = egui::Color32::from_rgb(0, 0, 0);
 pub const ONYX: egui::Color32 = egui::Color32::from_rgb(10, 10, 10);
 pub const BASALT: egui::Color32 = egui::Color32::from_rgb(20, 20, 20);
-pub const BASALT_HOVER: egui::Color32 = egui::Color32::from_rgb(34, 34, 34);
+pub const BASALT_HOVER: egui::Color32 = egui::Color32::from_rgb(38, 38, 38);
 pub const HAIRLINE: egui::Color32 = egui::Color32::from_rgb(38, 38, 38);
 pub const STRONG_LINE: egui::Color32 = egui::Color32::from_rgb(92, 90, 86);
 pub const MARBLE: egui::Color32 = egui::Color32::from_rgb(245, 243, 238);
 pub const STONE: egui::Color32 = egui::Color32::from_rgb(143, 139, 132);
 
-pub fn pill_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let (bg, fg, border) = if selected {
-        (MARBLE, OBSIDIAN, MARBLE)
-    } else {
-        (BASALT, MARBLE, HAIRLINE)
-    };
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).color(fg).size(11.5))
-            .fill(bg)
-            .stroke(egui::Stroke::new(1.0_f32, border))
-            .rounding(4.0)
-            .min_size(egui::vec2(0.0, 22.0)),
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    egui::Color32::from_rgba_unmultiplied(
+        lerp_f32(a.r() as f32, b.r() as f32, t).round() as u8,
+        lerp_f32(a.g() as f32, b.g() as f32, t).round() as u8,
+        lerp_f32(a.b() as f32, b.b() as f32, t).round() as u8,
+        lerp_f32(a.a() as f32, b.a() as f32, t).round() as u8,
     )
 }
 
+fn lerp_rect(a: egui::Rect, b: egui::Rect, t: f32) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(lerp_f32(a.min.x, b.min.x, t), lerp_f32(a.min.y, b.min.y, t)),
+        egui::pos2(lerp_f32(a.max.x, b.max.x, t), lerp_f32(a.max.y, b.max.y, t)),
+    )
+}
+
+fn rect_close(a: egui::Rect, b: egui::Rect) -> bool {
+    (a.min.x - b.min.x).abs() < 0.6
+        && (a.min.y - b.min.y).abs() < 0.6
+        && (a.max.x - b.max.x).abs() < 0.6
+        && (a.max.y - b.max.y).abs() < 0.6
+}
+
+/// Crisp pill button with smooth hover/selection color interpolation.
+pub fn pill_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let id = ui.id().with(("pill_anim", label));
+    let font = egui::FontId::proportional(11.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), MARBLE);
+    let desired = egui::vec2((galley.size().x + 16.0).max(26.0), 22.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let sel_t = ui.ctx().animate_bool_with_time(id.with("sel"), selected, 0.14);
+    let hov_t = ui.ctx().animate_bool_with_time(id.with("hov"), resp.hovered(), 0.10);
+
+    let bg = lerp_color(lerp_color(BASALT, BASALT_HOVER, hov_t), MARBLE, sel_t);
+    let fg = lerp_color(MARBLE, OBSIDIAN, sel_t);
+    let border = lerp_color(lerp_color(HAIRLINE, STRONG_LINE, hov_t), MARBLE, sel_t);
+
+    ui.painter().rect_filled(rect, 4.0, bg);
+    ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, border));
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+    resp
+}
+
 pub fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let color = if active { MARBLE } else { STONE };
+    let id = ui.id().with(("nav_tab_anim", label));
+    let act_t = ui.ctx().animate_bool_with_time(id, active, 0.14);
+    let color = lerp_color(STONE, MARBLE, act_t);
     let resp = ui.add(
         egui::Button::new(egui::RichText::new(label).color(color).size(12.0))
             .fill(egui::Color32::TRANSPARENT)
@@ -76,12 +118,56 @@ pub fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
 }
 
 fn subtle_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
+    let resp = ui.add(
         egui::Button::new(egui::RichText::new(label).color(STONE).size(10.5))
             .fill(egui::Color32::TRANSPARENT)
             .stroke(egui::Stroke::NONE)
             .min_size(egui::vec2(0.0, 18.0)),
-    )
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Drawn minimal vector pop-out icon (box + northeast arrow, zero text clutter).
+fn draw_pop_icon_btn(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+    let hov_t = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.10);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(rect, 3.0, lerp_color(ONYX, BASALT_HOVER, hov_t));
+    }
+    let c = lerp_color(STONE, MARBLE, hov_t);
+    let st = egui::Stroke::new(1.2_f32, c);
+    let b = rect.shrink(4.5);
+    let p = ui.painter();
+    // Open box
+    p.line_segment([egui::pos2(b.left(), b.top() + 2.0), egui::pos2(b.left() + 3.5, b.top() + 2.0)], st);
+    p.line_segment([egui::pos2(b.left(), b.top() + 2.0), egui::pos2(b.left(), b.bottom())], st);
+    p.line_segment([egui::pos2(b.left(), b.bottom()), egui::pos2(b.right() - 2.0, b.bottom())], st);
+    p.line_segment([egui::pos2(b.right() - 2.0, b.bottom()), egui::pos2(b.right() - 2.0, b.bottom() - 3.5)], st);
+    // Outward arrow
+    p.line_segment([egui::pos2(b.center().x - 0.5, b.center().y + 0.5), egui::pos2(b.right(), b.top())], st);
+    p.line_segment([egui::pos2(b.right() - 3.5, b.top()), egui::pos2(b.right(), b.top())], st);
+    p.line_segment([egui::pos2(b.right(), b.top()), egui::pos2(b.right(), b.top() + 3.5)], st);
+    resp.on_hover_text(tooltip)
+}
+
+/// Drawn minimal vector close icon.
+fn draw_close_icon_btn(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+    let hov_t = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.10);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(rect, 3.0, lerp_color(ONYX, BASALT_HOVER, hov_t));
+    }
+    let c = lerp_color(STONE, MARBLE, hov_t);
+    let st = egui::Stroke::new(1.25_f32, c);
+    let b = rect.shrink(5.2);
+    ui.painter().line_segment([b.left_top(), b.right_bottom()], st);
+    ui.painter().line_segment([b.right_top(), b.left_bottom()], st);
+    resp.on_hover_text(tooltip)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,11 +190,18 @@ struct PreviewTarget {
     max_width: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropTarget {
+    Insert { zone: PanelPlacement, index: usize },
+    CenterTab { index: usize },
+    OsWindow,
+}
+
 #[derive(Clone, Copy)]
 enum PanelAction {
     Place(PanelId, PanelPlacement),
+    Insert(PanelId, PanelPlacement, usize),
     Hide(PanelId),
-    Move(PanelId, isize),
     StartDrag(PanelId),
 }
 
@@ -116,6 +209,7 @@ pub struct PcStudioState {
     pub config: StudioConfig,
     pub monitors: Vec<MonitorInfo>,
     pub windows: Vec<WindowInfo>,
+    pub selected_window_hwnd: isize,
     pub probe: EncoderProbeResult,
     pub engine: PcStreamEngine,
     pub audio_controls: Arc<PcAudioControls>,
@@ -132,6 +226,18 @@ pub struct PcStudioState {
     pub game_mode: bool,
     pub settings_tab: SettingsTab,
     dragging_panel: Option<PanelId>,
+    drag_target: Option<DropTarget>,
+    drag_ghost_pos: Option<egui::Pos2>,
+    drag_gap_anim: f32,
+    last_gap_key: Option<(PanelPlacement, usize)>,
+    // Smooth micro-animation state
+    anim_rects: HashMap<PanelId, egui::Rect>,
+    anim_tab_x: Option<f32>,
+    anim_tab_w: Option<f32>,
+    smooth_desktop_peak: f32,
+    smooth_mic_peak: f32,
+    last_anim_tick: Instant,
+    splitter_dragging: bool,
     auto_stop_record_at: Option<Instant>,
     // Background sharp preview thread
     preview_target: Arc<Mutex<PreviewTarget>>,
@@ -147,6 +253,11 @@ impl PcStudioState {
         let config = StudioConfig::load();
         let monitors = enumerate_monitors();
         let windows = enumerate_windows();
+        let selected_window_hwnd = windows
+            .iter()
+            .find(|w| w.title == config.selected_window_title)
+            .map(|w| w.hwnd)
+            .unwrap_or(0);
         let probe = probe_encoders();
         let engine = PcStreamEngine::new();
         let audio_controls = Arc::new(PcAudioControls::default());
@@ -174,7 +285,7 @@ impl PcStudioState {
             active: config.is_panel_visible(PanelId::Preview),
             source_kind: config.source_kind,
             monitor: init_mon,
-            hwnd: 0,
+            hwnd: selected_window_hwnd,
             preview_fps: config.preview_fps.clamp(5, 60),
             max_width: config.preview_max_width,
         }));
@@ -232,6 +343,7 @@ impl PcStudioState {
             config,
             monitors,
             windows,
+            selected_window_hwnd,
             probe,
             engine,
             audio_controls,
@@ -248,6 +360,17 @@ impl PcStudioState {
             game_mode: false,
             settings_tab: SettingsTab::StreamKeys,
             dragging_panel: None,
+            drag_target: None,
+            drag_ghost_pos: None,
+            drag_gap_anim: 0.0,
+            last_gap_key: None,
+            anim_rects: HashMap::new(),
+            anim_tab_x: None,
+            anim_tab_w: None,
+            smooth_desktop_peak: 0.0,
+            smooth_mic_peak: 0.0,
+            last_anim_tick: Instant::now(),
+            splitter_dragging: false,
             auto_stop_record_at: None,
             preview_target,
             preview_frame,
@@ -300,16 +423,27 @@ impl PcStudioState {
     pub fn refresh_sources(&mut self) {
         self.monitors = enumerate_monitors();
         self.windows = enumerate_windows();
+        // Keep HWND synchronized by handle first, then title fallback
+        if let Some(w) = self.windows.iter().find(|w| w.hwnd == self.selected_window_hwnd) {
+            self.config.selected_window_title = w.title.clone();
+        } else if let Some(w) = self.windows.iter().find(|w| w.title == self.config.selected_window_title) {
+            self.selected_window_hwnd = w.hwnd;
+        } else {
+            self.selected_window_hwnd = 0;
+        }
         self.sync_preview_target();
     }
 
     fn sync_preview_target(&self) {
-        let hwnd = self
-            .windows
-            .iter()
-            .find(|w| w.title == self.config.selected_window_title)
-            .map(|w| w.hwnd)
-            .unwrap_or(0);
+        let hwnd = if self.selected_window_hwnd != 0 {
+            self.selected_window_hwnd
+        } else {
+            self.windows
+                .iter()
+                .find(|w| w.title == self.config.selected_window_title)
+                .map(|w| w.hwnd)
+                .unwrap_or(0)
+        };
         let mon = self
             .monitors
             .get(self.config.selected_monitor_idx)
@@ -408,23 +542,47 @@ impl PcStudioState {
             .collect()
     }
 
-    fn move_panel_in_zone(&mut self, id: PanelId, dir: isize) {
-        let zone = self.config.panel_placement(id);
-        let list = self.zone_panels(zone);
-        let Some(pos) = list.iter().position(|&p| p == id) else {
-            return;
-        };
-        let next = pos as isize + dir;
-        if next < 0 || (next as usize) >= list.len() {
-            return;
+    fn insert_panel_into_zone(&mut self, id: PanelId, zone: PanelPlacement, index: usize) {
+        // Build ordered list of OTHER panels currently visible in `zone`
+        let mut target_list: Vec<PanelId> = self
+            .config
+            .panel_order
+            .iter()
+            .copied()
+            .filter(|&p| p != id && self.config.is_panel_visible(p) && self.config.panel_placement(p) == zone)
+            .collect();
+        let clamped_idx = index.min(target_list.len());
+        target_list.insert(clamped_idx, id);
+
+        // Rebuild global panel_order keeping relative order of all other zones untouched
+        let mut new_order = Vec::with_capacity(self.config.panel_order.len());
+        let mut inserted_block = false;
+        for &p in &self.config.panel_order {
+            if p == id || (self.config.is_panel_visible(p) && self.config.panel_placement(p) == zone) {
+                if !inserted_block {
+                    new_order.extend_from_slice(&target_list);
+                    inserted_block = true;
+                }
+            } else {
+                new_order.push(p);
+            }
         }
-        let other = list[next as usize];
-        if let (Some(ia), Some(ib)) = (
-            self.config.panel_order.iter().position(|&p| p == id),
-            self.config.panel_order.iter().position(|&p| p == other),
-        ) {
-            self.config.panel_order.swap(ia, ib);
-            self.config.save();
+        if !inserted_block {
+            new_order.extend_from_slice(&target_list);
+        }
+        // Ensure all 10 panels exist
+        for p in PanelId::ALL {
+            if !new_order.contains(&p) {
+                new_order.push(p);
+            }
+        }
+        self.config.panel_order = new_order;
+        self.config.set_panel_placement(id, zone);
+        // Reset weight gracefully if entering a new zone
+        self.config.panel_weights.insert(id, 1.0);
+        self.config.save();
+        if id == PanelId::Preview {
+            self.sync_preview_target();
         }
     }
 
@@ -467,7 +625,7 @@ impl PcStudioState {
         if self.config.source_kind == CaptureSourceKind::Window
             && self.config.selected_window_title.trim().is_empty()
         {
-            self.status_message = "Select a game window first".to_string();
+            self.status_message = "Select a single window first".to_string();
             return;
         }
 
@@ -538,14 +696,21 @@ impl PcStudioState {
                 PanelAction::Place(id, placement) => {
                     self.config.set_panel_placement(id, placement);
                     self.dragging_panel = None;
+                    self.drag_target = None;
+                    self.drag_gap_anim = 0.0;
+                    self.last_gap_key = None;
                     changed = true;
+                }
+                PanelAction::Insert(id, zone, idx) => {
+                    self.insert_panel_into_zone(id, zone, idx);
+                    self.dragging_panel = None;
+                    self.drag_target = None;
+                    self.drag_gap_anim = 0.0;
+                    self.last_gap_key = None;
                 }
                 PanelAction::Hide(id) => {
                     self.config.set_panel_visible(id, false);
                     changed = true;
-                }
-                PanelAction::Move(id, dir) => {
-                    self.move_panel_in_zone(id, dir);
                 }
                 PanelAction::StartDrag(id) => {
                     self.dragging_panel = Some(id);
@@ -558,9 +723,26 @@ impl PcStudioState {
         }
     }
 
-    pub fn render(&mut self, ctx: &egui::Context) {
+    /// Computes frame-rate independent animation step and returns whether extra frames are needed.
+    pub fn render(&mut self, ctx: &egui::Context) -> bool {
         self.tick_metrics();
         self.sync_preview_target();
+
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_anim_tick).as_secs_f32().clamp(0.001, 0.05);
+        self.last_anim_tick = now;
+        let damp = 1.0 - (-18.0 * dt).exp();
+        let mut needs_anim_repaint = false;
+
+        // Smooth audio peak meters (instant attack, damped decay)
+        let raw_d = self.audio_controls.desktop_peak();
+        let raw_m = self.audio_controls.mic_peak();
+        let decay = (-9.0 * dt).exp();
+        self.smooth_desktop_peak = if raw_d >= self.smooth_desktop_peak { raw_d } else { self.smooth_desktop_peak * decay };
+        self.smooth_mic_peak = if raw_m >= self.smooth_mic_peak { raw_m } else { self.smooth_mic_peak * decay };
+        if self.smooth_desktop_peak > 0.01 || self.smooth_mic_peak > 0.01 {
+            needs_anim_repaint = true;
+        }
 
         // Auto-stop 3s quality test clip cleanly and open folder
         if let Some(deadline) = self.auto_stop_record_at {
@@ -687,14 +869,16 @@ impl PcStudioState {
                                 stats.last_status, mm, ss, stats.fps, stats.bitrate_kbps, stats.dropped_frames
                             )
                         } else if self.preview_dims.0 > 0 {
-                            let cap = if self.config.prefer_dxgi && self.probe.has_ddagrab {
+                            let mode_lbl = if self.config.source_kind == CaptureSourceKind::Window {
+                                "Window"
+                            } else if self.config.prefer_dxgi && self.probe.has_ddagrab {
                                 "DXGI"
                             } else {
                                 "GDI"
                             };
                             format!(
                                 "{} · Preview {}x{} @ {}f · {}",
-                                self.status_message, self.preview_dims.0, self.preview_dims.1, self.config.preview_fps, cap
+                                self.status_message, self.preview_dims.0, self.preview_dims.1, self.config.preview_fps, mode_lbl
                             )
                         } else {
                             self.status_message.clone()
@@ -709,8 +893,17 @@ impl PcStudioState {
         let left_ids = self.zone_panels(PanelPlacement::Left);
         let right_ids = self.zone_panels(PanelPlacement::Right);
         let bottom_ids = self.zone_panels(PanelPlacement::Bottom);
+        self.splitter_dragging = false;
 
-        // Main 4-Zone Modular Dock Canvas (Left / Center Tabs / Right / Bottom)
+        // Cancel drag on Escape
+        if self.dragging_panel.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.dragging_panel = None;
+            self.drag_target = None;
+            self.drag_gap_anim = 0.0;
+            self.last_gap_key = None;
+        }
+
+        // Main 4-Zone Modular Dock Canvas with smooth animated reflow & live drag-insertion gaps
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(OBSIDIAN).inner_margin(egui::Margin::same(6.0)))
             .show(ctx, |ui| {
@@ -735,8 +928,10 @@ impl PcStudioState {
 
                 let full = ui.available_rect_before_wrap();
                 let grip = 8.0_f32;
+                let pointer_opt = ctx.input(|i| i.pointer.latest_pos());
+                let drag_id = self.dragging_panel;
 
-                // Vertical partition: Upper row (Left | Center | Right) + Bottom dock
+                // Determine live outer rects
                 let has_upper = !left_ids.is_empty() || !center_ids.is_empty() || !right_ids.is_empty();
                 let (upper_rect, bottom_rect) = if bottom_ids.is_empty() {
                     (Some(full), None)
@@ -759,6 +954,7 @@ impl PcStudioState {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                     }
                     if resp.dragged() {
+                        self.splitter_dragging = true;
                         self.config.bottom_dock_height = (bh - resp.drag_delta().y).clamp(min_b, max_b);
                     }
                     if resp.drag_stopped() {
@@ -778,7 +974,11 @@ impl PcStudioState {
                     )
                 };
 
-                // Horizontal partition inside Upper row: Left | Center | Right
+                // Compute Left / Center / Right zone rects
+                let mut left_zone_rect: Option<egui::Rect> = None;
+                let mut right_zone_rect: Option<egui::Rect> = None;
+                let mut center_zone_rect: Option<egui::Rect> = None;
+
                 if let Some(up) = upper_rect {
                     let total_w = up.width().max(320.0);
                     let mut x_left = up.left();
@@ -789,10 +989,10 @@ impl PcStudioState {
                         let max_l = (total_w - 220.0).max(min_l);
                         let lw = self.config.left_dock_width.clamp(min_l, max_l);
                         let split_x = up.left() + lw;
-                        let lrect = egui::Rect::from_min_max(
+                        left_zone_rect = Some(egui::Rect::from_min_max(
                             up.left_top(),
                             egui::pos2(split_x - grip * 0.5, up.bottom()),
-                        );
+                        ));
                         if !center_ids.is_empty() || !right_ids.is_empty() {
                             let srect = egui::Rect::from_min_max(
                                 egui::pos2(split_x - grip * 0.5, up.top()),
@@ -804,6 +1004,7 @@ impl PcStudioState {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                             }
                             if resp.dragged() {
+                                self.splitter_dragging = true;
                                 self.config.left_dock_width = (lw + resp.drag_delta().x).clamp(min_l, max_l);
                             }
                             if resp.drag_stopped() {
@@ -812,8 +1013,6 @@ impl PcStudioState {
                             draw_v_splitter(ui, split_x, up.top(), up.bottom(), hot);
                             x_left = split_x + grip * 0.5;
                         }
-                        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(lrect));
-                        self.render_stacked_zone(&mut lui, &left_ids, &stats, false, &mut actions);
                     }
 
                     if !right_ids.is_empty() {
@@ -822,10 +1021,10 @@ impl PcStudioState {
                         let max_r = (avail - 190.0).max(min_r);
                         let rw = self.config.right_dock_width.clamp(min_r, max_r);
                         let split_x = x_right - rw;
-                        let rrect = egui::Rect::from_min_max(
+                        right_zone_rect = Some(egui::Rect::from_min_max(
                             egui::pos2(split_x + grip * 0.5, up.top()),
                             up.right_bottom(),
-                        );
+                        ));
                         if !center_ids.is_empty() {
                             let srect = egui::Rect::from_min_max(
                                 egui::pos2(split_x - grip * 0.5, up.top()),
@@ -837,6 +1036,7 @@ impl PcStudioState {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                             }
                             if resp.dragged() {
+                                self.splitter_dragging = true;
                                 self.config.right_dock_width = (rw - resp.drag_delta().x).clamp(min_r, max_r);
                             }
                             if resp.drag_stopped() {
@@ -845,96 +1045,178 @@ impl PcStudioState {
                             draw_v_splitter(ui, split_x, up.top(), up.bottom(), hot);
                             x_right = split_x - grip * 0.5;
                         }
-                        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(rrect));
-                        self.render_stacked_zone(&mut rui, &right_ids, &stats, false, &mut actions);
                     }
 
                     if !center_ids.is_empty() && x_right > x_left + 40.0 {
-                        let crect = egui::Rect::from_min_max(
+                        center_zone_rect = Some(egui::Rect::from_min_max(
                             egui::pos2(x_left, up.top()),
                             egui::pos2(x_right, up.bottom()),
-                        );
-                        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(crect));
-                        self.render_center_tabs(&mut cui, &center_ids, &stats, &mut actions);
-                    } else if center_ids.is_empty() && left_ids.is_empty() && right_ids.is_empty() {
-                        let mut eui = ui.new_child(egui::UiBuilder::new().max_rect(up));
-                        eui.centered_and_justified(|ui| {
-                            ui.label(egui::RichText::new("No panels docked in this section. Open Panels menu to add or dock back.").color(STONE));
-                        });
+                        ));
                     }
                 }
 
-                // Bottom horizontal row of panels with draggable column splitters between EVERY pair
+                // Compute live drag target BEFORE laying out panels so siblings SLIDE APART smoothly!
+                let pop_pill_rect = egui::Rect::from_center_size(
+                    egui::pos2(full.center().x, full.top() + 26.0),
+                    egui::vec2(210.0, 32.0),
+                );
+                if let Some(_dragged) = drag_id {
+                    needs_anim_repaint = true;
+                    let target = compute_live_drop_target(
+                        full,
+                        pop_pill_rect,
+                        ctx.screen_rect(),
+                        pointer_opt,
+                        left_zone_rect,
+                        &left_ids,
+                        right_zone_rect,
+                        &right_ids,
+                        bottom_rect,
+                        &bottom_ids,
+                        center_zone_rect,
+                        &center_ids,
+                    );
+                    self.drag_target = target;
+                    let new_gap_key = match target {
+                        Some(DropTarget::Insert { zone, index }) => Some((zone, index)),
+                        Some(DropTarget::CenterTab { index }) => Some((PanelPlacement::Center, index)),
+                        _ => None,
+                    };
+                    if new_gap_key != self.last_gap_key {
+                        self.last_gap_key = new_gap_key;
+                        self.drag_gap_anim = 0.25;
+                    }
+                    self.drag_gap_anim = lerp_f32(self.drag_gap_anim, 1.0, damp);
+                }
+
+                let active_gap = self.drag_target;
+                let gap_t = self.drag_gap_anim;
+
+                // Render Left, Right, Bottom, Center with LIVE gap insertion & animated rects!
+                if let Some(lr) = left_zone_rect {
+                    let gap_idx = match active_gap {
+                        Some(DropTarget::Insert { zone: PanelPlacement::Left, index }) => Some((index, gap_t)),
+                        _ => None,
+                    };
+                    let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(lr));
+                    if self.render_animated_zone(&mut lui, PanelPlacement::Left, &left_ids, &stats, false, gap_idx, damp, &mut actions) {
+                        needs_anim_repaint = true;
+                    }
+                }
+                if let Some(rr) = right_zone_rect {
+                    let gap_idx = match active_gap {
+                        Some(DropTarget::Insert { zone: PanelPlacement::Right, index }) => Some((index, gap_t)),
+                        _ => None,
+                    };
+                    let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(rr));
+                    if self.render_animated_zone(&mut rui, PanelPlacement::Right, &right_ids, &stats, false, gap_idx, damp, &mut actions) {
+                        needs_anim_repaint = true;
+                    }
+                }
                 if let Some(br) = bottom_rect {
+                    let gap_idx = match active_gap {
+                        Some(DropTarget::Insert { zone: PanelPlacement::Bottom, index }) => Some((index, gap_t)),
+                        _ => None,
+                    };
                     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(br));
-                    self.render_stacked_zone(&mut bui, &bottom_ids, &stats, true, &mut actions);
+                    if self.render_animated_zone(&mut bui, PanelPlacement::Bottom, &bottom_ids, &stats, true, gap_idx, damp, &mut actions) {
+                        needs_anim_repaint = true;
+                    }
+                }
+                if let Some(cr) = center_zone_rect {
+                    let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(cr));
+                    if self.render_center_tabs(&mut cui, &center_ids, &stats, damp, &mut actions) {
+                        needs_anim_repaint = true;
+                    }
                 }
 
-                // Live Drag-and-Drop Zone Overlay (drag any panel header to Left / Right / Bottom / Center!)
-                if let Some(dragged) = self.dragging_panel {
-                    let pointer = ctx.input(|i| i.pointer.hover_pos());
-                    let released = ctx.input(|i| i.pointer.any_released());
-                    let edge_w = (full.width() * 0.22).clamp(90.0, 200.0);
-                    let edge_h = (full.height() * 0.24).clamp(80.0, 170.0);
-
-                    let zones = [
-                        (
-                            PanelPlacement::Left,
-                            "LEFT",
-                            egui::Rect::from_min_max(full.left_top(), egui::pos2(full.left() + edge_w, full.bottom() - edge_h)),
-                        ),
-                        (
-                            PanelPlacement::Right,
-                            "RIGHT",
-                            egui::Rect::from_min_max(egui::pos2(full.right() - edge_w, full.top()), egui::pos2(full.right(), full.bottom() - edge_h)),
-                        ),
-                        (
-                            PanelPlacement::Bottom,
-                            "BOTTOM",
-                            egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - edge_h), full.right_bottom()),
-                        ),
-                        (
-                            PanelPlacement::Center,
-                            "CENTER TAB",
-                            egui::Rect::from_min_max(
-                                egui::pos2(full.left() + edge_w + 6.0, full.top() + 6.0),
-                                egui::pos2(full.right() - edge_w - 6.0, full.bottom() - edge_h - 6.0),
-                            ),
-                        ),
-                    ];
+                // Subtle live edge indicators & magnetic "Pop Out OS Window" badge while holding a panel
+                if let Some(dragged) = drag_id {
                     let p = ui.painter();
-                    let mut target_zone = None;
-                    for (pl, lbl, zr) in zones {
-                        let hovered = pointer.is_some_and(|pt| zr.contains(pt));
-                        if hovered {
-                            target_zone = Some(pl);
-                        }
-                        let fill = if hovered {
-                            egui::Color32::from_rgba_unmultiplied(245, 243, 238, 42)
+                    let show_edge = |rect: egui::Rect, lbl: &str, active: bool| {
+                        let fill = if active {
+                            egui::Color32::from_rgba_unmultiplied(245, 243, 238, 36)
                         } else {
-                            egui::Color32::from_rgba_unmultiplied(10, 10, 10, 140)
+                            egui::Color32::from_rgba_unmultiplied(15, 15, 15, 130)
                         };
-                        let stroke = egui::Stroke::new(if hovered { 2.0 } else { 1.0 }, if hovered { MARBLE } else { STRONG_LINE });
-                        p.rect_filled(zr, 6.0, fill);
-                        p.rect_stroke(zr, 6.0, stroke);
-                        p.text(
-                            zr.center(),
-                            egui::Align2::CENTER_CENTER,
-                            format!("Drop {lbl}"),
-                            egui::FontId::proportional(13.0),
-                            if hovered { MARBLE } else { STONE },
-                        );
+                        let stroke = egui::Stroke::new(if active { 1.8 } else { 1.0 }, if active { MARBLE } else { STRONG_LINE });
+                        p.rect_filled(rect, 6.0, fill);
+                        p.rect_stroke(rect, 6.0, stroke);
+                        p.text(rect.center(), egui::Align2::CENTER_CENTER, lbl, egui::FontId::proportional(11.5), if active { MARBLE } else { STONE });
+                    };
+
+                    // Show edge create strips only if that zone is currently empty
+                    if left_zone_rect.is_none() {
+                        let er = egui::Rect::from_min_max(full.left_top(), egui::pos2(full.left() + 72.0, full.bottom()));
+                        let hot = matches!(active_gap, Some(DropTarget::Insert { zone: PanelPlacement::Left, .. }));
+                        show_edge(er, "LEFT", hot);
                     }
-                    if released {
-                        if let Some(pl) = target_zone {
-                            actions.push(PanelAction::Place(dragged, pl));
+                    if right_zone_rect.is_none() {
+                        let er = egui::Rect::from_min_max(egui::pos2(full.right() - 72.0, full.top()), full.right_bottom());
+                        let hot = matches!(active_gap, Some(DropTarget::Insert { zone: PanelPlacement::Right, .. }));
+                        show_edge(er, "RIGHT", hot);
+                    }
+                    if bottom_rect.is_none() {
+                        let er = egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - 72.0), full.right_bottom());
+                        let hot = matches!(active_gap, Some(DropTarget::Insert { zone: PanelPlacement::Bottom, .. }));
+                        show_edge(er, "BOTTOM", hot);
+                    }
+                    if center_zone_rect.is_none() {
+                        let er = egui::Rect::from_center_size(full.center(), egui::vec2(150.0, 56.0));
+                        let hot = matches!(active_gap, Some(DropTarget::CenterTab { .. }));
+                        show_edge(er, "CENTER TAB", hot);
+                    }
+
+                    // Top magnetic OS Window pop-out pill
+                    let os_hot = matches!(active_gap, Some(DropTarget::OsWindow));
+                    show_edge(pop_pill_rect, "Drop for OS Window", os_hot);
+
+                    // Ghost card smoothly following cursor
+                    if let Some(pt) = pointer_opt {
+                        let ghost_pos = self
+                            .drag_ghost_pos
+                            .map(|gp| egui::pos2(lerp_f32(gp.x, pt.x, (damp * 1.6).min(1.0)), lerp_f32(gp.y, pt.y, (damp * 1.6).min(1.0))))
+                            .unwrap_or(pt);
+                        self.drag_ghost_pos = Some(ghost_pos);
+                        let gr = egui::Rect::from_center_size(ghost_pos + egui::vec2(0.0, 18.0), egui::vec2(150.0, 34.0));
+                        p.rect_filled(gr, 5.0, egui::Color32::from_rgba_unmultiplied(16, 16, 16, 225));
+                        p.rect_stroke(gr, 5.0, egui::Stroke::new(1.5, MARBLE));
+                        let tag = match active_gap {
+                            Some(DropTarget::OsWindow) => format!("{}  ->  OS Window", dragged.short_label()),
+                            Some(DropTarget::CenterTab { .. }) => format!("{}  ->  Center", dragged.short_label()),
+                            Some(DropTarget::Insert { zone, .. }) => format!("{}  ->  {}", dragged.short_label(), zone.label()),
+                            None => dragged.label().to_string(),
+                        };
+                        p.text(gr.center(), egui::Align2::CENTER_CENTER, tag, egui::FontId::proportional(11.5), MARBLE);
+                    }
+
+                    // Commit drop on mouse release!
+                    if ctx.input(|i| i.pointer.any_released()) {
+                        match active_gap {
+                            Some(DropTarget::Insert { zone, index }) => {
+                                actions.push(PanelAction::Insert(dragged, zone, index));
+                            }
+                            Some(DropTarget::CenterTab { index }) => {
+                                actions.push(PanelAction::Insert(dragged, PanelPlacement::Center, index));
+                            }
+                            Some(DropTarget::OsWindow) => {
+                                actions.push(PanelAction::Place(dragged, PanelPlacement::OsWindow));
+                            }
+                            None => {
+                                self.dragging_panel = None;
+                                self.drag_target = None;
+                                self.drag_ghost_pos = None;
+                                self.drag_gap_anim = 0.0;
+                                self.last_gap_key = None;
+                            }
                         }
-                        self.dragging_panel = None;
                     }
+                } else {
+                    self.drag_ghost_pos = None;
                 }
             });
 
-        // In-App Floating Windows (drag & resize anywhere inside Livora)
+        // In-App Floating Windows (drag header directly into dock OR click pop-out icon for OS window!)
         if !self.game_mode {
             let float_ids = self.zone_panels(PanelPlacement::Float);
             for id in float_ids {
@@ -947,7 +1229,7 @@ impl PcStudioState {
                     .default_size(id.default_window_size())
                     .frame(floating_window_frame())
                     .show(ctx, |ui| {
-                        self.render_panel_header(ui, id, 0, 1, &mut actions, false);
+                        self.render_panel_header(ui, id, &mut actions, true, true);
                         ui.separator();
                         self.render_panel_content(ui, id, &stats);
                     });
@@ -956,7 +1238,7 @@ impl PcStudioState {
                 }
             }
 
-            // TRUE Standalone OS Windows (drag ANYWHERE across your screen or 2nd monitor!)
+            // TRUE Standalone OS Windows (drag anywhere across screen or 2nd monitor!)
             let os_ids = self.zone_panels(PanelPlacement::OsWindow);
             for id in os_ids {
                 let vp_id = egui::ViewportId::from_hash_of(("livora_os_vp", id));
@@ -978,13 +1260,11 @@ impl PcStudioState {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new(id.label()).strong().color(MARBLE));
                                 ui.separator();
-                                ui.label(egui::RichText::new("Dock:").small().color(STONE));
                                 for (pl, lbl) in [
                                     (PanelPlacement::Center, "Center"),
                                     (PanelPlacement::Left, "Left"),
                                     (PanelPlacement::Right, "Right"),
                                     (PanelPlacement::Bottom, "Bottom"),
-                                    (PanelPlacement::Float, "Float"),
                                 ] {
                                     if subtle_btn(ui, lbl).clicked() {
                                         vp_actions.push(PanelAction::Place(id, pl));
@@ -1003,6 +1283,7 @@ impl PcStudioState {
         }
 
         self.apply_actions(actions);
+        needs_anim_repaint
     }
 
     fn render_center_tabs(
@@ -1010,8 +1291,10 @@ impl PcStudioState {
         ui: &mut egui::Ui,
         ids: &[PanelId],
         stats: &livora_capture::PcStreamStats,
+        damp: f32,
         actions: &mut Vec<PanelAction>,
-    ) {
+    ) -> bool {
+        let mut animating = false;
         let rect = ui.available_rect_before_wrap();
         ui.painter().rect_filled(rect, 6.0, ONYX);
         ui.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.0_f32, HAIRLINE));
@@ -1022,53 +1305,120 @@ impl PcStudioState {
             self.config.active_center_tab = ids[0];
         }
         let active = self.config.active_center_tab;
-        let active_idx = ids.iter().position(|&p| p == active).unwrap_or(0);
 
+        let mut active_tab_rect: Option<egui::Rect> = None;
         child.horizontal(|ui| {
             for &id in ids {
-                let resp = nav_tab(ui, id.short_label(), id == active);
+                let is_act = id == active;
+                let color = if is_act { MARBLE } else { STONE };
+                let resp = ui.add(
+                    egui::Button::new(egui::RichText::new(id.short_label()).color(color).size(12.0))
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(egui::Stroke::NONE)
+                        .sense(egui::Sense::click_and_drag())
+                        .min_size(egui::vec2(0.0, 24.0)),
+                );
+                if resp.drag_started() {
+                    actions.push(PanelAction::StartDrag(id));
+                }
                 if resp.clicked() {
                     self.config.active_center_tab = id;
                     self.config.save();
                 }
+                if is_act {
+                    active_tab_rect = Some(resp.rect);
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.render_panel_actions_right(ui, active, active_idx, ids.len(), actions);
+                if draw_close_icon_btn(ui, "Hide").clicked() {
+                    actions.push(PanelAction::Hide(active));
+                }
+                if draw_pop_icon_btn(ui, "Pop out OS window").clicked() {
+                    actions.push(PanelAction::Place(active, PanelPlacement::OsWindow));
+                }
             });
         });
+
+        // Smooth sliding underline indicator across Center tabs!
+        if let Some(tr) = active_tab_rect {
+            let tx = tr.left() + 4.0;
+            let tw = (tr.width() - 8.0).max(12.0);
+            let cur_x = self.anim_tab_x.unwrap_or(tx);
+            let cur_w = self.anim_tab_w.unwrap_or(tw);
+            let nx = lerp_f32(cur_x, tx, damp);
+            let nw = lerp_f32(cur_w, tw, damp);
+            if (nx - tx).abs() > 0.5 || (nw - tw).abs() > 0.5 {
+                animating = true;
+            }
+            self.anim_tab_x = Some(nx);
+            self.anim_tab_w = Some(nw);
+            let y = tr.bottom() - 1.0;
+            child.painter().line_segment(
+                [egui::pos2(nx, y), egui::pos2(nx + nw, y)],
+                egui::Stroke::new(1.8_f32, MARBLE),
+            );
+        }
+
         child.add_space(3.0);
         let avail = child.available_rect_before_wrap();
         let mut body = child.new_child(egui::UiBuilder::new().max_rect(avail));
         self.render_panel_content(&mut body, active, stats);
+        animating
     }
 
-    fn render_stacked_zone(
+    fn render_animated_zone(
         &mut self,
         ui: &mut egui::Ui,
+        _zone: PanelPlacement,
         ids: &[PanelId],
         stats: &livora_capture::PcStreamStats,
         horizontal: bool,
+        gap_info: Option<(usize, f32)>,
+        damp: f32,
         actions: &mut Vec<PanelAction>,
-    ) {
+    ) -> bool {
+        let mut animating = false;
         let full = ui.available_rect_before_wrap();
         ui.painter().rect_filled(full, 6.0, ONYX);
         ui.painter().rect_stroke(full, 6.0, egui::Stroke::new(1.0_f32, HAIRLINE));
         let inner = full.shrink(6.0);
         if ids.is_empty() {
-            return;
+            return false;
         }
         let grip = 10.0_f32;
+        let gap_span = match gap_info {
+            Some((_, t)) => (if horizontal { 72.0 } else { 58.0 }) * t.clamp(0.0, 1.0),
+            None => 0.0,
+        };
+        let total_span = if horizontal { inner.width() } else { inner.height() };
+        let usable = (total_span - grip * (ids.len().saturating_sub(1) as f32) - gap_span).max(60.0);
         let weights: Vec<f32> = ids.iter().map(|&id| self.config.panel_weight(id)).collect();
         let total_weight: f32 = weights.iter().sum::<f32>().max(0.1);
-        let usable = if horizontal {
-            (inner.width() - grip * (ids.len().saturating_sub(1) as f32)).max(60.0)
-        } else {
-            (inner.height() - grip * (ids.len().saturating_sub(1) as f32)).max(60.0)
-        };
 
+        // Compute target rects while sliding siblings apart at `gap_info`!
         let mut cursor = if horizontal { inner.left() } else { inner.top() };
+        let mut gap_rect: Option<egui::Rect> = None;
+        let mut targets: Vec<(PanelId, egui::Rect)> = Vec::with_capacity(ids.len());
+
         for (i, &id) in ids.iter().enumerate() {
-            let span = (usable * (weights[i] / total_weight)).max(50.0);
+            if let Some((gi, _)) = gap_info {
+                if gi == i && gap_span > 2.0 {
+                    gap_rect = Some(if horizontal {
+                        egui::Rect::from_min_max(
+                            egui::pos2(cursor, inner.top()),
+                            egui::pos2(cursor + gap_span, inner.bottom()),
+                        )
+                    } else {
+                        egui::Rect::from_min_max(
+                            egui::pos2(inner.left(), cursor),
+                            egui::pos2(inner.right(), cursor + gap_span),
+                        )
+                    });
+                    cursor += gap_span;
+                }
+            }
+
+            let span = (usable * (weights[i] / total_weight)).max(44.0);
             let rect = if horizontal {
                 egui::Rect::from_min_max(
                     egui::pos2(cursor, inner.top()),
@@ -1080,14 +1430,9 @@ impl PcStudioState {
                     egui::pos2(inner.right(), (cursor + span).min(inner.bottom())),
                 )
             };
-            let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-            self.render_panel_header(&mut pui, id, i, ids.len(), actions, true);
-            pui.add_space(2.0);
-            let body_rect = pui.available_rect_before_wrap();
-            let mut bui = pui.new_child(egui::UiBuilder::new().max_rect(body_rect));
-            self.render_panel_content(&mut bui, id, stats);
-
+            targets.push((id, rect));
             cursor += span;
+
             if i + 1 < ids.len() {
                 let next_id = ids[i + 1];
                 let mid = cursor + grip * 0.5;
@@ -1116,6 +1461,7 @@ impl PcStudioState {
                     });
                 }
                 if resp.dragged() {
+                    self.splitter_dragging = true;
                     let px = if horizontal { resp.drag_delta().x } else { resp.drag_delta().y };
                     let dw = (px / usable) * total_weight;
                     let wa = self.config.panel_weight(id);
@@ -1138,77 +1484,127 @@ impl PcStudioState {
                 cursor += grip;
             }
         }
+
+        // Trailing gap after last panel
+        if let Some((gi, _)) = gap_info {
+            if gi >= ids.len() && gap_span > 2.0 {
+                gap_rect = Some(if horizontal {
+                    egui::Rect::from_min_max(
+                        egui::pos2((inner.right() - gap_span).max(inner.left()), inner.top()),
+                        inner.right_bottom(),
+                    )
+                } else {
+                    egui::Rect::from_min_max(
+                        egui::pos2(inner.left(), (inner.bottom() - gap_span).max(inner.top())),
+                        inner.right_bottom(),
+                    )
+                });
+            }
+        }
+
+        // Paint live open insertion slot where siblings moved aside!
+        if let Some(gr) = gap_rect {
+            let p = ui.painter();
+            let slot = gr.shrink(2.0);
+            p.rect_filled(slot, 5.0, egui::Color32::from_rgba_unmultiplied(245, 243, 238, 22));
+            p.rect_stroke(slot, 5.0, egui::Stroke::new(1.5, MARBLE));
+        }
+
+        // Animate & render every panel in this zone
+        for (id, target_rect) in targets {
+            let draw_rect = if self.splitter_dragging {
+                self.anim_rects.insert(id, target_rect);
+                target_rect
+            } else if let Some(&prev) = self.anim_rects.get(&id) {
+                if rect_close(prev, target_rect) {
+                    self.anim_rects.insert(id, target_rect);
+                    target_rect
+                } else {
+                    animating = true;
+                    let nr = lerp_rect(prev, target_rect, damp);
+                    self.anim_rects.insert(id, nr);
+                    nr
+                }
+            } else {
+                self.anim_rects.insert(id, target_rect);
+                target_rect
+            };
+
+            let dimmed = self.dragging_panel == Some(id);
+            let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(draw_rect));
+            self.render_panel_header(&mut pui, id, actions, true, false);
+            pui.add_space(2.0);
+            let body_rect = pui.available_rect_before_wrap();
+            let mut bui = pui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+            self.render_panel_content(&mut bui, id, stats);
+            if dimmed {
+                ui.painter().rect_filled(
+                    draw_rect,
+                    4.0,
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+                );
+            }
+        }
+        animating
     }
 
     fn render_panel_header(
         &self,
         ui: &mut egui::Ui,
         id: PanelId,
-        idx: usize,
-        total: usize,
         actions: &mut Vec<PanelAction>,
         draggable: bool,
+        is_float: bool,
     ) {
         ui.horizontal(|ui| {
-            let lbl = ui.add(
-                egui::Label::new(
-                    egui::RichText::new(id.short_label().to_uppercase())
-                        .small()
-                        .strong()
-                        .color(STONE),
-                )
-                .sense(if draggable {
-                    egui::Sense::drag()
-                } else {
-                    egui::Sense::hover()
-                }),
+            // Entire left label area acts as a smooth hold-and-drag handle (no bulky Dock dropdown!)
+            let text = if is_float {
+                "Drag to dock"
+            } else {
+                id.short_label()
+            };
+            let handle_w = (ui.available_width() - 44.0).max(40.0);
+            let (hr, hresp) = ui.allocate_exact_size(egui::vec2(handle_w, 18.0), if draggable {
+                egui::Sense::drag()
+            } else {
+                egui::Sense::hover()
+            });
+            let hov_t = ui.ctx().animate_bool_with_time(hresp.id.with("h"), hresp.hovered(), 0.10);
+            if draggable && hresp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if draggable && hresp.drag_started() {
+                actions.push(PanelAction::StartDrag(id));
+            }
+            let title_col = lerp_color(STONE, MARBLE, hov_t);
+            ui.painter().text(
+                egui::pos2(hr.left() + 1.0, hr.center().y),
+                egui::Align2::LEFT_CENTER,
+                text.to_uppercase(),
+                egui::FontId::proportional(10.0),
+                title_col,
             );
+            // Subtle drag-grip ticks on hover
+            if draggable && hov_t > 0.05 {
+                let gx = hr.left() + (text.len() as f32 * 6.8) + 8.0;
+                if gx + 12.0 < hr.right() {
+                    let gc = egui::Color32::from_rgba_unmultiplied(143, 139, 132, (hov_t * 170.0) as u8);
+                    ui.painter().line_segment([egui::pos2(gx, hr.center().y - 2.0), egui::pos2(gx + 10.0, hr.center().y - 2.0)], egui::Stroke::new(1.0, gc));
+                    ui.painter().line_segment([egui::pos2(gx, hr.center().y + 2.0), egui::pos2(gx + 10.0, hr.center().y + 2.0)], egui::Stroke::new(1.0, gc));
+                }
+            }
             if draggable {
-                if lbl.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                }
-                if lbl.drag_started() {
-                    actions.push(PanelAction::StartDrag(id));
-                }
-                lbl.on_hover_text("Drag onto Left, Right, Bottom, or Center to move");
+                hresp.on_hover_text("Hold and drag to any section or outside window");
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.render_panel_actions_right(ui, id, idx, total, actions);
+                if draw_close_icon_btn(ui, "Hide").clicked() {
+                    actions.push(PanelAction::Hide(id));
+                }
+                if draw_pop_icon_btn(ui, "Pop out OS window").clicked() {
+                    actions.push(PanelAction::Place(id, PanelPlacement::OsWindow));
+                }
             });
         });
-    }
-
-    fn render_panel_actions_right(
-        &self,
-        ui: &mut egui::Ui,
-        id: PanelId,
-        idx: usize,
-        total: usize,
-        actions: &mut Vec<PanelAction>,
-    ) {
-        if subtle_btn(ui, "×").on_hover_text("Hide panel").clicked() {
-            actions.push(PanelAction::Hide(id));
-        }
-        let cur = self.config.panel_placement(id);
-        ui.menu_button(egui::RichText::new("Dock").color(STONE).size(10.5), |ui| {
-            for pl in PanelPlacement::ALL {
-                if ui.selectable_label(cur == pl, pl.label()).clicked() {
-                    actions.push(PanelAction::Place(id, pl));
-                    ui.close_menu();
-                }
-            }
-            ui.separator();
-            if ui.button("Hide").clicked() {
-                actions.push(PanelAction::Hide(id));
-                ui.close_menu();
-            }
-        });
-        if idx + 1 < total && subtle_btn(ui, ">").on_hover_text("Move next").clicked() {
-            actions.push(PanelAction::Move(id, 1));
-        }
-        if idx > 0 && subtle_btn(ui, "<").on_hover_text("Move prev").clicked() {
-            actions.push(PanelAction::Move(id, -1));
-        }
     }
 
     fn render_panel_content(
@@ -1269,22 +1665,29 @@ impl PcStudioState {
                 egui::Color32::WHITE,
             );
         } else {
+            let msg = if self.config.source_kind == CaptureSourceKind::Window {
+                "Pick an open window in Sources"
+            } else {
+                "Select a screen in Sources"
+            };
             ui.centered_and_justified(|ui| {
-                ui.label(egui::RichText::new("Select a Display or Game Window").color(STONE));
+                ui.label(egui::RichText::new(msg).color(STONE));
             });
         }
     }
 
     fn render_sources_body(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if pill_button(ui, "Display", self.config.source_kind == CaptureSourceKind::Display).clicked() {
+            if pill_button(ui, "Entire Screen", self.config.source_kind == CaptureSourceKind::Display).clicked() {
                 self.config.source_kind = CaptureSourceKind::Display;
                 self.config.save();
+                self.sync_preview_target();
             }
-            if pill_button(ui, "Window", self.config.source_kind == CaptureSourceKind::Window).clicked() {
+            if pill_button(ui, "Single Window", self.config.source_kind == CaptureSourceKind::Window).clicked() {
                 self.config.source_kind = CaptureSourceKind::Window;
                 self.refresh_sources();
                 self.config.save();
+                self.sync_preview_target();
             }
             if subtle_btn(ui, "Refresh").clicked() {
                 self.refresh_sources();
@@ -1312,6 +1715,7 @@ impl PcStudioState {
                             {
                                 self.config.selected_monitor_idx = m.index;
                                 self.config.save();
+                                self.sync_preview_target();
                             }
                         }
                     });
@@ -1330,28 +1734,38 @@ impl PcStudioState {
                 }
             }
             CaptureSourceKind::Window => {
-                let cur = if self.config.selected_window_title.is_empty() {
-                    "Choose window..."
-                } else {
-                    &self.config.selected_window_title
-                };
+                let cur = self
+                    .windows
+                    .iter()
+                    .find(|w| w.hwnd == self.selected_window_hwnd)
+                    .map(|w| w.display_title())
+                    .unwrap_or_else(|| "Choose open window...".to_string());
                 egui::ComboBox::from_id_salt("win_pick")
                     .selected_text(cur)
                     .width((ui.available_width() - 4.0).max(110.0))
                     .show_ui(ui, |ui| {
+                        if self.windows.is_empty() {
+                            ui.label(egui::RichText::new("No open windows found -- click Refresh").small().color(STONE));
+                        }
                         for w in &self.windows {
+                            let label = format!("{} ({}x{})", w.display_title(), w.width, w.height);
                             if ui
-                                .selectable_label(
-                                    self.config.selected_window_title == w.title,
-                                    format!("{} ({}x{})", w.title, w.width, w.height),
-                                )
+                                .selectable_label(self.selected_window_hwnd == w.hwnd, label)
                                 .clicked()
                             {
+                                self.selected_window_hwnd = w.hwnd;
                                 self.config.selected_window_title = w.title.clone();
                                 self.config.save();
+                                self.sync_preview_target();
                             }
                         }
                     });
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new("Isolated preview via PrintWindow (works even behind Livora).")
+                        .small()
+                        .color(STONE),
+                );
             }
         }
         ui.add_space(4.0);
@@ -1366,7 +1780,11 @@ impl PcStudioState {
                 if pill_button(ui, &name, self.config.active_scene == name).clicked() {
                     self.config.active_scene = name;
                     self.config.source_kind = kind;
+                    if kind == CaptureSourceKind::Window {
+                        self.refresh_sources();
+                    }
                     self.config.save();
+                    self.sync_preview_target();
                 }
             }
         });
@@ -1403,7 +1821,7 @@ impl PcStudioState {
             self.config.save();
         }
         ui.add(
-            egui::ProgressBar::new(self.audio_controls.desktop_peak())
+            egui::ProgressBar::new(self.smooth_desktop_peak)
                 .desired_height(3.0)
                 .fill(MARBLE),
         );
@@ -1437,7 +1855,7 @@ impl PcStudioState {
             self.config.save();
         }
         ui.add(
-            egui::ProgressBar::new(self.audio_controls.mic_peak())
+            egui::ProgressBar::new(self.smooth_mic_peak)
                 .desired_height(3.0)
                 .fill(egui::Color32::from_rgb(190, 186, 178)),
         );
@@ -1957,6 +2375,8 @@ impl PcStudioState {
                 });
             }
             SettingsTab::Layout => {
+                ui.label(egui::RichText::new("Hold and drag any panel header directly into Left, Right, Bottom, Center, or outside the window.").small().color(STONE));
+                ui.add_space(6.0);
                 ui.label(egui::RichText::new("WORKSPACE PRESETS").small().color(STONE));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -1993,40 +2413,6 @@ impl PcStudioState {
                         }
                     }
                 });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new("PANEL PLACEMENT (ANY PANEL ANYWHERE)").small().color(STONE));
-                ui.add_space(4.0);
-                for id in PanelId::ALL {
-                    let mut vis = self.config.is_panel_visible(id);
-                    let cur = self.config.panel_placement(id);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.checkbox(&mut vis, format!("{:<10}", id.short_label())).changed() {
-                            self.config.set_panel_visible(id, vis);
-                            self.config.save();
-                            if id == PanelId::Preview {
-                                self.sync_preview_target();
-                            }
-                        }
-                        for (pl, short) in [
-                            (PanelPlacement::Center, "Center"),
-                            (PanelPlacement::Left, "Left"),
-                            (PanelPlacement::Right, "Right"),
-                            (PanelPlacement::Bottom, "Bottom"),
-                            (PanelPlacement::Float, "Float"),
-                            (PanelPlacement::OsWindow, "OS Win"),
-                        ] {
-                            if pill_button(ui, short, cur == pl).clicked() {
-                                self.config.set_panel_placement(id, pl);
-                                self.config.save();
-                                if id == PanelId::Preview {
-                                    self.sync_preview_target();
-                                }
-                            }
-                        }
-                    });
-                }
             }
             SettingsTab::Hotkeys => {
                 for (k, d) in [
@@ -2127,7 +2513,7 @@ impl PcStudioState {
     fn render_scene_manager_body(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.new_scene_name).hint_text("New scene name").desired_width(140.0));
-            if pill_button(ui, "Display", self.new_scene_kind == CaptureSourceKind::Display).clicked() {
+            if pill_button(ui, "Screen", self.new_scene_kind == CaptureSourceKind::Display).clicked() {
                 self.new_scene_kind = CaptureSourceKind::Display;
             }
             if pill_button(ui, "Window", self.new_scene_kind == CaptureSourceKind::Window).clicked() {
@@ -2155,9 +2541,9 @@ impl PcStudioState {
             let active = self.config.active_scene == sc.name;
             ui.horizontal(|ui| {
                 let kind = if sc.source_kind == CaptureSourceKind::Display {
-                    "Display"
+                    "Entire Screen"
                 } else {
-                    "Window"
+                    "Single Window"
                 };
                 if pill_button(ui, &format!("{} ({kind})", sc.name), active).clicked() {
                     select_scene = Some((sc.name.clone(), sc.source_kind));
@@ -2170,7 +2556,11 @@ impl PcStudioState {
         if let Some((name, kind)) = select_scene {
             self.config.active_scene = name;
             self.config.source_kind = kind;
+            if kind == CaptureSourceKind::Window {
+                self.refresh_sources();
+            }
             self.config.save();
+            self.sync_preview_target();
         }
         if let Some(i) = remove_idx {
             let removed = self.config.scenes.remove(i);
@@ -2187,7 +2577,7 @@ impl PcStudioState {
     fn render_stats_body(&mut self, ui: &mut egui::Ui, stats: &livora_capture::PcStreamStats) {
         ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
         ui.label(format!("STATE   : {}", stats.last_status));
-        ui.label(format!("CAPTURE : {}", if self.config.prefer_dxgi && self.probe.has_ddagrab { "DXGI ddagrab" } else { "GDI gdigrab" }));
+        ui.label(format!("CAPTURE : {}", if self.config.source_kind == CaptureSourceKind::Window { "Single Window (PrintWindow)" } else if self.config.prefer_dxgi && self.probe.has_ddagrab { "DXGI ddagrab" } else { "GDI gdigrab" }));
         ui.label(format!("PREVIEW : {}x{} @ {}f", self.preview_dims.0, self.preview_dims.1, self.config.preview_fps));
         ui.label(format!("ENC     : {} ({})", self.effective_encoder_id(), self.config.encoder_preset.label()));
         ui.label(format!("RC/TUNE : {} / {}", self.config.rate_control.label(), self.config.latency_tune.label()));
@@ -2214,6 +2604,76 @@ impl PcStudioState {
         ui.label(egui::RichText::new(format!("FFmpeg : {}", if self.probe.ffmpeg_ready { "Detected" } else { "Missing" })).small().color(STONE));
         ui.label(egui::RichText::new(format!("DXGI   : {}", if self.probe.has_ddagrab { "ddagrab ready" } else { "GDI fallback" })).small().color(STONE));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_live_drop_target(
+    full: egui::Rect,
+    pop_pill: egui::Rect,
+    screen: egui::Rect,
+    pointer: Option<egui::Pos2>,
+    left_rect: Option<egui::Rect>,
+    left_ids: &[PanelId],
+    right_rect: Option<egui::Rect>,
+    right_ids: &[PanelId],
+    bottom_rect: Option<egui::Rect>,
+    bottom_ids: &[PanelId],
+    center_rect: Option<egui::Rect>,
+    center_ids: &[PanelId],
+) -> Option<DropTarget> {
+    let pt = pointer?;
+    if pop_pill.expand(12.0).contains(pt) || !screen.shrink(3.0).contains(pt) {
+        return Some(DropTarget::OsWindow);
+    }
+
+    // Direct insertion slot inside existing zones (causes neighbors to slide apart!)
+    if let Some(br) = bottom_rect {
+        if br.contains(pt) {
+            let frac = ((pt.x - br.left()) / br.width().max(1.0)).clamp(0.0, 1.0);
+            let idx = (frac * (bottom_ids.len() as f32 + 0.001)).round() as usize;
+            return Some(DropTarget::Insert {
+                zone: PanelPlacement::Bottom,
+                index: idx.min(bottom_ids.len()),
+            });
+        }
+    }
+    if let Some(lr) = left_rect {
+        if lr.contains(pt) {
+            let frac = ((pt.y - lr.top()) / lr.height().max(1.0)).clamp(0.0, 1.0);
+            let idx = (frac * (left_ids.len() as f32 + 0.001)).round() as usize;
+            return Some(DropTarget::Insert {
+                zone: PanelPlacement::Left,
+                index: idx.min(left_ids.len()),
+            });
+        }
+    }
+    if let Some(rr) = right_rect {
+        if rr.contains(pt) {
+            let frac = ((pt.y - rr.top()) / rr.height().max(1.0)).clamp(0.0, 1.0);
+            let idx = (frac * (right_ids.len() as f32 + 0.001)).round() as usize;
+            return Some(DropTarget::Insert {
+                zone: PanelPlacement::Right,
+                index: idx.min(right_ids.len()),
+            });
+        }
+    }
+
+    // Outer empty zone creation edges
+    if left_rect.is_none() && pt.x < full.left() + 86.0 {
+        return Some(DropTarget::Insert { zone: PanelPlacement::Left, index: 0 });
+    }
+    if right_rect.is_none() && pt.x > full.right() - 86.0 {
+        return Some(DropTarget::Insert { zone: PanelPlacement::Right, index: 0 });
+    }
+    if bottom_rect.is_none() && pt.y > full.bottom() - 86.0 {
+        return Some(DropTarget::Insert { zone: PanelPlacement::Bottom, index: 0 });
+    }
+
+    // Center tab drop
+    if center_rect.is_some_and(|cr| cr.contains(pt)) || center_rect.is_none() {
+        return Some(DropTarget::CenterTab { index: center_ids.len() });
+    }
+    None
 }
 
 fn draw_h_splitter(ui: &egui::Ui, x0: f32, x1: f32, y: f32, hot: bool) {

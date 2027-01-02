@@ -30,6 +30,43 @@ pub struct WindowInfo {
     pub height: u32,
 }
 
+impl WindowInfo {
+    /// Clean label for UI display without unrenderable emoji/tofu boxes.
+    /// Keeps the original `title` intact for FFmpeg `gdigrab title=...`.
+    pub fn display_title(&self) -> String {
+        let mut out = String::with_capacity(self.title.len());
+        let mut prev_space = false;
+        for c in self.title.chars() {
+            let code = c as u32;
+            let is_emoji_or_tofu = (0x1F000..=0x1FFFF).contains(&code)
+                || (0x2600..=0x27BF).contains(&code)
+                || (0x2B00..=0x2BFF).contains(&code)
+                || (0x2300..=0x23FF).contains(&code)
+                || code == 0xFE0F
+                || code == 0x200D
+                || code == 0x20E3;
+            if is_emoji_or_tofu {
+                continue;
+            }
+            if c.is_whitespace() {
+                if !prev_space && !out.is_empty() {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                out.push(c);
+                prev_space = false;
+            }
+        }
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            self.title.clone()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SystemMetrics {
     pub cpu_percent: f32,
@@ -73,6 +110,9 @@ mod ffi {
     pub const HALFTONE: i32 = 4;
     pub const CRYPTPROTECT_UI_FORBIDDEN: DWORD = 0x01;
     pub const SPI_GETWORKAREA: u32 = 0x0030;
+    pub const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+    pub const DWMWA_EXTENDED_FRAME_BOUNDS: DWORD = 9;
+    pub const DWMWA_CLOAKED: DWORD = 14;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -179,15 +219,29 @@ mod ffi {
         pub fn IsIconic(hwnd: HWND) -> BOOL;
         pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
         pub fn GetWindowTextW(hwnd: HWND, lp_string: LPWSTR, n_max_count: i32) -> i32;
+        pub fn GetClassNameW(hwnd: HWND, lp_class_name: LPWSTR, n_max_count: i32) -> i32;
+        pub fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut DWORD) -> DWORD;
         pub fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
         pub fn GetDC(hwnd: HWND) -> HDC;
         pub fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+        pub fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> BOOL;
+        pub fn IsWindow(hwnd: HWND) -> BOOL;
         pub fn SystemParametersInfoW(
             ui_action: u32,
             ui_param: u32,
             pv_param: *mut c_void,
             f_win_ini: u32,
         ) -> BOOL;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        pub fn DwmGetWindowAttribute(
+            hwnd: HWND,
+            dw_attribute: DWORD,
+            pv_attribute: *mut c_void,
+            cb_attribute: DWORD,
+        ) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -242,6 +296,7 @@ mod ffi {
         ) -> BOOL;
         pub fn GlobalMemoryStatusEx(lp_buffer: *mut MEMORYSTATUSEX) -> BOOL;
         pub fn GetCurrentProcess() -> HANDLE;
+        pub fn GetCurrentProcessId() -> DWORD;
         pub fn K32GetProcessMemoryInfo(
             process: HANDLE,
             ppsmem_counters: *mut PROCESS_MEMORY_COUNTERS,
@@ -363,20 +418,55 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     }
 }
 
-/// Enumerate visible top-level windows suitable for Game/Window capture.
+/// Enumerate visible, uncloaked top-level user windows suitable for Single Window capture.
+/// Filters out Livora itself, Livora's console, and system overlays.
 pub fn enumerate_windows() -> Vec<WindowInfo> {
     #[cfg(windows)]
     unsafe {
+        struct EnumCtx {
+            self_pid: u32,
+            out: Vec<WindowInfo>,
+        }
         unsafe extern "system" fn cb(hwnd: ffi::HWND, data: ffi::LPARAM) -> ffi::BOOL {
             if ffi::IsWindowVisible(hwnd) == 0 || ffi::IsIconic(hwnd) != 0 {
                 return 1;
             }
+            let ctx = &mut *(data as *mut EnumCtx);
+
+            // Skip Livora's own windows (prevents recursive hall-of-mirrors)
+            let mut pid: ffi::DWORD = 0;
+            ffi::GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == ctx.self_pid {
+                return 1;
+            }
+
+            // Skip DWM-cloaked background UWP / system windows
+            let mut cloaked: ffi::DWORD = 0;
+            if ffi::DwmGetWindowAttribute(
+                hwnd,
+                ffi::DWMWA_CLOAKED,
+                &mut cloaked as *mut ffi::DWORD as *mut core::ffi::c_void,
+                std::mem::size_of::<ffi::DWORD>() as ffi::DWORD,
+            ) == 0
+                && cloaked != 0
+            {
+                return 1;
+            }
+
             let len = ffi::GetWindowTextLengthW(hwnd);
             if len <= 0 {
                 return 1;
             }
+
+            // Prefer DWM extended frame bounds for accurate visual size (no invisible shadow border)
             let mut rect = ffi::RECT::default();
-            if ffi::GetWindowRect(hwnd, &mut rect) == 0 {
+            let got_dwm = ffi::DwmGetWindowAttribute(
+                hwnd,
+                ffi::DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut ffi::RECT as *mut core::ffi::c_void,
+                std::mem::size_of::<ffi::RECT>() as ffi::DWORD,
+            ) == 0;
+            if !got_dwm && ffi::GetWindowRect(hwnd, &mut rect) == 0 {
                 return 1;
             }
             let w = (rect.right - rect.left).max(0) as u32;
@@ -384,6 +474,22 @@ pub fn enumerate_windows() -> Vec<WindowInfo> {
             if w < 120 || h < 80 {
                 return 1;
             }
+
+            let mut cls_buf = [0u16; 64];
+            let cls_len = ffi::GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            let cls = if cls_len > 0 {
+                String::from_utf16_lossy(&cls_buf[..cls_len as usize])
+            } else {
+                String::new()
+            };
+            if cls == "Windows.UI.Core.CoreWindow"
+                || cls == "Progman"
+                || cls == "Shell_TrayWnd"
+                || cls == "WorkerW"
+            {
+                return 1;
+            }
+
             let mut buf = vec![0u16; (len as usize) + 1];
             let read = ffi::GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
             if read <= 0 {
@@ -392,15 +498,20 @@ pub fn enumerate_windows() -> Vec<WindowInfo> {
             let title = String::from_utf16_lossy(&buf[..read as usize])
                 .trim()
                 .to_string();
+            let lower = title.to_lowercase();
             if title.is_empty()
                 || title == "Program Manager"
                 || title == "Windows Input Experience"
+                || title == "Microsoft Text Input Application"
                 || title == "Settings"
+                || title == "Livora"
+                || title.starts_with("Livora — ")
+                || lower.contains("nvidia geforce overlay")
+                || lower.ends_with("livora-desktop.exe")
             {
                 return 1;
             }
-            let list = &mut *(data as *mut Vec<WindowInfo>);
-            list.push(WindowInfo {
+            ctx.out.push(WindowInfo {
                 hwnd: hwnd as isize,
                 title,
                 width: w,
@@ -408,10 +519,14 @@ pub fn enumerate_windows() -> Vec<WindowInfo> {
             });
             1
         }
-        let mut out: Vec<WindowInfo> = Vec::new();
-        ffi::EnumWindows(cb, &mut out as *mut Vec<WindowInfo> as ffi::LPARAM);
-        out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
-        out
+        let mut ctx = EnumCtx {
+            self_pid: ffi::GetCurrentProcessId(),
+            out: Vec::new(),
+        };
+        ffi::EnumWindows(cb, &mut ctx as *mut EnumCtx as ffi::LPARAM);
+        ctx.out
+            .sort_by(|a, b| a.display_title().to_lowercase().cmp(&b.display_title().to_lowercase()));
+        ctx.out
     }
     #[cfg(not(windows))]
     {
@@ -619,24 +734,155 @@ pub fn capture_region_thumbnail(
     }
 }
 
-/// Capture a thumbnail of a specific window by its HWND coordinates.
+/// Capture ONLY the specified window's own rendered surface using `PrintWindow`
+/// (`PW_RENDERFULLCONTENT`) so it shows accurately even when covered by Livora or another app.
+/// Falls back to window DC / screen region if `PrintWindow` fails.
 pub fn capture_window_thumbnail(hwnd: isize, max_width: u32) -> Option<PreviewFrame> {
     #[cfg(windows)]
     unsafe {
-        if hwnd == 0 {
+        let h = hwnd as ffi::HWND;
+        if hwnd == 0 || ffi::IsWindow(h) == 0 || ffi::IsIconic(h) != 0 {
             return None;
         }
         let mut rect = ffi::RECT::default();
-        if ffi::GetWindowRect(hwnd as ffi::HWND, &mut rect) == 0 {
+        if ffi::GetWindowRect(h, &mut rect) == 0 {
             return None;
         }
-        capture_region_thumbnail(
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            max_width,
-        )
+        let win_w = (rect.right - rect.left).max(0) as u32;
+        let win_h = (rect.bottom - rect.top).max(0) as u32;
+        if win_w < 16 || win_h < 16 {
+            return None;
+        }
+
+        let target_cap = if max_width == 0 { win_w } else { max_width };
+        let dst_w = win_w.min(target_cap).max(2) & !1;
+        let dst_h = if dst_w == (win_w & !1) {
+            win_h.max(2) & !1
+        } else {
+            (((win_h as u64) * (dst_w as u64)) / (win_w as u64)).max(2) as u32 & !1
+        };
+
+        let screen_dc = ffi::GetDC(core::ptr::null_mut());
+        if screen_dc.is_null() {
+            return None;
+        }
+        let src_dc = ffi::CreateCompatibleDC(screen_dc);
+        if src_dc.is_null() {
+            ffi::ReleaseDC(core::ptr::null_mut(), screen_dc);
+            return None;
+        }
+        let src_bmp = ffi::CreateCompatibleBitmap(screen_dc, win_w as i32, win_h as i32);
+        if src_bmp.is_null() {
+            ffi::DeleteDC(src_dc);
+            ffi::ReleaseDC(core::ptr::null_mut(), screen_dc);
+            return None;
+        }
+        let old_src = ffi::SelectObject(src_dc, src_bmp);
+
+        let printed = ffi::PrintWindow(h, src_dc, ffi::PW_RENDERFULLCONTENT) != 0;
+        let frame = if printed {
+            // Either read 1:1 directly from src_bmp or HALFTONE scale cleanly to dst_w x dst_h
+            let (read_dc, read_bmp, temp_dc, temp_bmp, old_temp) =
+                if dst_w == (win_w & !1) && dst_h == (win_h & !1) {
+                    (src_dc, src_bmp, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut())
+                } else {
+                    let tdc = ffi::CreateCompatibleDC(screen_dc);
+                    let tbmp = if !tdc.is_null() {
+                        ffi::CreateCompatibleBitmap(screen_dc, dst_w as i32, dst_h as i32)
+                    } else {
+                        core::ptr::null_mut()
+                    };
+                    if tdc.is_null() || tbmp.is_null() {
+                        if !tbmp.is_null() { ffi::DeleteObject(tbmp); }
+                        if !tdc.is_null() { ffi::DeleteDC(tdc); }
+                        ffi::SelectObject(src_dc, old_src);
+                        ffi::DeleteObject(src_bmp);
+                        ffi::DeleteDC(src_dc);
+                        ffi::ReleaseDC(core::ptr::null_mut(), screen_dc);
+                        return None;
+                    }
+                    let old_t = ffi::SelectObject(tdc, tbmp);
+                    ffi::SetStretchBltMode(tdc, ffi::HALFTONE);
+                    let ok = ffi::StretchBlt(
+                        tdc,
+                        0,
+                        0,
+                        dst_w as i32,
+                        dst_h as i32,
+                        src_dc,
+                        0,
+                        0,
+                        win_w as i32,
+                        win_h as i32,
+                        ffi::SRCCOPY,
+                    );
+                    if ok == 0 {
+                        ffi::SelectObject(tdc, old_t);
+                        ffi::DeleteObject(tbmp);
+                        ffi::DeleteDC(tdc);
+                        ffi::SelectObject(src_dc, old_src);
+                        ffi::DeleteObject(src_bmp);
+                        ffi::DeleteDC(src_dc);
+                        ffi::ReleaseDC(core::ptr::null_mut(), screen_dc);
+                        return None;
+                    }
+                    (tdc, tbmp, tdc, tbmp, old_t)
+                };
+
+            let mut bmi = ffi::BITMAPINFO {
+                bmi_header: ffi::BITMAPINFOHEADER {
+                    bi_size: std::mem::size_of::<ffi::BITMAPINFOHEADER>() as u32,
+                    bi_width: dst_w as i32,
+                    bi_height: -(dst_h as i32),
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: ffi::BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [ffi::RGBQUAD { blue: 0, green: 0, red: 0, reserved: 0 }],
+            };
+            let mut buf = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+            let lines = ffi::GetDIBits(
+                read_dc,
+                read_bmp,
+                0,
+                dst_h,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut bmi,
+                ffi::DIB_RGB_COLORS,
+            );
+            if !temp_dc.is_null() {
+                ffi::SelectObject(temp_dc, old_temp);
+                ffi::DeleteObject(temp_bmp);
+                ffi::DeleteDC(temp_dc);
+            }
+            if lines > 0 {
+                for px in buf.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
+                Some(PreviewFrame { width: dst_w, height: dst_h, rgba: buf })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        ffi::SelectObject(src_dc, old_src);
+        ffi::DeleteObject(src_bmp);
+        ffi::DeleteDC(src_dc);
+        ffi::ReleaseDC(core::ptr::null_mut(), screen_dc);
+
+        if frame.is_some() {
+            frame
+        } else {
+            capture_region_thumbnail(rect.left, rect.top, win_w as i32, win_h as i32, max_width)
+        }
     }
     #[cfg(not(windows))]
     {

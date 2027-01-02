@@ -552,20 +552,24 @@ impl eframe::App for LivoraDesktopApp {
         }
 
         if self.mode == AppMode::PcStudio {
-            self.studio.render(ctx);
+            let animating = self.studio.render(ctx);
             if self.show_guide {
                 render_guide_modal(ctx, &mut self.show_guide);
             }
             // In Game Mode, repaint once per second to save GPU/CPU for AAA games.
-            // Otherwise match repaint cadence to the user's selected preview FPS (up to 60 fps)!
-            let delay_ms = if self.studio.game_mode {
-                1000
-            } else if self.studio.config.is_panel_visible(livora_capture::PanelId::Preview) {
-                (1000 / self.studio.config.preview_fps.clamp(15, 60)).max(16) as u64
+            // While micro-animations or drag reflow run, repaint every frame for silky 60-144 fps!
+            if animating && !self.studio.game_mode {
+                ctx.request_repaint();
             } else {
-                200
-            };
-            ctx.request_repaint_after(std::time::Duration::from_millis(delay_ms));
+                let delay_ms = if self.studio.game_mode {
+                    1000
+                } else if self.studio.config.is_panel_visible(livora_capture::PanelId::Preview) {
+                    (1000 / self.studio.config.preview_fps.clamp(15, 60)).max(16) as u64
+                } else {
+                    200
+                };
+                ctx.request_repaint_after(std::time::Duration::from_millis(delay_ms));
+            }
             return;
         }
 
