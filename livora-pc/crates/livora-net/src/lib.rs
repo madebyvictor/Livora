@@ -110,7 +110,7 @@ pub fn list_local_ipv4() -> Vec<LocalInterfaceIp> {
 
 /// Run real `adb reverse tcp:<port> tcp:<port>` using bundled or system `adb`.
 pub async fn setup_adb_reverse(port: u16) -> Result<String, NetError> {
-    let adb_path = locate_adb().ok_or_else(|| {
+    let adb_path = locate_adb().await.ok_or_else(|| {
         NetError::Adb(
             "adb not found (place adb.exe beside executable or install platform-tools)".to_string(),
         )

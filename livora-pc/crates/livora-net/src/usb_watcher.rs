@@ -101,7 +101,7 @@ pub fn parse_adb_devices(output: &str) -> Vec<AdbDeviceEntry> {
 /// 1. Adjacent to the running `livora-desktop` executable (portable bundle)
 /// 2. `adb` on system PATH
 /// 3. Standard Android SDK install locations
-pub fn locate_adb() -> Option<PathBuf> {
+pub async fn locate_adb() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let bundled = dir.join(if cfg!(windows) { "adb.exe" } else { "adb" });
