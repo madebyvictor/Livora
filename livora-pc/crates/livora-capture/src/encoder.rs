@@ -358,7 +358,13 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         args.extend(["-map".into(), format!("{aidx}:a:0")]);
     }
 
-    let bf = if spec.latency_tune == LatencyTune::UltraLow {
+    let has_rtmp_flv = spec
+        .stream_endpoints
+        .iter()
+        .any(|u| u.starts_with("rtmp://") || u.starts_with("rtmps://"));
+    // RTMP/FLV ingest requires monotonic DTS; disabling B-frames on live FLV avoids
+    // "Packets poorly interleaved, failed to avoid negative timestamp -12".
+    let bf = if spec.latency_tune == LatencyTune::UltraLow || has_rtmp_flv {
         0
     } else {
         spec.b_frames.min(4)
@@ -441,7 +447,15 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
 
     if tee_parts.len() == 1 {
         if let Some(url) = spec.stream_endpoints.first() {
-            let fmt = if url.starts_with("srt://") { "mpegts" } else { "flv" };
+            let is_srt = url.starts_with("srt://");
+            let fmt = if is_srt { "mpegts" } else { "flv" };
+            if !is_srt {
+                args.extend([
+                    "-avoid_negative_ts".into(), "make_zero".into(),
+                    "-max_interleave_delta".into(), "0".into(),
+                    "-flvflags".into(), "no_duration_filesize".into(),
+                ]);
+            }
             args.extend(["-f".into(), fmt.into(), url.clone()]);
         } else if let Some(ref rec) = spec.record_path {
             if spec.record_format == RecordFormat::Mp4 {
@@ -461,6 +475,12 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
     } else if tee_parts.len() > 1 {
         if !has_srt || has_file_mux {
             args.extend(["-flags".into(), "+global_header".into()]);
+        }
+        if has_rtmp_flv {
+            args.extend([
+                "-avoid_negative_ts".into(), "make_zero".into(),
+                "-max_interleave_delta".into(), "0".into(),
+            ]);
         }
         args.extend(["-f".into(), "tee".into(), tee_parts.join("|")]);
     }

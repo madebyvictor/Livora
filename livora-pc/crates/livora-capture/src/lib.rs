@@ -310,6 +310,8 @@ mod tests {
     fn builds_rawvideo_pipe_args_without_gdigrab_or_tqs() {
         let mut spec = sample_spec();
         spec.source_kind = CaptureSourceKind::Window;
+        spec.b_frames = 2;
+        spec.latency_tune = LatencyTune::MaxQuality;
         spec.video_tcp_endpoint = Some(("tcp://127.0.0.1:50001".into(), 1920, 1080));
         let args = build_ffmpeg_args(&spec);
         assert!(args.contains(&"rawvideo".to_string()));
@@ -319,5 +321,11 @@ mod tests {
         assert!(!args.contains(&"gdigrab".to_string()));
         assert!(!args.contains(&"-thread_queue_size".to_string()));
         assert!(args.contains(&"tcp://127.0.0.1:50001".to_string()));
+        // Live RTMP/FLV must disable B-frames and avoid negative DTS / header errors.
+        let bf_idx = args.iter().position(|a| a == "-bf").unwrap();
+        assert_eq!(args[bf_idx + 1], "0");
+        assert!(args.contains(&"-avoid_negative_ts".to_string()));
+        assert!(args.contains(&"-max_interleave_delta".to_string()));
+        assert!(args.contains(&"no_duration_filesize".to_string()));
     }
 }

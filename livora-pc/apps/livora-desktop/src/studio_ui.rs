@@ -282,6 +282,7 @@ pub struct PcStudioState {
     engine_snap: Arc<Mutex<EngineSnapshot>>,
     engine_poll_in_flight: Arc<AtomicBool>,
     last_engine_poll: Instant,
+    last_window_refresh: Instant,
     engine_lan_mode: bool,
     // Background sharp preview thread
     preview_target: Arc<Mutex<PreviewTarget>>,
@@ -471,6 +472,7 @@ impl PcStudioState {
             engine_snap: Arc::new(Mutex::new(EngineSnapshot::default())),
             engine_poll_in_flight: Arc::new(AtomicBool::new(false)),
             last_engine_poll: Instant::now() - Duration::from_secs(10),
+            last_window_refresh: Instant::now(),
             engine_lan_mode: false,
             preview_target,
             preview_frame,
@@ -977,11 +979,16 @@ impl PcStudioState {
             .or_else(|| self.monitors.first())
             .cloned();
 
-        if self.config.source_kind == CaptureSourceKind::Window
-            && self.config.selected_window_title.trim().is_empty()
-        {
-            self.status_message = "Select a single window first".to_string();
-            return;
+        if self.config.source_kind == CaptureSourceKind::Window {
+            self.refresh_sources();
+            if self.selected_window_hwnd == 0 {
+                self.status_message = "Selected window is closed -- pick an open window first".to_string();
+                return;
+            }
+            if self.windows.iter().find(|w| w.hwnd == self.selected_window_hwnd).is_some_and(|w| w.is_minimized) {
+                self.status_message = "Selected window is minimized -- restore it before going live".to_string();
+                return;
+            }
         }
 
         let use_dxgi = self.config.prefer_dxgi
@@ -999,13 +1006,22 @@ impl PcStudioState {
             let (cw, ch) = if self.config.output_width > 0 && self.config.output_height > 0 {
                 (self.config.output_width & !1, self.config.output_height & !1)
             } else {
+                let mon_fallback = mon
+                    .as_ref()
+                    .map(|m| (m.width.max(2) & !1, m.height.max(2) & !1))
+                    .unwrap_or((1920, 1080));
                 match target {
                     LiveVideoTarget::Display { ref monitor } => (monitor.width.max(2) & !1, monitor.height.max(2) & !1),
                     LiveVideoTarget::Window { hwnd, .. } => {
                         if let Some(w) = self.windows.iter().find(|w| w.hwnd == hwnd) {
-                            (w.width.max(2) & !1, w.height.max(2) & !1)
+                            // Never lock the live-switch canvas to a tiny popup/splash window.
+                            if w.width >= 1280 && w.height >= 720 {
+                                (w.width.max(2) & !1, w.height.max(2) & !1)
+                            } else {
+                                mon_fallback
+                            }
                         } else {
-                            (1920, 1080)
+                            mon_fallback
                         }
                     }
                 }
@@ -1262,6 +1278,13 @@ impl PcStudioState {
             self.trigger_update_check();
         }
         self.poll_engine_async();
+        if !self.game_mode
+            && self.config.source_kind == CaptureSourceKind::Window
+            && self.last_window_refresh.elapsed() >= Duration::from_millis(1200)
+        {
+            self.last_window_refresh = Instant::now();
+            self.refresh_sources();
+        }
         self.maybe_flush_config();
         let mut stats = self.engine.stats();
         self.tick_metrics(&stats);
@@ -1506,13 +1529,35 @@ impl PcStudioState {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let status_line = if stats.is_running {
+                        let mic_blocked = self
+                            .audio_capture
+                            .as_ref()
+                            .and_then(|c| c.mic_error.as_deref())
+                            .is_some_and(|e| e.contains("0x80070005"));
+                        let (status_line, alert) = if stats.is_running {
                             let mm = stats.uptime_secs / 60;
                             let ss = stats.uptime_secs % 60;
-                            format!(
-                                "{} · {:02}:{:02} · {:.1} fps · {:.0}k · drop {}",
-                                stats.last_status, mm, ss, stats.fps, stats.bitrate_kbps, stats.dropped_frames
-                            )
+                            if !stats.pipe_error.is_empty() {
+                                (format!("PIPE LOST · {}", stats.pipe_error), true)
+                            } else if !stats.last_error.is_empty() {
+                                (format!("ERROR · {}", stats.last_error), true)
+                            } else if !stats.window_alive {
+                                ("WINDOW CLOSED · Streaming fallback slate".to_string(), true)
+                            } else if stats.last_progress_age_secs > 5.0 && stats.uptime_secs > 5 {
+                                (format!("STALLED · No progress for {:.0}s", stats.last_progress_age_secs), true)
+                            } else if stats.speed_x > 0.0 && stats.speed_x < 0.90 && stats.uptime_secs > 4 {
+                                (format!("SLOW {:.2}x · {:02}:{:02} · {:.1} fps", stats.speed_x, mm, ss, stats.fps), true)
+                            } else {
+                                (
+                                    format!(
+                                        "{} · {:02}:{:02} · {:.1} fps · {:.0}k · drop {}",
+                                        stats.last_status, mm, ss, stats.fps, stats.bitrate_kbps, stats.dropped_frames
+                                    ),
+                                    false,
+                                )
+                            }
+                        } else if mic_blocked {
+                            ("Mic blocked by Windows Privacy (0x80070005) — check Audio / Health".to_string(), true)
                         } else if self.preview_dims.0 > 0 {
                             let mode_lbl = if self.config.source_kind == CaptureSourceKind::Window {
                                 "Window"
@@ -1521,14 +1566,19 @@ impl PcStudioState {
                             } else {
                                 "GDI"
                             };
-                            format!(
-                                "{} · Preview {}x{} @ {}f · {}",
-                                self.status_message, self.preview_dims.0, self.preview_dims.1, self.config.preview_fps, mode_lbl
+                            (
+                                format!(
+                                    "{} · Preview {}x{} @ {}f · {}",
+                                    self.status_message, self.preview_dims.0, self.preview_dims.1, self.config.preview_fps, mode_lbl
+                                ),
+                                false,
                             )
                         } else {
-                            self.status_message.clone()
+                            (self.status_message.clone(), false)
                         };
-                        ui.label(egui::RichText::new(status_line).color(STONE).size(11.0));
+                        let col = if alert { MARBLE } else { STONE };
+                        let txt = egui::RichText::new(status_line).color(col).size(11.0);
+                        ui.label(if alert { txt.strong() } else { txt });
                     });
                 });
             });
@@ -2450,14 +2500,20 @@ impl PcStudioState {
                     .map(|w| w.display_title())
                     .unwrap_or_else(|| "Choose open window...".to_string());
                 let mut win_changed = false;
-                egui::ComboBox::from_id_salt("win_pick")
+                let combo_resp = egui::ComboBox::from_id_salt("win_pick")
                     .selected_text(cur)
                     .width((ui.available_width() - 4.0).max(110.0))
                     .show_ui(ui, |ui| {
                         if self.windows.is_empty() {
                             ui.label(egui::RichText::new("No open windows found -- click Refresh").small().color(STONE));
                         }
+                        let mut saw_minimized = false;
                         for w in &self.windows {
+                            if w.is_minimized && !saw_minimized {
+                                saw_minimized = true;
+                                ui.separator();
+                                ui.label(egui::RichText::new("Minimized (restore to capture)").small().color(STONE));
+                            }
                             let label = if w.is_minimized {
                                 format!("{} [Minimized]", w.display_title())
                             } else {
@@ -2473,23 +2529,32 @@ impl PcStudioState {
                             }
                         }
                     });
+                if combo_resp.response.clicked() {
+                    self.last_window_refresh = Instant::now();
+                    self.refresh_sources();
+                }
                 if win_changed {
                     self.config.save();
                     self.sync_preview_target();
                     self.notify_source_changed();
                 }
                 ui.add_space(3.0);
-                let sel_min = self
-                    .windows
-                    .iter()
-                    .find(|w| w.hwnd == self.selected_window_hwnd)
-                    .is_some_and(|w| w.is_minimized);
-                let note = if sel_min {
-                    "Selected window is minimized -- restore it to preview."
-                } else {
-                    "Isolated preview via PrintWindow (works even behind Livora)."
+                let sel_win = self.windows.iter().find(|w| w.hwnd == self.selected_window_hwnd);
+                let note = match sel_win {
+                    None if !self.config.selected_window_title.trim().is_empty() => {
+                        "Previously selected window closed -- choose an open window."
+                    }
+                    Some(w) if w.is_minimized => {
+                        "Selected window is minimized -- restore it to preview or go live."
+                    }
+                    Some(_) => "Live-refreshed list. Isolated preview via PrintWindow.",
+                    None => "Pick an active window (auto-refreshes every 1.2s).",
                 };
-                ui.label(egui::RichText::new(note).small().color(STONE));
+                ui.label(
+                    egui::RichText::new(note)
+                        .small()
+                        .color(if sel_win.is_some_and(|w| !w.is_minimized) { STONE } else { MARBLE }),
+                );
             }
         }
         ui.add_space(4.0);
@@ -2601,7 +2666,13 @@ impl PcStudioState {
                 ui.label(egui::RichText::new(format!("Desktop err: {err}")).small().color(STONE));
             }
             if let Some(ref err) = cap.mic_error {
-                ui.label(egui::RichText::new(format!("Mic err: {err}")).small().color(STONE));
+                ui.label(egui::RichText::new(format!("Mic err: {err}")).small().color(MARBLE));
+                if err.contains("0x80070005") && subtle_btn(ui, "Open Mic Privacy Settings").clicked() {
+                    #[cfg(windows)]
+                    let _ = std::process::Command::new("explorer")
+                        .arg("ms-settings:privacy-microphone")
+                        .spawn();
+                }
             }
         }
 
@@ -3473,7 +3544,28 @@ impl PcStudioState {
             || (self.config.mic_audio_enabled
                 && (self.audio_controls.mic_overruns() > 0 || self.audio_controls.mic_underruns() > 0));
         let (verdict, detail) = if !stats.is_running {
-            ("IDLE", "Start Go Live or Record to inspect live telemetry.".to_string())
+            if self
+                .audio_capture
+                .as_ref()
+                .and_then(|c| c.mic_error.as_deref())
+                .is_some_and(|e| e.contains("0x80070005"))
+            {
+                (
+                    "MIC BLOCKED",
+                    "Windows Privacy is blocking microphone access (0x80070005).".to_string(),
+                )
+            } else {
+                ("IDLE", "Start Go Live or Record to inspect live telemetry.".to_string())
+            }
+        } else if !stats.pipe_error.is_empty() {
+            ("PIPE LOST", stats.pipe_error.clone())
+        } else if stats.live_switch_available && !stats.video_pipe_alive && stats.uptime_secs > 2 {
+            ("VIDEO PIPE LOST", "Capture pipe stopped feeding FFmpeg -- click Stop & Go Live.".to_string())
+        } else if (self.config.desktop_audio_enabled || self.config.mic_audio_enabled)
+            && !stats.audio_pipe_alive
+            && stats.uptime_secs > 2
+        {
+            ("AUDIO PIPE LOST", "Audio pipe stopped feeding FFmpeg -- click Stop & Go Live.".to_string())
         } else if !stats.last_error.is_empty() {
             ("PIPELINE ERROR", stats.last_error.clone())
         } else if !stats.window_alive {
@@ -3510,6 +3602,17 @@ impl PcStudioState {
                 ui.horizontal_wrapped(|ui| {
                     if mismatch && pill_button(ui, "Apply Live", true).clicked() {
                         self.pending_apply_live = true;
+                    }
+                    let mic_denied = self
+                        .audio_capture
+                        .as_ref()
+                        .and_then(|c| c.mic_error.as_deref())
+                        .is_some_and(|e| e.contains("0x80070005"));
+                    if mic_denied && pill_button(ui, "Open Mic Privacy", true).clicked() {
+                        #[cfg(windows)]
+                        let _ = std::process::Command::new("explorer")
+                            .arg("ms-settings:privacy-microphone")
+                            .spawn();
                     }
                     if pill_button(ui, "Open Console", false).clicked() {
                         self.show_panel(PanelId::Console);

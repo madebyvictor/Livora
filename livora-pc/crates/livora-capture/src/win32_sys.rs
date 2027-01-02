@@ -125,6 +125,12 @@ mod ffi {
     pub const DWMWA_CLOAKED: DWORD = 14;
     pub const CURSOR_SHOWING: DWORD = 0x0000_0001;
     pub const DI_NORMAL: u32 = 0x0003;
+    pub const GWL_EXSTYLE: i32 = -20;
+    pub const GW_OWNER: u32 = 4;
+    pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    pub const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+    pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    pub const COLORONCOLOR: i32 = 3;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -270,6 +276,8 @@ mod ffi {
         pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
         pub fn GetWindowTextW(hwnd: HWND, lp_string: LPWSTR, n_max_count: i32) -> i32;
         pub fn GetClassNameW(hwnd: HWND, lp_class_name: LPWSTR, n_max_count: i32) -> i32;
+        pub fn GetWindowLongW(hwnd: HWND, n_index: i32) -> i32;
+        pub fn GetWindow(hwnd: HWND, u_cmd: u32) -> HWND;
         pub fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut DWORD) -> DWORD;
         pub fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
         pub fn GetDC(hwnd: HWND) -> HDC;
@@ -505,6 +513,19 @@ pub fn enumerate_windows() -> Vec<WindowInfo> {
                 return 1;
             }
 
+            // Canonical Alt+Tab style filter: drop tool windows, floating non-activating overlays,
+            // and owned popup/splash windows (e.g. game launcher SplashScreen dialogs).
+            let ex_style = ffi::GetWindowLongW(hwnd, ffi::GWL_EXSTYLE) as u32;
+            let is_app_win = (ex_style & ffi::WS_EX_APPWINDOW) != 0;
+            if !is_app_win {
+                if (ex_style & ffi::WS_EX_TOOLWINDOW) != 0
+                    || (ex_style & ffi::WS_EX_NOACTIVATE) != 0
+                    || !ffi::GetWindow(hwnd, ffi::GW_OWNER).is_null()
+                {
+                    return 1;
+                }
+            }
+
             // Skip DWM-cloaked background UWP / system windows
             let mut cloaked: ffi::DWORD = 0;
             if ffi::DwmGetWindowAttribute(
@@ -577,6 +598,8 @@ pub fn enumerate_windows() -> Vec<WindowInfo> {
                 || title == "Windows Input Experience"
                 || title == "Microsoft Text Input Application"
                 || title == "Settings"
+                || lower == "splashscreen"
+                || lower == "splash screen"
                 || lower.contains("nvidia geforce overlay")
             {
                 return 1;
@@ -1408,7 +1431,9 @@ impl ReusableBgraCapturer {
             if fit_w < dw || fit_h < dh {
                 let _ = ffi::BitBlt(self.out_dc, 0, 0, dw, dh, core::ptr::null_mut(), 0, 0, 0x0000_0042);
             }
-            ffi::SetStretchBltMode(self.out_dc, ffi::HALFTONE);
+            // COLORONCOLOR is 5-10x faster than HALFTONE on CPU during live 60 fps streaming;
+            // FFmpeg applies final color conversion / GPU encode cleanly.
+            ffi::SetStretchBltMode(self.out_dc, ffi::COLORONCOLOR);
             let ok = ffi::StretchBlt(self.out_dc, ox, oy, fit_w, fit_h, self.src_dc, 0, 0, src_w, src_h, ffi::SRCCOPY);
             ffi::SelectObject(self.out_dc, old_o);
             ffi::SelectObject(self.src_dc, old_s);

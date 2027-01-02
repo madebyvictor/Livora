@@ -182,11 +182,59 @@ pub struct PcStreamStats {
     pub source_fallback_active: bool,
     pub audio_dropped_chunks: u64,
     pub audio_queue_len: usize,
+    pub video_pipe_alive: bool,
+    pub audio_pipe_alive: bool,
+    pub pipe_error: String,
     pub last_progress_age_secs: f32,
     pub uptime_secs: u64,
     pub last_status: String,
     pub last_error: String,
     pub record_path: Option<PathBuf>,
+}
+
+/// Resilient blocking TCP write that survives slow FFmpeg startup/RTMPS TLS
+/// handshakes (multiple seconds of backpressure) without silently killing the
+/// sender thread on a transient `TimedOut`/`WouldBlock`.
+fn write_all_resilient(
+    stream: &mut std::net::TcpStream,
+    mut buf: &[u8],
+    stop_flag: &AtomicBool,
+    max_stall: Duration,
+) -> std::io::Result<()> {
+    let mut stall_start: Option<Instant> = None;
+    while !buf.is_empty() {
+        if stop_flag.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped"));
+        }
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "pipe closed",
+                ));
+            }
+            Ok(n) => {
+                buf = &buf[n..];
+                stall_start = None;
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Interrupted
+                    || e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                let start = *stall_start.get_or_insert_with(Instant::now);
+                if start.elapsed() >= max_stall {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("receiver stalled for {}s", max_stall.as_secs()),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 struct LoopbackPcmSender {
@@ -199,7 +247,12 @@ struct LoopbackPcmSender {
 }
 
 impl LoopbackPcmSender {
-    fn start(dropped: Arc<AtomicU64>, queued: Arc<AtomicU64>) -> std::io::Result<Self> {
+    fn start(
+        dropped: Arc<AtomicU64>,
+        queued: Arc<AtomicU64>,
+        stats_arc: Arc<RwLock<PcStreamStats>>,
+        logs_arc: Arc<RwLock<VecDeque<LogEntry>>>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
@@ -225,7 +278,8 @@ impl LoopbackPcmSender {
                 };
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                stats_arc.write().audio_pipe_alive = true;
                 while !stop_thread.load(Ordering::Relaxed) {
                     match rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(chunk) => {
@@ -234,7 +288,21 @@ impl LoopbackPcmSender {
                                     Some(v.saturating_sub(1))
                                 })
                                 .ok();
-                            if stream.write_all(&chunk).is_err() {
+                            if let Err(err) = write_all_resilient(
+                                &mut stream,
+                                &chunk,
+                                &stop_thread,
+                                Duration::from_secs(30),
+                            ) {
+                                if !stop_thread.load(Ordering::Relaxed) {
+                                    let msg = format!("Audio pipe closed: {err}");
+                                    let mut st = stats_arc.write();
+                                    st.audio_pipe_alive = false;
+                                    if st.pipe_error.is_empty() {
+                                        st.pipe_error = msg.clone();
+                                    }
+                                    PcStreamEngine::push_entry(&logs_arc, LogLevel::Error, msg);
+                                }
                                 break;
                             }
                         }
@@ -242,6 +310,7 @@ impl LoopbackPcmSender {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                stats_arc.write().audio_pipe_alive = false;
             })?;
 
         Ok(Self {
@@ -291,11 +360,23 @@ struct LiveTargetState {
     generation: u64,
 }
 
+struct SharedFrameSlot {
+    buf: Vec<u8>,
+    seq: u64,
+}
+
+/// Decoupled OBS-style live video pipe:
+/// - Capture thread runs `PrintWindow`/`BitBlt` at its natural speed and swaps
+///   completed BGRA frames into a shared double-buffered slot (zero per-frame alloc).
+/// - Output pacing thread runs at strict 1.000x wall-clock `fps` so video never
+///   falls behind the 48 kHz audio clock (no YouTube buffering or FLV DTS drift),
+///   surviving slow FFmpeg/RTMPS startup handshakes without timing out.
 struct RawVideoSender {
     port: u16,
     stop_flag: Arc<AtomicBool>,
     target_slot: Arc<Mutex<LiveTargetState>>,
-    thread: Option<JoinHandle<()>>,
+    cap_thread: Option<JoinHandle<()>>,
+    out_thread: Option<JoinHandle<()>>,
 }
 
 impl RawVideoSender {
@@ -312,46 +393,38 @@ impl RawVideoSender {
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop_flag);
         let target_slot = Arc::new(Mutex::new(LiveTargetState {
             target: initial_target,
             generation: 1,
         }));
-        let target_thread = Arc::clone(&target_slot);
         let w = width.max(2) & !1;
         let h = height.max(2) & !1;
+        let frame_bytes = (w as usize) * (h as usize) * 4;
         let target_fps = fps.clamp(15, 240);
 
-        let thread = std::thread::Builder::new()
-            .name(format!("livora-pc-video-{port}"))
-            .spawn(move || {
-                let mut stream = loop {
-                    if stop_thread.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    match listener.accept() {
-                        Ok((s, _)) => break s,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => return,
-                    }
-                };
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut initial_buf = vec![0u8; frame_bytes];
+        fill_oled_slate_bgra(&mut initial_buf, w, h, "STARTING STREAM");
+        let shared_frame = Arc::new(Mutex::new(SharedFrameSlot {
+            buf: initial_buf,
+            seq: 0,
+        }));
 
+        // 1) Capture thread: never blocked by TCP/RTMPS backpressure.
+        let stop_cap = Arc::clone(&stop_flag);
+        let target_cap = Arc::clone(&target_slot);
+        let frame_cap = Arc::clone(&shared_frame);
+        let stats_cap = Arc::clone(&stats_arc);
+        let logs_cap = Arc::clone(&logs_arc);
+        let cap_thread = std::thread::Builder::new()
+            .name(format!("livora-pc-vcap-{port}"))
+            .spawn(move || {
                 #[cfg(windows)]
                 let _timer_guard = TimerPeriodGuard::new();
 
                 let mut capturer = ReusableBgraCapturer::new(w, h);
                 let frame_ns = (1_000_000_000u64) / (target_fps as u64);
-                let interval = Duration::from_nanos(frame_ns);
-                let mut next_tick = Instant::now() + interval;
-                let mut target = {
-                    let g = target_thread.lock();
-                    g.target.clone()
-                };
+                let min_interval = Duration::from_nanos(frame_ns);
+                let mut target = target_cap.lock().target.clone();
                 let mut last_gen = 0u64;
                 let mut last_good_ok = false;
                 let mut current_slate: Option<&'static str> = None;
@@ -361,9 +434,10 @@ impl RawVideoSender {
                 let mut prev_win_alive = true;
                 let mut prev_fallback = false;
 
-                while !stop_thread.load(Ordering::Relaxed) {
+                while !stop_cap.load(Ordering::Relaxed) {
+                    let iter_start = Instant::now();
                     let changed_target = {
-                        let g = target_thread.lock();
+                        let g = target_cap.lock();
                         if g.generation != last_gen {
                             Some((g.target.clone(), g.generation))
                         } else {
@@ -376,7 +450,7 @@ impl RawVideoSender {
                         last_good_ok = false;
                         current_slate = None;
                         logged_outcome = None;
-                        let mut st = stats_arc.write();
+                        let mut st = stats_cap.write();
                         st.active_source_kind = Some(target.kind());
                         st.active_source_label = target.label();
                         match target {
@@ -392,7 +466,7 @@ impl RawVideoSender {
                         }
                     }
 
-                    let (win_alive, fallback_active) = match target {
+                    let (win_alive, fallback_active, should_publish) = match target {
                         LiveVideoTarget::Window { hwnd, ref title } => {
                             let outcome = capturer.capture_window_into(hwnd, w, h, draw_cursor);
                             match outcome {
@@ -400,52 +474,55 @@ impl RawVideoSender {
                                     last_good_ok = true;
                                     current_slate = None;
                                     logged_outcome = None;
-                                    (true, false)
+                                    (true, false, true)
                                 }
                                 RawCaptureOutcome::Minimized => {
                                     if logged_outcome != Some("min") {
                                         logged_outcome = Some("min");
                                         PcStreamEngine::push_entry(
-                                            &logs_arc,
+                                            &logs_cap,
                                             LogLevel::Info,
                                             format!("Captured window minimized ('{title}') -- holding frame"),
                                         );
                                     }
-                                    if !last_good_ok && current_slate != Some("WINDOW MINIMIZED") {
+                                    let changed = !last_good_ok && current_slate != Some("WINDOW MINIMIZED");
+                                    if changed {
                                         fill_oled_slate_bgra(&mut capturer.bgra, w, h, "WINDOW MINIMIZED");
                                         current_slate = Some("WINDOW MINIMIZED");
                                     }
-                                    (true, true)
+                                    (true, true, changed)
                                 }
                                 RawCaptureOutcome::WindowClosed => {
                                     if logged_outcome != Some("closed") {
                                         logged_outcome = Some("closed");
                                         PcStreamEngine::push_entry(
-                                            &logs_arc,
+                                            &logs_cap,
                                             LogLevel::Warn,
                                             format!("Captured window closed ('{title}') -- streaming OLED fallback slate"),
                                         );
                                     }
-                                    if current_slate != Some("SOURCE CLOSED") {
+                                    let changed = current_slate != Some("SOURCE CLOSED");
+                                    if changed {
                                         fill_oled_slate_bgra(&mut capturer.bgra, w, h, "SOURCE CLOSED");
                                         current_slate = Some("SOURCE CLOSED");
                                     }
-                                    (false, true)
+                                    (false, true, changed)
                                 }
                                 RawCaptureOutcome::Failed => {
                                     if logged_outcome != Some("fail") {
                                         logged_outcome = Some("fail");
                                         PcStreamEngine::push_entry(
-                                            &logs_arc,
+                                            &logs_cap,
                                             LogLevel::Warn,
                                             format!("Window capture failed ('{title}') -- holding fallback"),
                                         );
                                     }
-                                    if !last_good_ok && current_slate != Some("CAPTURE LOST") {
+                                    let changed = !last_good_ok && current_slate != Some("CAPTURE LOST");
+                                    if changed {
                                         fill_oled_slate_bgra(&mut capturer.bgra, w, h, "CAPTURE LOST");
                                         current_slate = Some("CAPTURE LOST");
                                     }
-                                    (true, true)
+                                    (true, true, changed)
                                 }
                             }
                         }
@@ -463,25 +540,28 @@ impl RawVideoSender {
                                 last_good_ok = true;
                                 current_slate = None;
                                 logged_outcome = None;
-                                (true, false)
+                                (true, false, true)
                             } else {
-                                if !last_good_ok && current_slate != Some("CAPTURE LOST") {
+                                let changed = !last_good_ok && current_slate != Some("CAPTURE LOST");
+                                if changed {
                                     fill_oled_slate_bgra(&mut capturer.bgra, w, h, "CAPTURE LOST");
                                     current_slate = Some("CAPTURE LOST");
                                 }
-                                (true, true)
+                                (true, true, changed)
                             }
                         }
                     };
 
-                    if stream.write_all(&capturer.bgra).is_err() {
-                        break;
+                    if should_publish && capturer.bgra.len() == frame_bytes {
+                        let mut slot = frame_cap.lock();
+                        std::mem::swap(&mut slot.buf, &mut capturer.bgra);
+                        slot.seq = slot.seq.wrapping_add(1);
+                        cap_frames += 1;
                     }
-                    cap_frames += 1;
 
                     let elapsed_win = fps_window_start.elapsed().as_secs_f32();
                     if elapsed_win >= 0.5 || win_alive != prev_win_alive || fallback_active != prev_fallback {
-                        let mut st = stats_arc.write();
+                        let mut st = stats_cap.write();
                         if elapsed_win >= 0.5 {
                             st.capture_fps = (cap_frames as f32) / elapsed_win;
                             cap_frames = 0;
@@ -493,13 +573,98 @@ impl RawVideoSender {
                         prev_fallback = fallback_active;
                     }
 
+                    let spent = iter_start.elapsed();
+                    let sleep_for = if fallback_active {
+                        Duration::from_millis(80)
+                    } else if spent < min_interval {
+                        min_interval - spent
+                    } else {
+                        Duration::from_millis(1)
+                    };
+                    if sleep_for > Duration::from_millis(2) {
+                        std::thread::sleep(sleep_for);
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            })?;
+
+        // 2) Constant-rate wall-clock pacing thread: feeds FFmpeg exactly `target_fps`
+        //    even when a captured window renders slowly, is minimized, or closes.
+        let stop_out = Arc::clone(&stop_flag);
+        let frame_out = Arc::clone(&shared_frame);
+        let out_thread = std::thread::Builder::new()
+            .name(format!("livora-pc-vout-{port}"))
+            .spawn(move || {
+                let mut stream = loop {
+                    if stop_out.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                stats_arc.write().video_pipe_alive = true;
+
+                // Wait briefly for the first real captured frame so streams don't open on the slate.
+                let wait_until = Instant::now() + Duration::from_millis(250);
+                while Instant::now() < wait_until && !stop_out.load(Ordering::Relaxed) {
+                    if frame_out.lock().seq > 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+
+                #[cfg(windows)]
+                let _timer_guard = TimerPeriodGuard::new();
+
+                let frame_ns = (1_000_000_000u64) / (target_fps as u64);
+                let interval = Duration::from_nanos(frame_ns);
+                let mut next_tick = Instant::now() + interval;
+                let mut send_buf = vec![0u8; frame_bytes];
+                let mut last_seq = u64::MAX;
+
+                while !stop_out.load(Ordering::Relaxed) {
+                    {
+                        let mut slot = frame_out.lock();
+                        if slot.seq != last_seq && slot.buf.len() == frame_bytes {
+                            std::mem::swap(&mut send_buf, &mut slot.buf);
+                            last_seq = slot.seq;
+                        }
+                    }
+
+                    if let Err(err) = write_all_resilient(
+                        &mut stream,
+                        &send_buf,
+                        &stop_out,
+                        Duration::from_secs(30),
+                    ) {
+                        if !stop_out.load(Ordering::Relaxed) {
+                            let msg = format!("Video pipe closed: {err}");
+                            let mut st = stats_arc.write();
+                            st.video_pipe_alive = false;
+                            if st.pipe_error.is_empty() {
+                                st.pipe_error = msg.clone();
+                            }
+                            PcStreamEngine::push_entry(&logs_arc, LogLevel::Error, msg);
+                        }
+                        break;
+                    }
+
                     let now = Instant::now();
                     if next_tick > now {
                         let rem = next_tick - now;
                         if rem > Duration::from_millis(2) {
                             std::thread::sleep(rem - Duration::from_millis(1));
                         }
-                        while Instant::now() < next_tick && !stop_thread.load(Ordering::Relaxed) {
+                        while Instant::now() < next_tick && !stop_out.load(Ordering::Relaxed) {
                             std::hint::spin_loop();
                         }
                     }
@@ -509,13 +674,15 @@ impl RawVideoSender {
                         next_tick = after + interval;
                     }
                 }
+                stats_arc.write().video_pipe_alive = false;
             })?;
 
         Ok(Self {
             port,
             stop_flag,
             target_slot,
-            thread: Some(thread),
+            cap_thread: Some(cap_thread),
+            out_thread: Some(out_thread),
         })
     }
 
@@ -531,7 +698,10 @@ impl RawVideoSender {
 
     fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        if let Some(h) = self.thread.take() {
+        if let Some(h) = self.cap_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.out_thread.take() {
             let _ = h.join();
         }
     }
@@ -743,6 +913,8 @@ impl PcStreamEngine {
             st.is_recording = false;
             st.ffmpeg_pid = None;
             st.live_switch_available = false;
+            st.video_pipe_alive = false;
+            st.audio_pipe_alive = false;
             st.fps = 0.0;
             st.capture_fps = 0.0;
             st.bitrate_kbps = 0.0;
@@ -843,6 +1015,8 @@ impl PcStreamEngine {
             let s = LoopbackPcmSender::start(
                 Arc::clone(&self.audio_dropped_slot),
                 Arc::clone(&self.audio_queued_slot),
+                Arc::clone(&self.stats),
+                Arc::clone(&self.logs),
             )
             .map_err(|e| {
                 if let Some(mut vs) = video_sender.take() {
@@ -947,6 +1121,8 @@ impl PcStreamEngine {
                 rate_control_label: meta.rate_control_label,
                 endpoint_redacted,
                 window_alive: true,
+                video_pipe_alive: video_sender.is_some(),
+                audio_pipe_alive: audio_sender.is_some(),
                 last_status: status_label.to_string(),
                 record_path: spec.record_path.clone(),
                 ..PcStreamStats::default()

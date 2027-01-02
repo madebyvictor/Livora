@@ -323,7 +323,14 @@ impl PcAudioCapture {
                                     }
                                 }
                                 Err(e) => {
-                                    let msg = format!("PC mic init failed: {e}");
+                                    let raw = e.to_string();
+                                    let msg = if raw.contains("0x80070005")
+                                        || raw.to_ascii_lowercase().contains("access is denied")
+                                    {
+                                        "Mic blocked by Windows Privacy (0x80070005) — Settings > Privacy & security > Microphone > Allow desktop apps".to_string()
+                                    } else {
+                                        format!("PC mic init failed: {raw}")
+                                    };
                                     warn!("[WARN] {msg}");
                                     mic_error = Some(msg);
                                     None
