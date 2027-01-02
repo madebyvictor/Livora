@@ -9,8 +9,10 @@ members = [
     "crates/livora-record",
     "crates/livora-vcam",
     "crates/livora-capture",
+    "crates/livora-ipc",
     "crates/livora-core",
     "apps/livora-desktop",
+    "apps/livora-engine",
 ]
 
 [workspace.package]

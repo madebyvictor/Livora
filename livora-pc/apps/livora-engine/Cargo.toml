@@ -1,0 +1,12 @@
+[package]
+name = "livora-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+livora-capture = { path = "../../crates/livora-capture" }
+livora-ipc = { path = "../../crates/livora-ipc" }
+parking_lot.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
