@@ -268,9 +268,13 @@ class MediaCodecVideoEncoder : VideoEncoder {
                     setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
                 }
             }
-            if (config.lowLatency && !safeBaseline) {
-                setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
+            if (!safeBaseline) {
+                // Keep real-time encoder priority and target operating rate even in RTMP mode
+                // so MediaTek/Qualcomm encoders hold full 60 fps clocks under game load.
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setInteger(MediaFormat.KEY_OPERATING_RATE, config.fps)
+            }
+            if (config.lowLatency && !safeBaseline) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }

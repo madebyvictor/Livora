@@ -19,10 +19,10 @@ private const val TAG = "[LivoraReplayBuf]"
  * @param maxSizeBytes Hard cap on total buffer memory in bytes.
  */
 class ReplayBuffer(
-    private val maxDurationMs: Long = 30_000L,
-    // Keep default heap footprint conservative (48 MB) so snapshot() + live encoding
-    // stay safely inside standard 192-256 MB Android app heaps without largeHeap.
-    private val maxSizeBytes: Long = 48L * 1024 * 1024
+    private val maxDurationMs: Long = 15_000L,
+    // Cap heap retention at 16 MB (15s clip + 10s reconnect flush) to avoid
+    // ART Large-Object-Space mark-compact GC stalls during 1080p60 gameplay.
+    private val maxSizeBytes: Long = 16L * 1024 * 1024
 ) {
     data class EncodedFrame(
         val data: ByteArray,

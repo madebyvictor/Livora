@@ -253,11 +253,13 @@ class StreamSession(
         context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
     private val thermalGovernor = ThermalGovernor(powerManager, this, config.thermalMode)
 
-    // Dedicated thread-affine EGL/GLES render thread driving compositor.renderFrame().
+    // Dedicated thread-affine EGL/GLES render thread driving compositor.renderFrame()
+    // at display priority with nanosecond deadline pacing for locked target FPS.
     private var glThread: HandlerThread? = null
     private var glHandler: Handler? = null
     @Volatile private var glRunning = false
-    private val frameIntervalMs: Long = (1000L / config.fps.coerceAtLeast(15)).coerceAtLeast(8L)
+    private val frameIntervalNs: Long = 1_000_000_000L / config.fps.coerceAtLeast(15)
+    private var nextFrameDeadlineNs: Long = 0L
     private val glRenderRunnable = object : Runnable {
         override fun run() {
             if (!glRunning) return
@@ -265,7 +267,7 @@ class StreamSession(
             // Needed on Android 14/15 because OEMs may throttle DisplayListener for background apps during games.
             // Skipped once Android 14/15 single-app onCapturedContentResize drives sizing explicitly.
             // Keep a single fixed encoder canvas in RTMP mode; dynamic resize is for USB/LAN PC capture.
-        if (isLanMode && activeCaptureMode == CaptureMode.SCREEN && !resizing && !hasExplicitContentSize && (++glFrameTick % 20 == 0)) {
+            if (isLanMode && activeCaptureMode == CaptureMode.SCREEN && !resizing && !hasExplicitContentSize && (++glFrameTick % 20 == 0)) {
                 val nowPortrait = isDisplayPortrait()
                 if (nowPortrait != lastDisplayPortrait) {
                     Log.i(TAG, "[INFO] Orientation change detected via poll: portrait=$nowPortrait")
@@ -277,7 +279,17 @@ class StreamSession(
             runCatching { compositor.renderFrame() }
                 .onFailure { e -> Log.w(TAG, "[WARN] GL render frame skipped: ${e.message}") }
             if (glRunning) {
-                glHandler?.postDelayed(this, frameIntervalMs)
+                val nowNs = System.nanoTime()
+                nextFrameDeadlineNs += frameIntervalNs
+                if (nowNs - nextFrameDeadlineNs > frameIntervalNs * 2L) {
+                    nextFrameDeadlineNs = nowNs + frameIntervalNs
+                }
+                val remainingNs = nextFrameDeadlineNs - nowNs
+                if (remainingNs <= 500_000L) {
+                    glHandler?.post(this)
+                } else {
+                    glHandler?.postDelayed(this, (remainingNs + 500_000L) / 1_000_000L)
+                }
             }
         }
     }
@@ -322,8 +334,8 @@ class StreamSession(
             )
         )
 
-        // 2. Initialize GPU compositor on its dedicated EGL render thread (zero CPU copy)
-        val thread = HandlerThread("livora-gl-render").apply { start() }
+        // 2. Initialize GPU compositor on its dedicated display-priority EGL render thread
+        val thread = HandlerThread("livora-gl-render", android.os.Process.THREAD_PRIORITY_DISPLAY).apply { start() }
         val handler = Handler(thread.looper)
         glThread = thread
         glHandler = handler
@@ -400,9 +412,10 @@ class StreamSession(
         rtmpMuxer?.setVideoResolution(currentWidth, currentHeight, config.fps)
         attachEncoderOutputListener(encoder, encoderGeneration.get())
 
-        // 5. Start encoder and begin GL frame-paced render loop into encoder Surface
+        // 5. Start encoder and begin deadline-paced GL render loop into encoder Surface
         encoder.start()
         glRunning = true
+        nextFrameDeadlineNs = System.nanoTime()
         glHandler?.post(glRenderRunnable)
 
         // 6. Start AAC encoder (for RTMP / local MP4) and dual-track PCM capture
@@ -1107,6 +1120,7 @@ class StreamSession(
             resizing = false
             if (!tornDown) {
                 glRunning = true
+                nextFrameDeadlineNs = System.nanoTime()
                 glHandler?.post(glRenderRunnable)
             }
         }
