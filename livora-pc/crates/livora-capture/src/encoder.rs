@@ -467,14 +467,20 @@ fn redact_single_endpoint(part: &str) -> String {
     } else {
         ("", part)
     };
-    if rest.contains("rtmp://") || rest.contains("rtmps://") {
+    // Match both raw (`rtmps://`) and tee-escaped (`rtmps\://`) schemes!
+    let is_rtmp = rest.contains("rtmp://")
+        || rest.contains("rtmps://")
+        || rest.contains("rtmp\\://")
+        || rest.contains("rtmps\\://");
+    if is_rtmp {
         if let Some(idx) = rest.rfind('/') {
             if idx > 10 {
                 return format!("{prefix}{}/[REDACTED]", &rest[..idx]);
             }
         }
     }
-    if rest.contains("srt://") {
+    let is_srt = rest.contains("srt://") || rest.contains("srt\\://");
+    if is_srt {
         let mut sanitized = rest.to_string();
         for key in ["passphrase=", "streamid="] {
             if let Some(pos) = sanitized.find(key) {
@@ -494,7 +500,13 @@ fn redact_single_endpoint(part: &str) -> String {
 pub fn redact_stream_secrets(args: &[String]) -> String {
     let mut out = Vec::with_capacity(args.len());
     for a in args {
-        if a.contains("rtmp://") || a.contains("rtmps://") || a.contains("srt://") {
+        if a.contains("rtmp://")
+            || a.contains("rtmps://")
+            || a.contains("rtmp\\://")
+            || a.contains("rtmps\\://")
+            || a.contains("srt://")
+            || a.contains("srt\\://")
+        {
             let parts: Vec<String> = a.split('|').map(redact_single_endpoint).collect();
             out.push(parts.join("|"));
         } else {
