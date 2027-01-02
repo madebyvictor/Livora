@@ -349,37 +349,44 @@ impl eframe::App for LivoraDesktopApp {
                     });
                     if self.mode == AppMode::PcStudio {
                         ui.menu_button(egui::RichText::new("Panels").color(STONE).size(11.5), |ui| {
-                            if ui.checkbox(&mut self.studio.config.preview_enabled, "Preview").changed() {
-                                self.studio.config.save();
-                            }
-                            if ui.checkbox(&mut self.studio.config.show_scenes_panel, "Sources").changed() {
-                                self.studio.config.save();
-                            }
-                            if ui.checkbox(&mut self.studio.config.show_audio_panel, "Audio").changed() {
-                                self.studio.config.save();
-                            }
-                            if ui.checkbox(&mut self.studio.config.show_output_panel, "Stream").changed() {
-                                self.studio.config.save();
-                            }
-                            ui.checkbox(&mut self.studio.show_stats, "Stats");
-                            ui.separator();
-                            ui.label(egui::RichText::new("Dock Position").small().color(STONE));
-                            ui.horizontal(|ui| {
-                                for (pos, lbl) in [
-                                    (livora_capture::DockPosition::Bottom, "Bottom"),
-                                    (livora_capture::DockPosition::Left, "Left"),
-                                    (livora_capture::DockPosition::Right, "Right"),
-                                ] {
-                                    if ui.selectable_label(self.studio.config.dock_position == pos, lbl).clicked() {
-                                        self.studio.config.dock_position = pos;
-                                        self.studio.config.dock_height = if pos == livora_capture::DockPosition::Bottom { 220.0 } else { 280.0 };
-                                        self.studio.config.save();
-                                    }
+                            for id in livora_capture::PanelId::ALL {
+                                let mut vis = self.studio.config.is_panel_visible(id);
+                                let pl = self.studio.config.panel_placement(id);
+                                let tag = match pl {
+                                    livora_capture::PanelPlacement::Center => "Center",
+                                    livora_capture::PanelPlacement::Left => "Left",
+                                    livora_capture::PanelPlacement::Right => "Right",
+                                    livora_capture::PanelPlacement::Bottom => "Bottom",
+                                    livora_capture::PanelPlacement::Float => "Float",
+                                    livora_capture::PanelPlacement::OsWindow => "OS Win",
+                                };
+                                if ui.checkbox(&mut vis, format!("{}  ({})", id.short_label(), tag)).changed() {
+                                    self.studio.toggle_panel(id);
                                 }
-                            });
+                            }
+                            ui.separator();
+                            ui.label(egui::RichText::new("Workspace Layouts").small().color(STONE));
+                            for preset in livora_capture::LayoutPreset::ALL {
+                                if ui.button(preset.label()).clicked() {
+                                    self.studio.apply_layout_preset(preset);
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Save Custom Layout").clicked() {
+                                self.studio.save_custom_layout();
+                                ui.close_menu();
+                            }
+                            if self.studio.config.saved_custom_layout.is_some()
+                                && ui.button("Load Custom Layout").clicked()
+                            {
+                                self.studio.load_custom_layout();
+                                ui.close_menu();
+                            }
+                            ui.separator();
                             ui.label(egui::RichText::new("UI Scale").small().color(STONE));
                             ui.horizontal(|ui| {
-                                for (sc, lbl) in [(0.85_f32, "85%"), (1.0, "100%"), (1.15, "115%")] {
+                                for (sc, lbl) in [(0.85_f32, "85%"), (1.0, "100%"), (1.15, "115%"), (1.25, "125%")] {
                                     if ui.selectable_label((self.studio.config.ui_scale - sc).abs() < 0.04, lbl).clicked() {
                                         self.studio.config.ui_scale = sc;
                                         self.studio.config.save();
@@ -387,40 +394,41 @@ impl eframe::App for LivoraDesktopApp {
                                 }
                             });
                             ui.separator();
-                            if ui.button("Pop Out All").clicked() {
-                                self.studio.config.float_preview = true;
-                                self.studio.config.float_scenes_panel = true;
-                                self.studio.config.float_audio_panel = true;
-                                self.studio.config.float_output_panel = true;
-                                self.studio.config.save();
+                            if ui.button("Pop All to OS Windows").clicked() {
+                                self.studio.pop_all_to_os_windows();
                                 ui.close_menu();
                             }
-                            if ui.button("Reset Layout").clicked() {
-                                self.studio.reset_layout();
+                            if ui.button("Dock All Back").clicked() {
+                                self.studio.dock_all_back();
                                 ui.close_menu();
                             }
                         });
                         ui.menu_button(egui::RichText::new("Tools").color(STONE).size(11.5), |ui| {
-                            if ui.checkbox(&mut self.studio.show_presets, "Quality Presets").clicked() {
-                                ui.close_menu();
+                            for id in [
+                                livora_capture::PanelId::Presets,
+                                livora_capture::PanelId::Scenes,
+                                livora_capture::PanelId::Console,
+                                livora_capture::PanelId::Stats,
+                            ] {
+                                let mut vis = self.studio.config.is_panel_visible(id);
+                                if ui.checkbox(&mut vis, id.label()).clicked() {
+                                    self.studio.toggle_panel(id);
+                                    ui.close_menu();
+                                }
                             }
-                            if ui.checkbox(&mut self.studio.show_scenes_mgr, "Scene Manager").clicked() {
-                                ui.close_menu();
-                            }
-                            if ui.checkbox(&mut self.studio.show_console, "Console Log").clicked() {
-                                ui.close_menu();
-                            }
-                            if ui.checkbox(&mut self.studio.show_stats, "Stats & Hardware").clicked() {
+                            ui.separator();
+                            if ui.button("Record 3s Quality Test").clicked() {
+                                self.studio.start_test_recording_3s();
                                 ui.close_menu();
                             }
                             ui.separator();
                             if ui.button("About Livora").clicked() {
-                                self.studio.show_about = true;
+                                self.studio.show_panel(livora_capture::PanelId::About);
                                 ui.close_menu();
                             }
                         });
                         if ui.add(egui::Button::new(egui::RichText::new("Settings").color(STONE).size(11.5)).fill(egui::Color32::TRANSPARENT).stroke(egui::Stroke::NONE)).clicked() {
-                            self.studio.show_settings = !self.studio.show_settings;
+                            self.studio.toggle_panel(livora_capture::PanelId::Settings);
                         }
                     }
                     if ui.add(egui::Button::new(egui::RichText::new("Guide").color(STONE).size(11.5)).fill(egui::Color32::TRANSPARENT).stroke(egui::Stroke::NONE)).clicked() {
@@ -549,12 +557,13 @@ impl eframe::App for LivoraDesktopApp {
                 render_guide_modal(ctx, &mut self.show_guide);
             }
             // In Game Mode, repaint once per second to save GPU/CPU for AAA games.
+            // Otherwise match repaint cadence to the user's selected preview FPS (up to 60 fps)!
             let delay_ms = if self.studio.game_mode {
                 1000
-            } else if self.studio.config.preview_enabled {
-                85
+            } else if self.studio.config.is_panel_visible(livora_capture::PanelId::Preview) {
+                (1000 / self.studio.config.preview_fps.clamp(15, 60)).max(16) as u64
             } else {
-                250
+                200
             };
             ctx.request_repaint_after(std::time::Duration::from_millis(delay_ms));
             return;

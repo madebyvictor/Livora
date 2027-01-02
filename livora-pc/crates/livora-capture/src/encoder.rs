@@ -162,20 +162,34 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
     };
     let cursor_flag = if spec.capture_cursor { "1" } else { "0" };
     let sws = spec.scale_filter.ffmpeg_flag();
+    let (out_cs, out_cp, out_ct) = match spec.color_matrix {
+        ColorMatrix::Bt709 => ("bt709", "bt709", "bt709"),
+        ColorMatrix::Bt601 => ("smpte170m", "smpte170m", "smpte170m"),
+    };
+    let out_cr = match spec.color_range {
+        ColorRange::Limited => "tv",
+        ColorRange::Full => "pc",
+    };
 
     // Video capture input
     let using_ddagrab = spec.source_kind == CaptureSourceKind::Display && spec.use_dxgi;
     if using_ddagrab {
         let idx = spec.monitor.as_ref().map(|m| m.index).unwrap_or(0);
+        // Always enforce fps={fps} for monotonic PTS/DTS and exact target frame cadence,
+        // and explicitly convert sRGB BGRA -> requested BT.709/BT.601 matrix & range.
         let scale_part = if spec.output_width > 0 && spec.output_height > 0 {
-            format!(",scale={}:{}:flags={sws}", spec.output_width & !1, spec.output_height & !1)
+            let w = spec.output_width & !1;
+            let h = spec.output_height & !1;
+            format!(
+                "scale={w}:{h}:force_original_aspect_ratio=decrease:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+            )
         } else {
-            String::new()
+            format!("scale=iw:ih:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr}")
         };
         args.extend([
             "-filter_complex".into(),
             format!(
-                "ddagrab=output_idx={idx}:framerate={fps}:draw_mouse={cursor_flag},hwdownload,format=bgra{scale_part},format=nv12[vout]"
+                "ddagrab=output_idx={idx}:framerate={fps}:draw_mouse={cursor_flag},hwdownload,format=bgra,fps={fps},{scale_part},format=nv12[vout]"
             ),
         ]);
     } else {
@@ -238,11 +252,14 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             args.extend([
                 "-vf".into(),
                 format!(
-                    "scale={w}:{h}:force_original_aspect_ratio=decrease:flags={sws},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
+                    "scale={w}:{h}:force_original_aspect_ratio=decrease:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
                 ),
             ]);
         } else {
-            args.extend(["-vf".into(), "format=yuv420p".into()]);
+            args.extend([
+                "-vf".into(),
+                format!("scale=iw:ih:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},format=yuv420p"),
+            ]);
         }
     }
 
@@ -254,6 +271,11 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
     let is_nvenc = enc.contains("nvenc");
     let is_amf = enc.contains("amf");
     let is_qsv = enc.contains("qsv");
+    let enc_pix_fmt = if using_ddagrab && (is_nvenc || is_qsv || is_amf) {
+        "nv12"
+    } else {
+        "yuv420p"
+    };
     let bf = if spec.latency_tune == LatencyTune::UltraLow {
         0
     } else {
@@ -296,10 +318,10 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
                 args.extend(["-rc".into(), "vbr".into(), "-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{}k", (bitrate_k * 3) / 2), "-bufsize".into(), format!("{bufsize_k}k")]);
             }
             RateControl::Cqp => {
-                args.extend(["-rc".into(), "constqp".into(), "-qp".into(), qp.to_string()]);
+                args.extend(["-rc".into(), "constqp".into(), "-b:v".into(), "0".into(), "-qp".into(), qp.to_string()]);
             }
         }
-        args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), "yuv420p".into()]);
+        args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), enc_pix_fmt.into()]);
     } else if is_amf {
         let quality = match spec.encoder_preset {
             EncoderPreset::Fastest | EncoderPreset::Fast => "speed",
@@ -319,7 +341,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
                 args.extend(["-rc".into(), "cqp".into(), "-qp_i".into(), qp.to_string(), "-qp_p".into(), qp.to_string()]);
             }
         }
-        args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), "yuv420p".into()]);
+        args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), enc_pix_fmt.into()]);
     } else if is_qsv {
         let preset = match spec.encoder_preset {
             EncoderPreset::Fastest => "veryfast",
@@ -340,7 +362,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
                 args.extend(["-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{bitrate_k}k"), "-bufsize".into(), format!("{bufsize_k}k")]);
             }
         }
-        args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), "yuv420p".into()]);
+        args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), enc_pix_fmt.into()]);
     } else {
         let preset = match spec.encoder_preset {
             EncoderPreset::Fastest => "ultrafast",
@@ -360,20 +382,12 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), "yuv420p".into()]);
     }
 
-    // Color tagging
-    let (cs, cp, ct) = match spec.color_matrix {
-        ColorMatrix::Bt709 => ("bt709", "bt709", "bt709"),
-        ColorMatrix::Bt601 => ("smpte170m", "smpte170m", "smpte170m"),
-    };
-    let cr = match spec.color_range {
-        ColorRange::Limited => "tv",
-        ColorRange::Full => "pc",
-    };
+    // Color tagging (matches exact out_color_matrix / out_range conversion above!)
     args.extend([
-        "-colorspace".into(), cs.into(),
-        "-color_primaries".into(), cp.into(),
-        "-color_trc".into(), ct.into(),
-        "-color_range".into(), cr.into(),
+        "-colorspace".into(), out_cs.into(),
+        "-color_primaries".into(), out_cp.into(),
+        "-color_trc".into(), out_ct.into(),
+        "-color_range".into(), out_cr.into(),
         "-g".into(), gop.to_string(),
         "-keyint_min".into(), gop.to_string(),
         "-r".into(), fps.to_string(),

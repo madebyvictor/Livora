@@ -136,11 +136,153 @@ pub enum DockPosition {
 }
 impl Default for DockPosition { fn default() -> Self { Self::Bottom } }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PanelId {
+    Preview,
     Sources,
     Audio,
     Stream,
+    Settings,
+    Presets,
+    Scenes,
+    Console,
+    Stats,
+    About,
+}
+
+impl PanelId {
+    pub const ALL: [PanelId; 10] = [
+        Self::Preview,
+        Self::Sources,
+        Self::Audio,
+        Self::Stream,
+        Self::Settings,
+        Self::Presets,
+        Self::Scenes,
+        Self::Console,
+        Self::Stats,
+        Self::About,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preview => "Preview",
+            Self::Sources => "Sources",
+            Self::Audio => "Audio",
+            Self::Stream => "Stream",
+            Self::Settings => "Settings",
+            Self::Presets => "Quality Presets",
+            Self::Scenes => "Scene Manager",
+            Self::Console => "Console Log",
+            Self::Stats => "Stats & Hardware",
+            Self::About => "About Livora",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Preview => "Preview",
+            Self::Sources => "Sources",
+            Self::Audio => "Audio",
+            Self::Stream => "Stream",
+            Self::Settings => "Settings",
+            Self::Presets => "Presets",
+            Self::Scenes => "Scenes",
+            Self::Console => "Console",
+            Self::Stats => "Stats",
+            Self::About => "About",
+        }
+    }
+
+    pub fn default_window_size(self) -> [f32; 2] {
+        match self {
+            Self::Preview => [640.0, 380.0],
+            Self::Sources => [320.0, 220.0],
+            Self::Audio => [320.0, 240.0],
+            Self::Stream => [340.0, 220.0],
+            Self::Settings => [590.0, 440.0],
+            Self::Presets => [460.0, 380.0],
+            Self::Scenes => [380.0, 280.0],
+            Self::Console => [640.0, 300.0],
+            Self::Stats => [360.0, 300.0],
+            Self::About => [420.0, 220.0],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PanelPlacement {
+    Center,
+    Left,
+    Right,
+    Bottom,
+    Float,
+    OsWindow,
+}
+
+impl PanelPlacement {
+    pub const ALL: [PanelPlacement; 6] = [
+        Self::Center,
+        Self::Left,
+        Self::Right,
+        Self::Bottom,
+        Self::Float,
+        Self::OsWindow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Center => "Center Tab",
+            Self::Left => "Left Sidebar",
+            Self::Right => "Right Sidebar",
+            Self::Bottom => "Bottom Dock",
+            Self::Float => "Float Inside",
+            Self::OsWindow => "OS Window (Pop Out)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutPreset {
+    DefaultStudio,
+    ObsSidebars,
+    ProTuningDesk,
+    MultiMonitor,
+    CompactBar,
+}
+
+impl LayoutPreset {
+    pub const ALL: [LayoutPreset; 5] = [
+        Self::DefaultStudio,
+        Self::ObsSidebars,
+        Self::ProTuningDesk,
+        Self::MultiMonitor,
+        Self::CompactBar,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DefaultStudio => "Default Studio",
+            Self::ObsSidebars => "OBS Sidebars",
+            Self::ProTuningDesk => "Pro Tuning Desk",
+            Self::MultiMonitor => "Multi-Monitor (OS Pop Out)",
+            Self::CompactBar => "Compact Bar",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedLayoutSnapshot {
+    pub placements: BTreeMap<PanelId, PanelPlacement>,
+    pub visible: BTreeMap<PanelId, bool>,
+    pub order: Vec<PanelId>,
+    pub weights: BTreeMap<PanelId, f32>,
+    pub active_center_tab: PanelId,
+    pub left_dock_width: f32,
+    pub right_dock_width: f32,
+    pub bottom_dock_height: f32,
+    pub preview_zoom: f32,
+    pub ui_scale: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,15 +435,54 @@ pub struct StudioScene {
     pub show_phone_source: bool,
 }
 
-fn default_panel_order() -> Vec<PanelId> { vec![PanelId::Sources, PanelId::Audio, PanelId::Stream] }
-fn default_dock_height() -> f32 { 220.0 }
+fn default_panel_order() -> Vec<PanelId> { PanelId::ALL.to_vec() }
+fn default_dock_height() -> f32 { 230.0 }
+fn default_side_left() -> f32 { 290.0 }
+fn default_side_right() -> f32 { 310.0 }
 fn default_split_a() -> f32 { 0.32 }
 fn default_split_b() -> f32 { 0.66 }
 fn default_true() -> bool { true }
 fn default_one() -> f32 { 1.0 }
 fn default_cqp_qp() -> u32 { 20 }
 fn default_audio_kbps() -> u32 { 192 }
-fn default_preview_fps() -> u32 { 15 }
+fn default_preview_fps() -> u32 { 30 }
+fn default_preview_max_width() -> u32 { 1920 }
+fn default_center_tab() -> PanelId { PanelId::Preview }
+
+fn default_placements() -> BTreeMap<PanelId, PanelPlacement> {
+    let mut m = BTreeMap::new();
+    m.insert(PanelId::Preview, PanelPlacement::Center);
+    m.insert(PanelId::Sources, PanelPlacement::Bottom);
+    m.insert(PanelId::Audio, PanelPlacement::Bottom);
+    m.insert(PanelId::Stream, PanelPlacement::Bottom);
+    m.insert(PanelId::Settings, PanelPlacement::Center);
+    m.insert(PanelId::Presets, PanelPlacement::Right);
+    m.insert(PanelId::Scenes, PanelPlacement::Left);
+    m.insert(PanelId::Console, PanelPlacement::Bottom);
+    m.insert(PanelId::Stats, PanelPlacement::Right);
+    m.insert(PanelId::About, PanelPlacement::Float);
+    m
+}
+
+fn default_visibility() -> BTreeMap<PanelId, bool> {
+    let mut m = BTreeMap::new();
+    for id in PanelId::ALL {
+        let vis = matches!(
+            id,
+            PanelId::Preview | PanelId::Sources | PanelId::Audio | PanelId::Stream
+        );
+        m.insert(id, vis);
+    }
+    m
+}
+
+fn default_weights() -> BTreeMap<PanelId, f32> {
+    let mut m = BTreeMap::new();
+    for id in PanelId::ALL {
+        m.insert(id, 1.0);
+    }
+    m
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudioConfig {
@@ -342,6 +523,8 @@ pub struct StudioConfig {
     pub audio_bitrate_kbps: u32,
     #[serde(default = "default_preview_fps")]
     pub preview_fps: u32,
+    #[serde(default = "default_preview_max_width")]
+    pub preview_max_width: u32,
     #[serde(default)]
     pub process_priority: ProcessPriority,
     #[serde(default = "default_true")]
@@ -382,6 +565,22 @@ pub struct StudioConfig {
     pub dock_position: DockPosition,
     #[serde(default = "default_panel_order")]
     pub panel_order: Vec<PanelId>,
+    #[serde(default = "default_placements")]
+    pub panel_placements: BTreeMap<PanelId, PanelPlacement>,
+    #[serde(default = "default_visibility")]
+    pub panel_visible: BTreeMap<PanelId, bool>,
+    #[serde(default = "default_weights")]
+    pub panel_weights: BTreeMap<PanelId, f32>,
+    #[serde(default = "default_center_tab")]
+    pub active_center_tab: PanelId,
+    #[serde(default = "default_side_left")]
+    pub left_dock_width: f32,
+    #[serde(default = "default_side_right")]
+    pub right_dock_width: f32,
+    #[serde(default = "default_dock_height")]
+    pub bottom_dock_height: f32,
+    #[serde(default)]
+    pub saved_custom_layout: Option<SavedLayoutSnapshot>,
     #[serde(default = "default_one")]
     pub preview_zoom: f32,
     #[serde(default = "default_one")]
@@ -423,7 +622,7 @@ impl Default for StudioConfig {
             selected_monitor_idx: 0,
             selected_window_title: String::new(),
             source_kind: CaptureSourceKind::Display,
-            prefer_dxgi: false,
+            prefer_dxgi: true,
             encoder_id: "auto".to_string(),
             output_width: 1920,
             output_height: 1080,
@@ -441,7 +640,8 @@ impl Default for StudioConfig {
             record_format: RecordFormat::Mkv,
             recordings_dir: String::new(),
             audio_bitrate_kbps: 192,
-            preview_fps: 15,
+            preview_fps: default_preview_fps(),
+            preview_max_width: default_preview_max_width(),
             process_priority: ProcessPriority::AboveNormal,
             capture_cursor: true,
             desktop_audio_enabled: true,
@@ -465,6 +665,14 @@ impl Default for StudioConfig {
             float_preview: false,
             dock_position: DockPosition::Bottom,
             panel_order: default_panel_order(),
+            panel_placements: default_placements(),
+            panel_visible: default_visibility(),
+            panel_weights: default_weights(),
+            active_center_tab: default_center_tab(),
+            left_dock_width: default_side_left(),
+            right_dock_width: default_side_right(),
+            bottom_dock_height: default_dock_height(),
+            saved_custom_layout: None,
             preview_zoom: 1.0,
             ui_scale: 1.0,
             destinations,
@@ -492,10 +700,174 @@ impl StudioConfig {
                 .entry(p)
                 .or_insert_with(|| SavedDestination::empty(p));
         }
-        if cfg.panel_order.len() != 3 {
-            cfg.panel_order = default_panel_order();
+        if cfg.panel_order.len() != PanelId::ALL.len() {
+            let mut order = Vec::with_capacity(PanelId::ALL.len());
+            for id in cfg.panel_order {
+                if !order.contains(&id) {
+                    order.push(id);
+                }
+            }
+            for id in PanelId::ALL {
+                if !order.contains(&id) {
+                    order.push(id);
+                }
+            }
+            cfg.panel_order = order;
+        }
+        let def_p = default_placements();
+        for id in PanelId::ALL {
+            cfg.panel_placements
+                .entry(id)
+                .or_insert_with(|| *def_p.get(&id).unwrap_or(&PanelPlacement::Bottom));
+            cfg.panel_visible.entry(id).or_insert(matches!(
+                id,
+                PanelId::Preview | PanelId::Sources | PanelId::Audio | PanelId::Stream
+            ));
+            cfg.panel_weights.entry(id).or_insert(1.0);
+        }
+        if cfg.preview_max_width != 0 && cfg.preview_max_width < 320 {
+            cfg.preview_max_width = default_preview_max_width();
         }
         cfg
+    }
+
+    pub fn panel_placement(&self, id: PanelId) -> PanelPlacement {
+        *self
+            .panel_placements
+            .get(&id)
+            .unwrap_or(&PanelPlacement::Bottom)
+    }
+
+    pub fn is_panel_visible(&self, id: PanelId) -> bool {
+        *self.panel_visible.get(&id).unwrap_or(&false)
+    }
+
+    pub fn set_panel_visible(&mut self, id: PanelId, vis: bool) {
+        self.panel_visible.insert(id, vis);
+        if id == PanelId::Preview {
+            self.preview_enabled = vis;
+        }
+        if vis && self.panel_placement(id) == PanelPlacement::Center {
+            self.active_center_tab = id;
+        }
+    }
+
+    pub fn set_panel_placement(&mut self, id: PanelId, placement: PanelPlacement) {
+        self.panel_placements.insert(id, placement);
+        self.panel_visible.insert(id, true);
+        if id == PanelId::Preview {
+            self.preview_enabled = true;
+        }
+        if placement == PanelPlacement::Center {
+            self.active_center_tab = id;
+        }
+    }
+
+    pub fn panel_weight(&self, id: PanelId) -> f32 {
+        self.panel_weights.get(&id).copied().unwrap_or(1.0).max(0.25)
+    }
+
+    pub fn snapshot_layout(&self) -> SavedLayoutSnapshot {
+        SavedLayoutSnapshot {
+            placements: self.panel_placements.clone(),
+            visible: self.panel_visible.clone(),
+            order: self.panel_order.clone(),
+            weights: self.panel_weights.clone(),
+            active_center_tab: self.active_center_tab,
+            left_dock_width: self.left_dock_width,
+            right_dock_width: self.right_dock_width,
+            bottom_dock_height: self.bottom_dock_height,
+            preview_zoom: self.preview_zoom,
+            ui_scale: self.ui_scale,
+        }
+    }
+
+    pub fn restore_layout(&mut self, snap: &SavedLayoutSnapshot) {
+        self.panel_placements = snap.placements.clone();
+        self.panel_visible = snap.visible.clone();
+        self.panel_order = snap.order.clone();
+        self.panel_weights = snap.weights.clone();
+        self.active_center_tab = snap.active_center_tab;
+        self.left_dock_width = snap.left_dock_width.clamp(200.0, 720.0);
+        self.right_dock_width = snap.right_dock_width.clamp(200.0, 720.0);
+        self.bottom_dock_height = snap.bottom_dock_height.clamp(110.0, 620.0);
+        self.preview_zoom = snap.preview_zoom.clamp(0.4, 1.0);
+        self.ui_scale = snap.ui_scale.clamp(0.8, 1.35);
+        self.preview_enabled = self.is_panel_visible(PanelId::Preview);
+    }
+
+    pub fn apply_layout_preset(&mut self, preset: LayoutPreset) {
+        self.panel_order = default_panel_order();
+        self.panel_weights = default_weights();
+        self.panel_visible = default_visibility();
+        self.preview_enabled = true;
+        self.preview_zoom = 1.0;
+        self.active_center_tab = PanelId::Preview;
+
+        match preset {
+            LayoutPreset::DefaultStudio => {
+                self.panel_placements = default_placements();
+                self.left_dock_width = 280.0;
+                self.right_dock_width = 300.0;
+                self.bottom_dock_height = 220.0;
+            }
+            LayoutPreset::ObsSidebars => {
+                self.panel_placements = default_placements();
+                self.panel_placements.insert(PanelId::Preview, PanelPlacement::Center);
+                self.panel_placements.insert(PanelId::Sources, PanelPlacement::Left);
+                self.panel_placements.insert(PanelId::Scenes, PanelPlacement::Left);
+                self.panel_placements.insert(PanelId::Audio, PanelPlacement::Right);
+                self.panel_placements.insert(PanelId::Stream, PanelPlacement::Right);
+                self.panel_placements.insert(PanelId::Console, PanelPlacement::Bottom);
+                self.panel_visible.insert(PanelId::Scenes, true);
+                self.panel_visible.insert(PanelId::Console, true);
+                self.left_dock_width = 280.0;
+                self.right_dock_width = 300.0;
+                self.bottom_dock_height = 175.0;
+            }
+            LayoutPreset::ProTuningDesk => {
+                self.panel_placements = default_placements();
+                self.panel_placements.insert(PanelId::Preview, PanelPlacement::Center);
+                self.panel_placements.insert(PanelId::Settings, PanelPlacement::Center);
+                self.panel_placements.insert(PanelId::Presets, PanelPlacement::Center);
+                self.panel_placements.insert(PanelId::Stats, PanelPlacement::Right);
+                self.panel_placements.insert(PanelId::Console, PanelPlacement::Right);
+                self.panel_placements.insert(PanelId::Sources, PanelPlacement::Bottom);
+                self.panel_placements.insert(PanelId::Audio, PanelPlacement::Bottom);
+                self.panel_placements.insert(PanelId::Stream, PanelPlacement::Bottom);
+                self.panel_visible.insert(PanelId::Settings, true);
+                self.panel_visible.insert(PanelId::Presets, true);
+                self.panel_visible.insert(PanelId::Stats, true);
+                self.panel_visible.insert(PanelId::Console, true);
+                self.active_center_tab = PanelId::Settings;
+                self.right_dock_width = 340.0;
+                self.bottom_dock_height = 200.0;
+            }
+            LayoutPreset::MultiMonitor => {
+                self.panel_placements = default_placements();
+                self.panel_placements.insert(PanelId::Preview, PanelPlacement::Center);
+                self.panel_placements.insert(PanelId::Sources, PanelPlacement::Bottom);
+                self.panel_placements.insert(PanelId::Audio, PanelPlacement::Bottom);
+                self.panel_placements.insert(PanelId::Stream, PanelPlacement::Bottom);
+                self.panel_placements.insert(PanelId::Settings, PanelPlacement::OsWindow);
+                self.panel_placements.insert(PanelId::Presets, PanelPlacement::OsWindow);
+                self.panel_placements.insert(PanelId::Stats, PanelPlacement::OsWindow);
+                self.panel_visible.insert(PanelId::Settings, true);
+                self.panel_visible.insert(PanelId::Presets, true);
+                self.panel_visible.insert(PanelId::Stats, true);
+                self.bottom_dock_height = 210.0;
+            }
+            LayoutPreset::CompactBar => {
+                self.panel_placements = default_placements();
+                self.panel_placements.insert(PanelId::Preview, PanelPlacement::OsWindow);
+                self.panel_placements.insert(PanelId::Sources, PanelPlacement::Bottom);
+                self.panel_placements.insert(PanelId::Audio, PanelPlacement::Bottom);
+                self.panel_placements.insert(PanelId::Stream, PanelPlacement::Bottom);
+                self.panel_visible.insert(PanelId::Preview, false);
+                self.preview_enabled = false;
+                self.bottom_dock_height = 240.0;
+            }
+        }
     }
 
     pub fn save(&self) {

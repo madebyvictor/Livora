@@ -197,6 +197,17 @@ mod ffi {
         pub fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
         pub fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
         pub fn DeleteObject(ho: HGDIOBJ) -> BOOL;
+        pub fn BitBlt(
+            hdc: HDC,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: HDC,
+            x1: i32,
+            y1: i32,
+            rop: DWORD,
+        ) -> BOOL;
         pub fn SetStretchBltMode(hdc: HDC, mode: i32) -> i32;
         pub fn StretchBlt(
             hdc_dest: HDC,
@@ -478,7 +489,8 @@ pub fn sample_system_metrics() -> SystemMetrics {
     }
 }
 
-/// Capture a lightweight scaled RGBA thumbnail of a monitor region for the Studio preview.
+/// Capture a sharp RGBA frame of a monitor region for the Studio preview.
+/// Pass `max_width == 0` for lossless 1:1 native capture (uses fast `BitBlt` with zero blur).
 /// Called ONLY when Preview is enabled (0% overhead in Game Mode).
 pub fn capture_region_thumbnail(
     src_x: i32,
@@ -489,13 +501,16 @@ pub fn capture_region_thumbnail(
 ) -> Option<PreviewFrame> {
     #[cfg(windows)]
     unsafe {
-        if src_w <= 0 || src_h <= 0 || max_width == 0 {
+        if src_w <= 0 || src_h <= 0 {
             return None;
         }
-        let dst_w = (src_w as u32).min(max_width).max(2) & !1;
-        let dst_h = (((src_h as u64) * (dst_w as u64)) / (src_w as u64))
-            .max(2) as u32
-            & !1;
+        let target_cap = if max_width == 0 { src_w as u32 } else { max_width };
+        let dst_w = (src_w as u32).min(target_cap).max(2) & !1;
+        let dst_h = if dst_w == (src_w as u32 & !1) {
+            (src_h as u32).max(2) & !1
+        } else {
+            (((src_h as u64) * (dst_w as u64)) / (src_w as u64)).max(2) as u32 & !1
+        };
 
         let screen_dc = ffi::GetDC(core::ptr::null_mut());
         if screen_dc.is_null() {
@@ -514,20 +529,35 @@ pub fn capture_region_thumbnail(
         }
 
         let old_obj = ffi::SelectObject(mem_dc, bmp);
-        ffi::SetStretchBltMode(mem_dc, ffi::HALFTONE);
-        let ok = ffi::StretchBlt(
-            mem_dc,
-            0,
-            0,
-            dst_w as i32,
-            dst_h as i32,
-            screen_dc,
-            src_x,
-            src_y,
-            src_w,
-            src_h,
-            ffi::SRCCOPY,
-        );
+        let ok = if dst_w == src_w as u32 && dst_h == src_h as u32 {
+            // 1:1 native copy -- zero scaling blur and faster than StretchBlt!
+            ffi::BitBlt(
+                mem_dc,
+                0,
+                0,
+                dst_w as i32,
+                dst_h as i32,
+                screen_dc,
+                src_x,
+                src_y,
+                ffi::SRCCOPY,
+            )
+        } else {
+            ffi::SetStretchBltMode(mem_dc, ffi::HALFTONE);
+            ffi::StretchBlt(
+                mem_dc,
+                0,
+                0,
+                dst_w as i32,
+                dst_h as i32,
+                screen_dc,
+                src_x,
+                src_y,
+                src_w,
+                src_h,
+                ffi::SRCCOPY,
+            )
+        };
 
         let mut frame = None;
         if ok != 0 {

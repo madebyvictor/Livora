@@ -12,8 +12,9 @@ pub mod win32_sys;
 
 pub use config::{
     CaptureSourceKind, ColorMatrix, ColorRange, DockPosition, EncoderPreset, LatencyTune,
-    OutputResolution, PanelId, PlatformId, ProcessPriority, RateControl, RecordFormat,
-    SavedDestination, ScaleFilter, StudioConfig, StudioScene,
+    LayoutPreset, OutputResolution, PanelId, PanelPlacement, PlatformId, ProcessPriority,
+    RateControl, RecordFormat, SavedDestination, SavedLayoutSnapshot, ScaleFilter, StudioConfig,
+    StudioScene,
 };
 pub use encoder::{
     build_ffmpeg_args, default_pc_recordings_dir, escape_tee_path, probe_encoders,
@@ -96,6 +97,23 @@ mod tests {
         assert!(args.contains(&"16".to_string()));
         assert!(args.contains(&"tee".to_string()));
         assert!(args.last().unwrap().contains("matroska"));
+        assert!(args.iter().any(|a| a.contains("out_color_matrix=bt709")));
+    }
+
+    #[test]
+    fn builds_ddagrab_nv12_with_monotonic_fps() {
+        let mut spec = sample_spec();
+        spec.use_dxgi = true;
+        spec.encoder_id = "av1_nvenc".into();
+        spec.rate_control = RateControl::Cqp;
+        spec.record_path = Some(std::path::PathBuf::from(r"C:\Videos\Livora\av1.mkv"));
+        spec.stream_endpoints.clear();
+        let args = build_ffmpeg_args(&spec);
+        let fc = args.iter().find(|a| a.contains("ddagrab=")).unwrap();
+        assert!(fc.contains("fps=120"));
+        assert!(fc.contains("out_color_matrix=bt709"));
+        assert!(fc.contains("format=nv12"));
+        assert!(args.contains(&"nv12".to_string()));
     }
 
     #[test]
