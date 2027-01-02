@@ -88,6 +88,7 @@ class ThermalGovernor(
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private var pollJob: Job? = null
+    private var coolTicks: Int = 0
 
     private val _currentStep = MutableStateFlow(DegradationStep.NONE)
     val currentStep: StateFlow<DegradationStep> = _currentStep.asStateFlow()
@@ -139,15 +140,26 @@ class ThermalGovernor(
             }
         }
 
-        // Only advance the ladder downward — never auto-recover upward without
-        // a full headroom reset. This prevents oscillation.
+        // Advance downward immediately on heat spikes; recover upward cleanly after 3 consecutive
+        // cool evaluations (prevents oscillation while avoiding permanent throttling).
         val currentOrdinal = _currentStep.value.ordinal
         val newOrdinal = newStep.ordinal
 
         if (newOrdinal > currentOrdinal) {
+            coolTicks = 0
             Log.w(TAG, "[WARN] Degradation: ${_currentStep.value} -> $newStep (headroom=$headroom)")
             _currentStep.value = newStep
             listener.onDegradationStepChanged(newStep, headroom)
+        } else if (newOrdinal < currentOrdinal && currentOrdinal > 0) {
+            coolTicks++
+            if (coolTicks >= 3) {
+                coolTicks = 0
+                Log.i(TAG, "[INFO] Thermal recovery: ${_currentStep.value} -> $newStep (headroom=$headroom)")
+                _currentStep.value = newStep
+                listener.onDegradationStepChanged(newStep, headroom)
+            }
+        } else {
+            coolTicks = 0
         }
     }
 
@@ -179,8 +191,9 @@ class ThermalGovernor(
 
 interface DegradationListener {
     /**
-     * Called when the degradation step changes (always advances, never retreats
-     * automatically). Implementations should apply the step immediately:
+     * Called when the degradation step changes (advances immediately on heat spikes and
+     * recovers upward after 3 consecutive cool evaluations). Implementations should apply
+     * both throttling and recovery idempotently from the session base bitrate:
      *   - [DegradationStep.OVERLAYS_REDUCED] -> disable animated overlay layers
      *   - [DegradationStep.BITRATE_REDUCED]  -> request encoder bitrate change
      *   - [DegradationStep.FPS_CAPPED_30]    -> drop encoder fps

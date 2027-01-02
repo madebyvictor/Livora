@@ -257,6 +257,8 @@ pub async fn run_usb_watcher(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut prepared_serial: Option<String> = None;
+    let mut reverse_check_tick: u32 = 0;
+    let mut missing_tunnel_strikes: u32 = 0;
     let mut cached_adb: Option<PathBuf> = locate_adb();
 
     loop {
@@ -319,6 +321,8 @@ pub async fn run_usb_watcher(
 
         if devices.is_empty() {
             prepared_serial = None;
+            reverse_check_tick = 0;
+            missing_tunnel_strikes = 0;
             let _ = status_tx.send_if_modified(|s| {
                 if *s != UsbDeviceState::WaitingForPhone {
                     *s = UsbDeviceState::WaitingForPhone;
@@ -365,6 +369,8 @@ pub async fn run_usb_watcher(
             }
             "offline" => {
                 prepared_serial = None;
+                reverse_check_tick = 0;
+                missing_tunnel_strikes = 0;
                 let next = UsbDeviceState::Offline {
                     serial: first.serial.clone(),
                 };
@@ -379,6 +385,38 @@ pub async fn run_usb_watcher(
             }
             "device" => {
                 let serial = first.serial.clone();
+                // Even if `prepared_serial` matches (e.g. a fast <2s USB replug), periodically verify
+                // the adb reverse mapping because Android clears it on every USB drop.
+                // Check every 3rd poll (~6s) with exact token matching and tolerate transient timeouts
+                // so active high-bitrate streaming never gets interrupted mid-game.
+                if prepared_serial.as_deref() == Some(serial.as_str()) {
+                    reverse_check_tick = reverse_check_tick.wrapping_add(1);
+                    if reverse_check_tick % 3 == 0 {
+                        let needle = format!("tcp:{port}");
+                        match run_adb(&adb_path, &["-s", &serial, "reverse", "--list"]).await {
+                            Ok(out) => {
+                                let still_mapped = out.lines().any(|line| {
+                                    let parts: Vec<&str> = line.split_whitespace().collect();
+                                    parts.len() >= 3 && parts[1] == needle && parts[2] == needle
+                                });
+                                if still_mapped {
+                                    missing_tunnel_strikes = 0;
+                                } else {
+                                    missing_tunnel_strikes += 1;
+                                    if missing_tunnel_strikes >= 2 {
+                                        info!("[INFO] USB tunnel lost on {serial} (fast replug) -- re-establishing");
+                                        prepared_serial = None;
+                                        missing_tunnel_strikes = 0;
+                                        reverse_check_tick = 0;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                // Ignore transient adb timeout during heavy USB traffic.
+                            }
+                        }
+                    }
+                }
                 if prepared_serial.as_deref() != Some(serial.as_str()) {
                     info!("[INFO] Detected authorized USB Android device: {serial}");
 

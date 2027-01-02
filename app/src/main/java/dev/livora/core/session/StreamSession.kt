@@ -271,6 +271,7 @@ class StreamSession(
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    private val baseBitrateBps = config.bitrateBps
     @Volatile private var currentBitrateBps = config.bitrateBps
 
     fun start(projection: MediaProjection? = null) {
@@ -764,27 +765,39 @@ class StreamSession(
     }
 
     override fun onDegradationStepChanged(step: DegradationStep, headroom: Float) {
-        Log.w(TAG, "[WARN] Thermal degradation applied: $step")
         when (step) {
-            DegradationStep.OVERLAYS_REDUCED -> {}
+            DegradationStep.NONE, DegradationStep.OVERLAYS_REDUCED -> {
+                if (currentBitrateBps != baseBitrateBps) {
+                    currentBitrateBps = baseBitrateBps
+                    encoder.requestBitrateChange(baseBitrateBps)
+                    Log.i(TAG, "[INFO] Thermal recovered ($step): restored bitrate to ${baseBitrateBps / 1000}kbps")
+                } else {
+                    Log.i(TAG, "[INFO] Thermal step: $step")
+                }
+                stateMachine.onRecovered()
+            }
             DegradationStep.BITRATE_REDUCED -> {
                 val factor = ThermalGovernor.bitrateFactorFor(config.thermalMode)
                 if (factor < 1.0f) {
-                    val reduced = (currentBitrateBps * factor).roundToInt()
-                    currentBitrateBps = reduced
-                    encoder.requestBitrateChange(reduced)
-                    stateMachine.onDegraded("bitrate reduced to ${reduced / 1000}kbps")
+                    val target = (baseBitrateBps * factor).roundToInt()
+                    if (currentBitrateBps != target) {
+                        currentBitrateBps = target
+                        encoder.requestBitrateChange(target)
+                        Log.w(TAG, "[WARN] Thermal degradation applied: $step (${target / 1000}kbps)")
+                    }
+                    stateMachine.onDegraded("bitrate reduced to ${target / 1000}kbps")
                 }
             }
             DegradationStep.FPS_CAPPED_30 -> {
+                Log.w(TAG, "[WARN] Thermal degradation applied: $step")
                 // Note: dynamic surface FPS throttling is not yet applied mid-session;
                 // warn the user honestly so they can lower FPS or thermal mode if needed.
                 stateMachine.onDegraded("Thermal warning: consider switching to 30 fps or Cool mode")
             }
             DegradationStep.USER_ACTION_REQUIRED -> {
+                Log.w(TAG, "[WARN] Thermal degradation applied: $step")
                 stateMachine.onDegraded("Device hot -- lower bitrate or pause stream to cool down")
             }
-            DegradationStep.NONE -> {}
         }
     }
 

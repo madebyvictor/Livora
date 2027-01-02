@@ -4,7 +4,9 @@
 //! independent gain, mute, and live buffer-fill telemetry.
 
 pub mod pc_capture;
-pub use pc_capture::{list_input_devices, list_output_devices, PcAudioCapture, PcAudioControls};
+pub use pc_capture::{
+    is_call_mode_label, list_input_devices, list_output_devices, PcAudioCapture, PcAudioControls,
+};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};

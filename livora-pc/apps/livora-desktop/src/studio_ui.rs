@@ -16,17 +16,18 @@
 //! - Zero emojis, zero pulsing dots, zero mock/fake numbers.
 
 use eframe::egui;
-use livora_audio::{PcAudioCapture, PcAudioControls};
+use livora_audio::{list_input_devices, list_output_devices, PcAudioCapture, PcAudioControls};
 use livora_capture::{
     capture_region_thumbnail, capture_window_thumbnail, default_pc_recordings_dir,
-    enumerate_monitors, enumerate_windows, probe_encoders, sample_system_metrics,
-    CaptureSourceKind, ColorMatrix, ColorRange, EncoderPreset, EncoderProbeResult, LatencyTune,
-    LayoutPreset, MonitorInfo, OutputResolution, PanelId, PanelPlacement, PcStreamEngine,
-    PlatformId, PreviewFrame, ProcessPriority, RateControl, RecordFormat, ScaleFilter,
-    StreamJobSpec, StudioConfig, StudioScene, SystemMetrics, WindowInfo,
+    enumerate_monitors, enumerate_windows, pick_folder_dialog, probe_encoders,
+    sample_system_metrics, save_replay_from_segments, CaptureSourceKind, ColorMatrix, ColorRange,
+    EncoderPreset, EncoderProbeResult, LatencyTune, LayoutPreset, MonitorInfo, OutputResolution,
+    PanelId, PanelPlacement, PcStreamEngine, PlatformId, PreviewFrame, ProcessPriority,
+    RateControl, RecordFormat, ScaleFilter, StreamJobSpec, StudioConfig, StudioScene,
+    SystemMetrics, WindowInfo,
 };
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -177,6 +178,7 @@ pub enum SettingsTab {
     Encoder,
     Audio,
     Recording,
+    Overlays,
     Layout,
     Hotkeys,
 }
@@ -239,6 +241,20 @@ pub struct PcStudioState {
     last_anim_tick: Instant,
     splitter_dragging: bool,
     auto_stop_record_at: Option<Instant>,
+    // Sprint 2: device lists, reconnect supervision, and Sprint 3 rolling stats graphs
+    output_devices: Vec<String>,
+    input_devices: Vec<String>,
+    user_stopped: bool,
+    was_streaming: bool,
+    reconnect_attempt: u32,
+    reconnect_at: Option<Instant>,
+    reconnect_healthy_since: Option<Instant>,
+    replay_result: Arc<Mutex<Option<String>>>,
+    replay_in_flight: Arc<AtomicBool>,
+    fps_history: VecDeque<f32>,
+    bitrate_history: VecDeque<f32>,
+    cpu_history: VecDeque<f32>,
+    ram_history: VecDeque<f32>,
     // Background sharp preview thread
     preview_target: Arc<Mutex<PreviewTarget>>,
     preview_frame: Arc<Mutex<Option<PreviewFrame>>>,
@@ -372,6 +388,19 @@ impl PcStudioState {
             last_anim_tick: Instant::now(),
             splitter_dragging: false,
             auto_stop_record_at: None,
+            output_devices: list_output_devices(),
+            input_devices: list_input_devices(),
+            user_stopped: true,
+            was_streaming: false,
+            reconnect_attempt: 0,
+            reconnect_at: None,
+            reconnect_healthy_since: None,
+            replay_result: Arc::new(Mutex::new(None)),
+            replay_in_flight: Arc::new(AtomicBool::new(false)),
+            fps_history: VecDeque::with_capacity(60),
+            bitrate_history: VecDeque::with_capacity(60),
+            cpu_history: VecDeque::with_capacity(60),
+            ram_history: VecDeque::with_capacity(60),
             preview_target,
             preview_frame,
             preview_dims: (0, 0),
@@ -386,7 +415,14 @@ impl PcStudioState {
         config: &StudioConfig,
         tx_slot: livora_capture::engine::SharedPcmSender,
     ) -> PcAudioCapture {
-        let cap = PcAudioCapture::start(controls, config.desktop_audio_enabled, config.mic_audio_enabled);
+        let cap = PcAudioCapture::start_with_devices(
+            controls,
+            config.desktop_audio_enabled,
+            &config.selected_output_device,
+            config.mic_audio_enabled,
+            &config.selected_input_device,
+            config.mic_high_pass,
+        );
         cap.set_sink(Some(Arc::new(move |pcm: &[u8]| {
             if let Some(ref tx) = *tx_slot.lock() {
                 let _ = tx.try_send(pcm.to_vec());
@@ -395,7 +431,113 @@ impl PcStudioState {
         cap
     }
 
+    pub fn refresh_audio_devices(&mut self) {
+        self.output_devices = list_output_devices();
+        self.input_devices = list_input_devices();
+    }
+
+    pub fn replay_segments_dir(&self) -> PathBuf {
+        self.active_recordings_dir().join(".replay_segments")
+    }
+
+    pub fn has_pending_reconnect(&self) -> bool {
+        self.was_streaming
+            && !self.user_stopped
+            && self.config.auto_reconnect
+            && (self.reconnect_at.is_some() || self.reconnect_attempt < 5)
+    }
+
+    pub fn save_pc_replay_clip(&mut self) {
+        if self.replay_in_flight.load(Ordering::Relaxed) {
+            self.status_message = "Replay export already running...".to_string();
+            return;
+        }
+        let seg_dir = self
+            .engine
+            .active_replay_dir()
+            .cloned()
+            .unwrap_or_else(|| self.replay_segments_dir());
+        let exclude_newest = self.engine.is_running();
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let out = self.active_recordings_dir().join(format!("livora_replay_{millis}.mkv"));
+        let res_slot = Arc::clone(&self.replay_result);
+        let in_flight = Arc::clone(&self.replay_in_flight);
+        in_flight.store(true, Ordering::Relaxed);
+        self.status_message = "Saving replay clip...".to_string();
+        let _ = std::thread::Builder::new()
+            .name("livora-pc-replay".to_string())
+            .spawn(move || {
+                let msg = match save_replay_from_segments(&seg_dir, &out, exclude_newest) {
+                    Ok(p) => format!(
+                        "Saved replay: {}",
+                        p.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    Err(e) => e,
+                };
+                *res_slot.lock() = Some(msg);
+                in_flight.store(false, Ordering::Relaxed);
+            });
+    }
+
+    pub fn apply_scene(&mut self, name: String) {
+        let Some(sc) = self.config.scenes.iter().find(|s| s.name == name).cloned() else {
+            return;
+        };
+        let audio_changed = self.config.desktop_audio_enabled != sc.show_desktop_audio
+            || self.config.mic_audio_enabled != sc.show_mic_audio;
+        self.config.active_scene = sc.name;
+        self.config.source_kind = sc.source_kind;
+        self.config.desktop_audio_enabled = sc.show_desktop_audio;
+        self.config.mic_audio_enabled = sc.show_mic_audio;
+        if sc.source_kind == CaptureSourceKind::Window {
+            self.refresh_sources();
+        }
+        if audio_changed {
+            self.restart_audio();
+        }
+        self.config.save();
+        self.sync_preview_target();
+    }
+
+    fn ingest_warning(&self) -> Option<String> {
+        let enc = self.effective_encoder_id();
+        let is_legacy_h264_only = enc.contains("hevc") || enc.contains("av1");
+        let peak_kbps = if self.config.rate_control == RateControl::Vbr {
+            (self.config.bitrate_kbps * 3) / 2
+        } else {
+            self.config.bitrate_kbps
+        };
+        let mut warnings = Vec::new();
+        for p in PlatformId::ALL {
+            if self.config.destinations.get(&p).is_some_and(|d| d.enabled && d.has_key()) {
+                let cap = p.max_bitrate_kbps();
+                if self.config.rate_control != RateControl::Cqp && peak_kbps > cap {
+                    let mode_note = if self.config.rate_control == RateControl::Vbr { " VBR peak" } else { "" };
+                    warnings.push(format!(
+                        "{} max {}k (your{mode_note}: {}k)",
+                        p.label(),
+                        cap,
+                        peak_kbps
+                    ));
+                }
+                if is_legacy_h264_only && matches!(p, PlatformId::Kick | PlatformId::Twitch) {
+                    warnings.push(format!("{} expects H.264 ({enc} may be rejected)", p.label()));
+                }
+            }
+        }
+        if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join(" | "))
+        }
+    }
+
     pub fn restart_audio(&mut self) {
+        // Drop old WASAPI streams BEFORE opening new ones so exclusive/BT drivers never report "device busy".
+        self.audio_capture = None;
         self.audio_capture = Some(Self::build_audio_capture(
             Arc::clone(&self.audio_controls),
             &self.config,
@@ -633,6 +775,27 @@ impl PcStudioState {
             && self.probe.has_ddagrab
             && self.config.source_kind == CaptureSourceKind::Display;
 
+        let replay_segment_dir = if self.config.replay_buffer_enabled {
+            let d = self.replay_segments_dir();
+            let _ = std::fs::create_dir_all(&d);
+            Some(d)
+        } else {
+            None
+        };
+        let vertical_output = if self.config.vertical_canvas_enabled {
+            let millis = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            Some((
+                self.config.vertical_width,
+                self.config.vertical_height,
+                self.active_recordings_dir().join(format!("livora_vert_{millis}.mkv")),
+            ))
+        } else {
+            None
+        };
+
         let spec = StreamJobSpec {
             source_kind: self.config.source_kind,
             monitor: mon,
@@ -659,12 +822,27 @@ impl PcStudioState {
             audio_tcp_endpoint: None,
             stream_endpoints: endpoints,
             record_path,
+            overlay_text: self.config.overlay_text.clone(),
+            overlay_text_x: self.config.overlay_text_x,
+            overlay_text_y: self.config.overlay_text_y,
+            overlay_font_size: self.config.overlay_font_size,
+            overlay_image_path: self.config.overlay_image_path.clone(),
+            overlay_image_x: self.config.overlay_image_x,
+            overlay_image_y: self.config.overlay_image_y,
+            vertical_output,
+            replay_segment_dir,
         };
 
         let has_audio = self.config.desktop_audio_enabled || self.config.mic_audio_enabled;
+        let has_endpoints = !endpoints.is_empty();
         match self.engine.start(spec, has_audio) {
             Ok(()) => {
-                let kind = if force_record_only { "Recording" } else { "Live" };
+                self.user_stopped = false;
+                // Only auto-reconnect genuine live streams (never local-only recordings).
+                self.was_streaming = !force_record_only && has_endpoints;
+                self.reconnect_at = None;
+                self.reconnect_healthy_since = None;
+                let kind = if force_record_only || !has_endpoints { "Recording" } else { "Live" };
                 self.status_message = format!("{kind} · {}", self.effective_encoder_id());
             }
             Err(e) => self.status_message = format!("Error: {e}"),
@@ -680,6 +858,11 @@ impl PcStudioState {
     }
 
     pub fn stop_stream(&mut self) {
+        self.user_stopped = true;
+        self.was_streaming = false;
+        self.reconnect_attempt = 0;
+        self.reconnect_at = None;
+        self.reconnect_healthy_since = None;
         self.auto_stop_record_at = None;
         self.engine.stop();
         self.status_message = "Stopped".to_string();
@@ -688,6 +871,11 @@ impl PcStudioState {
     pub fn tick_metrics(&mut self) {
         if self.last_metrics_tick.elapsed() >= Duration::from_secs(1) {
             self.metrics = sample_system_metrics();
+            let st = self.engine.stats();
+            push_hist(&mut self.fps_history, st.fps);
+            push_hist(&mut self.bitrate_history, st.bitrate_kbps / 1000.0);
+            push_hist(&mut self.cpu_history, self.metrics.cpu_percent);
+            push_hist(&mut self.ram_history, self.metrics.process_ram_mb);
             self.last_metrics_tick = Instant::now();
         }
     }
@@ -747,6 +935,14 @@ impl PcStudioState {
             needs_anim_repaint = true;
         }
 
+        // Drain background replay export result without blocking UI thread
+        if let Some(msg) = self.replay_result.lock().take() {
+            self.status_message = msg;
+        }
+        if self.replay_in_flight.load(Ordering::Relaxed) {
+            needs_anim_repaint = true;
+        }
+
         // Auto-stop 3s quality test clip cleanly and open folder only if recording survived
         let stats = self.engine.stats();
         if let Some(deadline) = self.auto_stop_record_at {
@@ -768,6 +964,35 @@ impl PcStudioState {
                     self.status_message = "Test clip empty -- check Console Log".to_string();
                 }
             }
+        }
+        // Single auto-reconnect supervisor with exponential backoff (up to 5 attempts).
+        // Only resets retry counter after 10s of sustained healthy encoding to prevent bad-key loops.
+        let stats = self.engine.stats();
+        if self.was_streaming && !self.user_stopped && !stats.is_running && self.config.auto_reconnect {
+            self.reconnect_healthy_since = None;
+            if let Some(when) = self.reconnect_at {
+                if Instant::now() >= when {
+                    self.reconnect_at = None;
+                    self.status_message = format!("Reconnecting ({}/5)...", self.reconnect_attempt);
+                    self.start_stream_or_record(false);
+                }
+            } else if self.reconnect_attempt < 5 {
+                self.reconnect_attempt += 1;
+                let wait_s = (2u64 << (self.reconnect_attempt - 1).min(4)).min(30);
+                self.reconnect_at = Some(Instant::now() + Duration::from_secs(wait_s));
+                self.status_message = format!("Stream dropped -- retry {}/5 in {}s", self.reconnect_attempt, wait_s);
+            } else {
+                self.was_streaming = false;
+                self.status_message = "Reconnect exhausted -- check stream key / Console Log".to_string();
+            }
+        } else if stats.is_running && stats.fps > 1.0 && self.reconnect_attempt > 0 {
+            let since = *self.reconnect_healthy_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(10) {
+                self.reconnect_attempt = 0;
+                self.reconnect_healthy_since = None;
+            }
+        } else {
+            self.reconnect_healthy_since = None;
         }
         let stats = self.engine.stats();
 
@@ -824,6 +1049,9 @@ impl PcStudioState {
                     }
                     if !stats.is_running && pill_button(ui, "Record", false).clicked() {
                         self.start_stream_or_record(true);
+                    }
+                    if self.config.replay_buffer_enabled && pill_button(ui, "Save Replay", false).clicked() {
+                        self.save_pc_replay_clip();
                     }
                     if pill_button(ui, "Settings", self.config.is_panel_visible(PanelId::Settings)).clicked() {
                         self.toggle_panel(PanelId::Settings);
@@ -1228,7 +1456,7 @@ impl PcStudioState {
                 }
             });
 
-        // In-App Floating Windows (drag header directly into dock OR click pop-out icon for OS window!)
+        // In-App Floating Windows (use native OS window button in Panels or pop out from docked header to detach)
         if !self.game_mode {
             let float_ids = self.zone_panels(PanelPlacement::Float);
             for id in float_ids {
@@ -1241,8 +1469,6 @@ impl PcStudioState {
                     .default_size(id.default_window_size())
                     .frame(floating_window_frame())
                     .show(ctx, |ui| {
-                        self.render_panel_header(ui, id, &mut actions, true, true);
-                        ui.separator();
                         self.render_panel_content(ui, id, &stats);
                     });
                 if !open {
@@ -1544,7 +1770,7 @@ impl PcStudioState {
 
             let dimmed = self.dragging_panel == Some(id);
             let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(draw_rect));
-            self.render_panel_header(&mut pui, id, actions, true, false);
+            self.render_panel_header(&mut pui, id, actions, true);
             pui.add_space(2.0);
             let body_rect = pui.available_rect_before_wrap();
             let mut bui = pui.new_child(egui::UiBuilder::new().max_rect(body_rect));
@@ -1566,15 +1792,10 @@ impl PcStudioState {
         id: PanelId,
         actions: &mut Vec<PanelAction>,
         draggable: bool,
-        is_float: bool,
     ) {
         ui.horizontal(|ui| {
             // Entire left label area acts as a smooth hold-and-drag handle (no bulky Dock dropdown!)
-            let text = if is_float {
-                "Drag to dock"
-            } else {
-                id.short_label()
-            };
+            let text = id.short_label();
             let handle_w = (ui.available_width() - 44.0).max(40.0);
             let (hr, hresp) = ui.allocate_exact_size(egui::vec2(handle_w, 18.0), if draggable {
                 egui::Sense::drag()
@@ -1798,15 +2019,9 @@ impl PcStudioState {
                 .iter()
                 .map(|s| (s.name.clone(), s.source_kind))
                 .collect();
-            for (name, kind) in scenes {
+            for (name, _kind) in scenes {
                 if pill_button(ui, &name, self.config.active_scene == name).clicked() {
-                    self.config.active_scene = name;
-                    self.config.source_kind = kind;
-                    if kind == CaptureSourceKind::Window {
-                        self.refresh_sources();
-                    }
-                    self.config.save();
-                    self.sync_preview_target();
+                    self.apply_scene(name);
                 }
             }
         });
@@ -1883,7 +2098,9 @@ impl PcStudioState {
         );
         ui.add_space(4.0);
 
-        let gate_txt = if self.audio_controls.is_gate_open() {
+        let gate_txt = if self.config.mic_noise_gate_db <= -79.0 {
+            "off"
+        } else if self.audio_controls.is_gate_open() {
             "open"
         } else {
             "closed"
@@ -1894,6 +2111,17 @@ impl PcStudioState {
         {
             self.audio_controls.set_noise_gate_db(self.config.mic_noise_gate_db);
             self.config.save();
+        }
+        if let Some(ref cap) = self.audio_capture {
+            if cap.is_call_mode_output() {
+                ui.label(egui::RichText::new("Warning: Bluetooth Hands-Free output detected (mono call quality). Switch Windows output to Stereo/A2DP.").small().color(MARBLE));
+            }
+            if let Some(ref err) = cap.desktop_error {
+                ui.label(egui::RichText::new(format!("Desktop err: {err}")).small().color(STONE));
+            }
+            if let Some(ref err) = cap.mic_error {
+                ui.label(egui::RichText::new(format!("Mic err: {err}")).small().color(STONE));
+            }
         }
 
         if restart {
@@ -1936,6 +2164,9 @@ impl PcStudioState {
             .small()
             .color(STONE),
         );
+        if let Some(warn_txt) = self.ingest_warning() {
+            ui.label(egui::RichText::new(format!("[WARN] {warn_txt}")).small().color(MARBLE));
+        }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             for p in PlatformId::ALL {
@@ -2076,6 +2307,7 @@ impl PcStudioState {
                 (SettingsTab::Encoder, "Encoder"),
                 (SettingsTab::Audio, "Audio"),
                 (SettingsTab::Recording, "Recording"),
+                (SettingsTab::Overlays, "Overlays"),
                 (SettingsTab::Layout, "Layout"),
                 (SettingsTab::Hotkeys, "Hotkeys"),
             ] {
@@ -2094,7 +2326,7 @@ impl PcStudioState {
                 ui.label(egui::RichText::new("RESOLUTION & FRAME RATE (UNLOCKED)").small().color(STONE));
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    let res_label = if self.config.output_width == 0 {
+                    let res_label = if self.config.output_width == 0 || self.config.output_height == 0 {
                         "Native".into()
                     } else {
                         format!("{}x{}", self.config.output_width, self.config.output_height)
@@ -2350,6 +2582,47 @@ impl PcStudioState {
             SettingsTab::Audio => {
                 self.render_audio_body(ui);
                 ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut self.config.mic_high_pass, "80 Hz Mic High-Pass Filter (cuts fan/desk rumble)").changed() {
+                        self.config.save();
+                        self.restart_audio();
+                    }
+                    if subtle_btn(ui, "Refresh Devices").clicked() {
+                        self.refresh_audio_devices();
+                    }
+                });
+                ui.add_space(4.0);
+                let out_sel = if self.config.selected_output_device.is_empty() { "System Default".to_string() } else { self.config.selected_output_device.clone() };
+                egui::ComboBox::from_id_salt("pc_out_dev").selected_text(format!("Output: {out_sel}")).width(300.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(self.config.selected_output_device.is_empty(), "System Default").clicked() {
+                        self.config.selected_output_device.clear();
+                        self.config.save();
+                        self.restart_audio();
+                    }
+                    for d in self.output_devices.clone() {
+                        if ui.selectable_label(self.config.selected_output_device == d, &d).clicked() {
+                            self.config.selected_output_device = d;
+                            self.config.save();
+                            self.restart_audio();
+                        }
+                    }
+                });
+                let in_sel = if self.config.selected_input_device.is_empty() { "System Default".to_string() } else { self.config.selected_input_device.clone() };
+                egui::ComboBox::from_id_salt("pc_in_dev").selected_text(format!("Mic: {in_sel}")).width(300.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(self.config.selected_input_device.is_empty(), "System Default").clicked() {
+                        self.config.selected_input_device.clear();
+                        self.config.save();
+                        self.restart_audio();
+                    }
+                    for d in self.input_devices.clone() {
+                        if ui.selectable_label(self.config.selected_input_device == d, &d).clicked() {
+                            self.config.selected_input_device = d;
+                            self.config.save();
+                            self.restart_audio();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("AAC Bitrate:");
                     for ab in [128u32, 192, 256, 320] {
@@ -2361,8 +2634,8 @@ impl PcStudioState {
                 });
                 if let Some(ref cap) = self.audio_capture {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(format!("Loopback: {}", cap.desktop_device_label)).small().color(STONE));
-                    ui.label(egui::RichText::new(format!("Mic: {}", cap.mic_device_label)).small().color(STONE));
+                    ui.label(egui::RichText::new(format!("Active Loopback: {}", cap.desktop_device_label)).small().color(STONE));
+                    ui.label(egui::RichText::new(format!("Active Mic: {}", cap.mic_device_label)).small().color(STONE));
                 }
             }
             SettingsTab::Recording => {
@@ -2377,21 +2650,32 @@ impl PcStudioState {
                 });
                 ui.add_space(8.0);
                 ui.label("Output Folder (blank = Videos\\Livora):");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.config.recordings_dir)
-                            .hint_text(default_pc_recordings_dir().to_string_lossy().as_ref())
-                            .desired_width((ui.available_width() - 8.0).max(200.0)),
-                    )
-                    .changed()
-                {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.recordings_dir)
+                                .hint_text(default_pc_recordings_dir().to_string_lossy().as_ref())
+                                .desired_width((ui.available_width() - 90.0).max(160.0)),
+                        )
+                        .changed()
+                    {
+                        self.config.save();
+                    }
+                    if pill_button(ui, "Browse...", false).clicked() {
+                        if let Some(chosen) = pick_folder_dialog("Select Livora Recordings Folder") {
+                            self.config.recordings_dir = chosen;
+                            self.config.save();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                if ui.checkbox(&mut self.config.record_mp4, "Auto-record locally when going live (-f tee)").changed() {
                     self.config.save();
                 }
-                ui.add_space(6.0);
-                if ui
-                    .checkbox(&mut self.config.record_mp4, "Auto-record locally when going live (-f tee)")
-                    .changed()
-                {
+                if ui.checkbox(&mut self.config.auto_reconnect, "Auto-reconnect dropped live streams (exponential backoff)").changed() {
+                    self.config.save();
+                }
+                if ui.checkbox(&mut self.config.replay_buffer_enabled, "Enable 60s Instant Replay buffer while Live/Recording (MKV, Ctrl+Shift+F10 focused)").changed() {
                     self.config.save();
                 }
                 ui.add_space(6.0);
@@ -2406,6 +2690,44 @@ impl PcStudioState {
                         self.start_test_recording_3s();
                     }
                 });
+            }
+            SettingsTab::Overlays => {
+                ui.label(egui::RichText::new("TEXT OVERLAY (OPTIONAL, EMPTY = OFF)").small().color(STONE));
+                if ui.add(egui::TextEdit::singleline(&mut self.config.overlay_text).hint_text("e.g. LIVE: BGMI").desired_width(280.0)).changed() {
+                    self.config.save();
+                }
+                ui.horizontal(|ui| {
+                    if ui.add(egui::DragValue::new(&mut self.config.overlay_text_x).prefix("X: ")).changed() { self.config.save(); }
+                    if ui.add(egui::DragValue::new(&mut self.config.overlay_text_y).prefix("Y: ")).changed() { self.config.save(); }
+                    if ui.add(egui::DragValue::new(&mut self.config.overlay_font_size).range(12..=96).prefix("Size: ")).changed() { self.config.save(); }
+                });
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("IMAGE / LOGO PNG OVERLAY (OPTIONAL)").small().color(STONE));
+                if ui.add(egui::TextEdit::singleline(&mut self.config.overlay_image_path).hint_text("C:\\path\\to\\logo.png").desired_width(300.0)).changed() {
+                    self.config.save();
+                }
+                if !self.config.overlay_image_path.trim().is_empty()
+                    && !std::path::Path::new(self.config.overlay_image_path.trim()).is_file()
+                {
+                    ui.label(egui::RichText::new("[WARN] Image file not found -- overlay skipped").small().color(MARBLE));
+                }
+                ui.horizontal(|ui| {
+                    if ui.add(egui::DragValue::new(&mut self.config.overlay_image_x).prefix("X: ")).changed() { self.config.save(); }
+                    if ui.add(egui::DragValue::new(&mut self.config.overlay_image_y).prefix("Y: ")).changed() { self.config.save(); }
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("DUAL-CANVAS 9:16 VERTICAL RECORDING").small().color(STONE));
+                if ui.checkbox(&mut self.config.vertical_canvas_enabled, "Also record center-cropped 9:16 vertical MKV (Shorts/Reels)").changed() {
+                    self.config.save();
+                }
+                if self.config.vertical_canvas_enabled {
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::DragValue::new(&mut self.config.vertical_width).range(360..=2160).prefix("W: ")).changed() { self.config.save(); }
+                        if ui.add(egui::DragValue::new(&mut self.config.vertical_height).range(640..=3840).prefix("H: ")).changed() { self.config.save(); }
+                    });
+                }
             }
             SettingsTab::Layout => {
                 ui.label(egui::RichText::new("Hold and drag any panel header directly into Left, Right, Bottom, Center, or outside the window.").small().color(STONE));
@@ -2450,7 +2772,8 @@ impl PcStudioState {
             SettingsTab::Hotkeys => {
                 for (k, d) in [
                     ("F9", "Toggle Low-RAM Game Mode"),
-                    ("F8", "Start / Stop local recording"),
+                    ("F8", "Start / Stop local recording (record-only)"),
+                    ("Ctrl+Shift+F10", "PC Studio: Save Replay (while focused)"),
                     ("F1", "Toggle User Guide"),
                     ("F11", "Toggle Fullscreen"),
                     ("Tab", "Phone Capture: toggle Menu"),
@@ -2569,58 +2892,69 @@ impl PcStudioState {
         });
         ui.separator();
         let mut remove_idx: Option<usize> = None;
-        let mut select_scene: Option<(String, CaptureSourceKind)> = None;
-        for (idx, sc) in self.config.scenes.iter().enumerate() {
+        let mut select_scene: Option<String> = None;
+        let mut scene_changed = false;
+        for (idx, sc) in self.config.scenes.iter_mut().enumerate() {
             let active = self.config.active_scene == sc.name;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let kind = if sc.source_kind == CaptureSourceKind::Display {
-                    "Entire Screen"
+                    "Screen"
                 } else {
-                    "Single Window"
+                    "Window"
                 };
                 if pill_button(ui, &format!("{} ({kind})", sc.name), active).clicked() {
-                    select_scene = Some((sc.name.clone(), sc.source_kind));
+                    select_scene = Some(sc.name.clone());
                 }
-                if self.config.scenes.len() > 1 && subtle_btn(ui, "Remove").clicked() {
+                if ui.checkbox(&mut sc.show_desktop_audio, "Desk").changed() { scene_changed = true; }
+                if ui.checkbox(&mut sc.show_mic_audio, "Mic").changed() { scene_changed = true; }
+                if ui
+                    .checkbox(&mut sc.show_phone_source, "Phone (saved)")
+                    .on_hover_text("Saved preference for future PC Phone PiP compositor; not yet applied live")
+                    .changed()
+                {
+                    scene_changed = true;
+                }
+                if subtle_btn(ui, "Remove").clicked() {
                     remove_idx = Some(idx);
                 }
             });
         }
-        if let Some((name, kind)) = select_scene {
-            self.config.active_scene = name;
-            self.config.source_kind = kind;
-            if kind == CaptureSourceKind::Window {
-                self.refresh_sources();
-            }
+        if scene_changed {
             self.config.save();
-            self.sync_preview_target();
+        }
+        if let Some(name) = select_scene {
+            self.apply_scene(name);
         }
         if let Some(i) = remove_idx {
-            let removed = self.config.scenes.remove(i);
-            if self.config.active_scene == removed.name {
-                if let Some(first) = self.config.scenes.first() {
-                    self.config.active_scene = first.name.clone();
-                    self.config.source_kind = first.source_kind;
+            if self.config.scenes.len() > 1 {
+                let removed = self.config.scenes.remove(i);
+                if self.config.active_scene == removed.name {
+                    if let Some(first) = self.config.scenes.first() {
+                        self.apply_scene(first.name.clone());
+                    }
                 }
+                self.config.save();
             }
-            self.config.save();
         }
     }
 
     fn render_stats_body(&mut self, ui: &mut egui::Ui, stats: &livora_capture::PcStreamStats) {
+        if let Some(warn_txt) = self.ingest_warning() {
+            ui.label(egui::RichText::new(format!("[WARN] {warn_txt}")).small().color(MARBLE));
+            ui.add_space(4.0);
+        }
         ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
         ui.label(format!("STATE   : {}", stats.last_status));
         ui.label(format!("CAPTURE : {}", if self.config.source_kind == CaptureSourceKind::Window { "Single Window (PrintWindow)" } else if self.config.prefer_dxgi && self.probe.has_ddagrab { "DXGI ddagrab" } else { "GDI gdigrab" }));
         ui.label(format!("PREVIEW : {}x{} @ {}f", self.preview_dims.0, self.preview_dims.1, self.config.preview_fps));
         ui.label(format!("ENC     : {} ({})", self.effective_encoder_id(), self.config.encoder_preset.label()));
-        ui.label(format!("RC/TUNE : {} / {}", self.config.rate_control.label(), self.config.latency_tune.label()));
-        ui.label(format!("FPS     : {:.1} (target {})", stats.fps, self.config.fps));
-        ui.label(format!("BITRATE : {:.0} kbps", stats.bitrate_kbps));
-        ui.label(format!("DROPPED : {}", stats.dropped_frames));
-        ui.label(format!("RAM     : {:.1} MB", self.metrics.process_ram_mb));
-        ui.label(format!("SYS RAM : {}/{} MB", self.metrics.ram_used_mb, self.metrics.ram_total_mb));
-        ui.label(format!("CPU     : {:.0}%", self.metrics.cpu_percent));
-        ui.label(format!("GATE    : {}", if self.audio_controls.is_gate_open() { "OPEN" } else { "CLOSED" }));
+        ui.label(format!("FPS     : {:.1} (target {}) | DROP: {}", stats.fps, self.config.fps, stats.dropped_frames));
+        ui.label(format!("BITRATE : {:.0} kbps | RAM: {:.1} MB | CPU: {:.0}%", stats.bitrate_kbps, self.metrics.process_ram_mb, self.metrics.cpu_percent));
+        ui.add_space(6.0);
+        draw_sparkline(ui, "FPS", &self.fps_history, self.config.fps as f32);
+        draw_sparkline(ui, "Mbps", &self.bitrate_history, (self.config.bitrate_kbps as f32 / 1000.0).max(10.0));
+        draw_sparkline(ui, "CPU %", &self.cpu_history, 100.0);
+        draw_sparkline(ui, "RAM MB", &self.ram_history, 512.0);
         ui.separator();
         ui.label(format!("PROBED  : {} encoders", self.probe.encoders.len()));
         for e in &self.probe.encoders {
@@ -2707,6 +3041,36 @@ fn compute_live_drop_target(
         return Some(DropTarget::CenterTab { index: center_ids.len() });
     }
     None
+}
+
+fn push_hist(buf: &mut VecDeque<f32>, val: f32) {
+    if buf.len() >= 60 {
+        buf.pop_front();
+    }
+    buf.push_back(val);
+}
+
+fn draw_sparkline(ui: &mut egui::Ui, label: &str, data: &VecDeque<f32>, scale_max: f32) {
+    let latest = data.back().copied().unwrap_or(0.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(format!("{label:<7} {latest:>6.1}")).monospace().size(10.5).color(STONE));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2((ui.available_width() - 4.0).max(80.0), 22.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 3.0, BASALT);
+        ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, HAIRLINE));
+        if data.len() >= 2 {
+            let max_v = data.iter().copied().fold(scale_max.max(1.0), f32::max);
+            let step_x = rect.width() / (data.len() - 1) as f32;
+            let pts: Vec<egui::Pos2> = data
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let y = rect.bottom() - 2.0 - ((v / max_v).clamp(0.0, 1.0) * (rect.height() - 4.0));
+                    egui::pos2(rect.left() + i as f32 * step_x, y)
+                })
+                .collect();
+            ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.2_f32, MARBLE)));
+        }
+    });
 }
 
 fn draw_h_splitter(ui: &egui::Ui, x0: f32, x1: f32, y: f32, hot: bool) {

@@ -1029,3 +1029,82 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Option<Vec<u8>> {
         Some(ciphertext.to_vec())
     }
 }
+
+/// Open a native Windows folder browser dialog (`SHBrowseForFolderW`).
+/// Zero extra crates; returns `None` if cancelled or unavailable.
+pub fn pick_folder_dialog(title: &str) -> Option<String> {
+    #[cfg(windows)]
+    unsafe {
+        #[repr(C)]
+        struct BrowseInfoW {
+            hwnd_owner: ffi::HWND,
+            pidl_root: *const core::ffi::c_void,
+            psz_display_name: *mut u16,
+            lpsz_title: *const u16,
+            ul_flags: u32,
+            lpfn: *const core::ffi::c_void,
+            l_param: isize,
+            i_image: i32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetForegroundWindow() -> ffi::HWND;
+        }
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHBrowseForFolderW(lpbi: *mut BrowseInfoW) -> *mut core::ffi::c_void;
+            fn SHGetPathFromIDListW(pidl: *const core::ffi::c_void, psz_path: *mut u16) -> ffi::BOOL;
+        }
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
+            fn CoUninitialize();
+            fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+        }
+        const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
+        const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
+        const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+        let hr = CoInitializeEx(core::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let should_uninit = hr >= 0;
+
+        let mut display = [0u16; 260];
+        let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut bi = BrowseInfoW {
+            hwnd_owner: GetForegroundWindow(),
+            pidl_root: core::ptr::null(),
+            psz_display_name: display.as_mut_ptr(),
+            lpsz_title: title_wide.as_ptr(),
+            ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            lpfn: core::ptr::null(),
+            l_param: 0,
+            i_image: 0,
+        };
+        let pidl = SHBrowseForFolderW(&mut bi);
+        if pidl.is_null() {
+            if should_uninit {
+                CoUninitialize();
+            }
+            return None;
+        }
+        let mut path_buf = [0u16; 1024];
+        let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
+        CoTaskMemFree(pidl);
+        if should_uninit {
+            CoUninitialize();
+        }
+        if ok != 0 {
+            let len = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+            let s = String::from_utf16_lossy(&path_buf[..len]);
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        None
+    }
+}

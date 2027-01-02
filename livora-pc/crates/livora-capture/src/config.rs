@@ -452,6 +452,10 @@ fn default_audio_kbps() -> u32 { 192 }
 fn default_preview_fps() -> u32 { 30 }
 fn default_preview_max_width() -> u32 { 1920 }
 fn default_center_tab() -> PanelId { PanelId::Preview }
+fn default_overlay_xy() -> u32 { 24 }
+fn default_overlay_fs() -> u32 { 28 }
+fn default_vert_w() -> u32 { 1080 }
+fn default_vert_h() -> u32 { 1920 }
 
 fn default_placements() -> BTreeMap<PanelId, PanelPlacement> {
     let mut m = BTreeMap::new();
@@ -541,6 +545,37 @@ pub struct StudioConfig {
     pub mic_gain: f32,
     pub mic_muted: bool,
     pub mic_noise_gate_db: f32,
+    #[serde(default)]
+    pub selected_output_device: String,
+    #[serde(default)]
+    pub selected_input_device: String,
+    #[serde(default = "default_true")]
+    pub mic_high_pass: bool,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    // Sprint 3 Overlays, Dual-Canvas 9:16 Vertical, and 60s Rolling Replay
+    #[serde(default)]
+    pub overlay_text: String,
+    #[serde(default = "default_overlay_xy")]
+    pub overlay_text_x: u32,
+    #[serde(default = "default_overlay_xy")]
+    pub overlay_text_y: u32,
+    #[serde(default = "default_overlay_fs")]
+    pub overlay_font_size: u32,
+    #[serde(default)]
+    pub overlay_image_path: String,
+    #[serde(default = "default_overlay_xy")]
+    pub overlay_image_x: u32,
+    #[serde(default = "default_overlay_xy")]
+    pub overlay_image_y: u32,
+    #[serde(default)]
+    pub vertical_canvas_enabled: bool,
+    #[serde(default = "default_vert_w")]
+    pub vertical_width: u32,
+    #[serde(default = "default_vert_h")]
+    pub vertical_height: u32,
+    #[serde(default)]
+    pub replay_buffer_enabled: bool,
     // Preview & recording
     pub preview_enabled: bool,
     pub record_mp4: bool,
@@ -655,6 +690,21 @@ impl Default for StudioConfig {
             mic_gain: 1.0,
             mic_muted: false,
             mic_noise_gate_db: -48.0,
+            selected_output_device: String::new(),
+            selected_input_device: String::new(),
+            mic_high_pass: true,
+            auto_reconnect: true,
+            overlay_text: String::new(),
+            overlay_text_x: default_overlay_xy(),
+            overlay_text_y: default_overlay_xy(),
+            overlay_font_size: default_overlay_fs(),
+            overlay_image_path: String::new(),
+            overlay_image_x: default_overlay_xy(),
+            overlay_image_y: default_overlay_xy(),
+            vertical_canvas_enabled: false,
+            vertical_width: default_vert_w(),
+            vertical_height: default_vert_h(),
+            replay_buffer_enabled: false,
             preview_enabled: true,
             record_mp4: false,
             dock_height: default_dock_height(),

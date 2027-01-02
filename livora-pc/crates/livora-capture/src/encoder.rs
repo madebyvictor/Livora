@@ -139,6 +139,16 @@ pub struct StreamJobSpec {
     pub audio_tcp_endpoint: Option<String>,
     pub stream_endpoints: Vec<String>,
     pub record_path: Option<std::path::PathBuf>,
+    // Sprint 3 overlays, dual-canvas vertical (9:16), and rolling segment replay buffer
+    pub overlay_text: String,
+    pub overlay_text_x: u32,
+    pub overlay_text_y: u32,
+    pub overlay_font_size: u32,
+    pub overlay_image_path: String,
+    pub overlay_image_x: u32,
+    pub overlay_image_y: u32,
+    pub vertical_output: Option<(u32, u32, std::path::PathBuf)>,
+    pub replay_segment_dir: Option<std::path::PathBuf>,
 }
 
 /// Build unlocked, no-limit low-latency or max-quality FFmpeg args.
@@ -221,6 +231,22 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         }
     }
 
+    // Optional Sprint 3 text overlay filter (`drawtext`).
+    // Explicit Windows fontfile prevents FFmpeg 9.1 Fontconfig access violation crashes (0xC0000005).
+    let drawtext_clause = if !spec.overlay_text.trim().is_empty() {
+        let safe_txt = escape_drawtext(spec.overlay_text.trim());
+        let fs = spec.overlay_font_size.clamp(12, 96);
+        let font_opt = resolve_drawtext_fontfile()
+            .map(|f| format!("fontfile='{f}':"))
+            .unwrap_or_default();
+        format!(
+            ",drawtext={font_opt}text='{safe_txt}':expansion=none:x={}:y={}:fontsize={fs}:fontcolor=white:box=1:boxcolor=black@0.45:boxborderw=6",
+            spec.overlay_text_x, spec.overlay_text_y
+        )
+    } else {
+        String::new()
+    };
+
     // Audio input (48 kHz stereo PCM-16LE from WASAPI Loopback + Mic mixer)
     let audio_idx = if let Some(ref tcp_url) = spec.audio_tcp_endpoint {
         let idx = if using_ddagrab { 0 } else { 1 };
@@ -241,31 +267,21 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         None
     };
 
-    // Map & scale filter
-    if using_ddagrab {
-        args.extend(["-map".into(), "[vout]".into()]);
-    } else {
-        args.extend(["-map".into(), "0:v:0".into()]);
-        if spec.output_width > 0 && spec.output_height > 0 {
-            let w = spec.output_width & !1;
-            let h = spec.output_height & !1;
-            args.extend([
-                "-vf".into(),
-                format!(
-                    "scale={w}:{h}:force_original_aspect_ratio=decrease:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
-                ),
-            ]);
+    // Optional PNG image overlay input
+    let has_img_overlay = !spec.overlay_image_path.trim().is_empty()
+        && Path::new(spec.overlay_image_path.trim()).is_file();
+    if has_img_overlay {
+        args.extend(["-i".into(), spec.overlay_image_path.trim().to_string()]);
+    }
+    let img_idx = if has_img_overlay {
+        Some(if using_ddagrab {
+            usize::from(audio_idx.is_some())
         } else {
-            args.extend([
-                "-vf".into(),
-                format!("scale=trunc(iw/2)*2:trunc(ih/2)*2:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},format=yuv420p"),
-            ]);
-        }
-    }
-
-    if let Some(aidx) = audio_idx {
-        args.extend(["-map".into(), format!("{aidx}:a:0")]);
-    }
+            1 + usize::from(audio_idx.is_some())
+        })
+    } else {
+        None
+    };
 
     let enc = spec.encoder_id.as_str();
     let is_nvenc = enc.contains("nvenc");
@@ -276,6 +292,72 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
     } else {
         "yuv420p"
     };
+
+    // Build unified filtergraph cleanly for BOTH ddagrab and gdigrab/Window.
+    // Never mutate `[vout]` via `.replace()` because overlay text may literally contain `[vout]`.
+    let scale_part = if spec.output_width > 0 && spec.output_height > 0 {
+        let w = spec.output_width & !1;
+        let h = spec.output_height & !1;
+        format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+        )
+    } else {
+        format!(
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr}"
+        )
+    };
+    let vert_chain = spec.vertical_output.as_ref().map(|(vw, vh, _)| {
+        let w = (*vw).max(360) & !1;
+        let h = (*vh).max(640) & !1;
+        // Safe crop for both landscape and narrow/portrait sources (never negative offset / invalid width).
+        format!(
+            "crop=w='min(iw\\,trunc(ih*9/16/2)*2)':h='min(ih\\,trunc(iw*16/9/2)*2)':x='(iw-ow)/2':y='(ih-oh)/2',scale={w}:{h}:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},format=yuv420p"
+        )
+    });
+    let need_fc = using_ddagrab || img_idx.is_some() || vert_chain.is_some();
+
+    if need_fc {
+        // Remove the preliminary `-filter_complex` inserted in the ddagrab branch above and emit one complete graph.
+        if let Some(fc_pos) = args.iter().position(|a| a == "-filter_complex") {
+            args.remove(fc_pos + 1);
+            args.remove(fc_pos);
+        }
+        let base_src = if using_ddagrab {
+            let idx = spec.monitor.as_ref().map(|m| m.index).unwrap_or(0);
+            format!(
+                "ddagrab=output_idx={idx}:framerate={fps}:draw_mouse={cursor_flag},hwdownload,format=bgra,fps={fps},{scale_part},format={enc_pix_fmt}"
+            )
+        } else {
+            format!("[0:v:0]{scale_part},format={enc_pix_fmt}")
+        };
+        let post_fmt = if enc_pix_fmt == "nv12" { "nv12" } else { "yuv420p" };
+        let mut fc = if let Some(iidx) = img_idx {
+            format!(
+                "{base_src}[vbase];[vbase][{iidx}:v]overlay={}:{}:format=auto{drawtext_clause},format={post_fmt}",
+                spec.overlay_image_x, spec.overlay_image_y
+            )
+        } else {
+            format!("{base_src}{drawtext_clause},format={post_fmt}")
+        };
+        if let Some(ref vc) = vert_chain {
+            fc.push_str(&format!(",split=2[vout][vvert_in];[vvert_in]{vc}[vvert]"));
+        } else {
+            fc.push_str("[vout]");
+        }
+        args.extend(["-filter_complex".into(), fc, "-map".into(), "[vout]".into()]);
+    } else {
+        args.extend([
+            "-map".into(),
+            "0:v:0".into(),
+            "-vf".into(),
+            format!("{scale_part}{drawtext_clause},format=yuv420p"),
+        ]);
+    }
+
+    if let Some(aidx) = audio_idx {
+        args.extend(["-map".into(), format!("{aidx}:a:0")]);
+    }
+
     let bf = if spec.latency_tune == LatencyTune::UltraLow {
         0
     } else {
@@ -284,6 +366,147 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
     let qp = spec.cqp_qp.clamp(12, 36);
     let is_av1 = enc.contains("av1");
     let effective_qp = if is_av1 { (qp * 2).clamp(16, 120) } else { qp };
+
+    push_video_encoder_args(
+        &mut args,
+        spec,
+        enc,
+        enc_pix_fmt,
+        bitrate_k,
+        bufsize_k,
+        qp,
+        effective_qp,
+        bf,
+        out_cs,
+        out_cp,
+        out_ct,
+        out_cr,
+        gop,
+        fps,
+    );
+
+    if audio_idx.is_some() {
+        let ab = spec.audio_bitrate_kbps.clamp(96, 320);
+        args.extend([
+            "-c:a".into(), "aac".into(),
+            "-b:a".into(), format!("{ab}k"),
+            "-ar".into(), "48000".into(),
+            "-ac".into(), "2".into(),
+        ]);
+    }
+
+    // Outputs
+    let mut tee_parts: Vec<String> = Vec::new();
+    let has_srt = spec.stream_endpoints.iter().any(|u| u.starts_with("srt://"));
+    for url in &spec.stream_endpoints {
+        let fmt = if url.starts_with("srt://") { "mpegts" } else { "flv" };
+        // Use onfail=abort so dead streams/keys surface as real errors instead of silently faking Live.
+        tee_parts.push(format!("[f={fmt}:onfail=abort]{}", escape_tee_path(url)));
+    }
+    if let Some(ref rec) = spec.record_path {
+        let rec_str = rec.to_string_lossy().replace('\\', "/");
+        match spec.record_format {
+            RecordFormat::Mkv => tee_parts.push(format!("[f=matroska:onfail=abort]{}", escape_tee_path(&rec_str))),
+            RecordFormat::Mov => tee_parts.push(format!("[f=mov:onfail=abort]{}", escape_tee_path(&rec_str))),
+            RecordFormat::Mp4 => tee_parts.push(format!("[f=mp4:movflags=+faststart:onfail=abort]{}", escape_tee_path(&rec_str))),
+        }
+    }
+    if let Some(ref seg_dir) = spec.replay_segment_dir {
+        let seg_pat = seg_dir.join("seg_%02d.mkv").to_string_lossy().replace('\\', "/");
+        // Keep onfail=ignore on the optional replay ring buffer so a transient disk issue never kills a live broadcast.
+        tee_parts.push(format!(
+            "[f=segment:segment_time=10:segment_wrap=6:reset_timestamps=1:segment_format=matroska:onfail=ignore]{}",
+            escape_tee_path(&seg_pat)
+        ));
+    }
+
+    if tee_parts.len() == 1 {
+        if let Some(url) = spec.stream_endpoints.first() {
+            let fmt = if url.starts_with("srt://") { "mpegts" } else { "flv" };
+            args.extend(["-f".into(), fmt.into(), url.clone()]);
+        } else if let Some(ref rec) = spec.record_path {
+            if spec.record_format == RecordFormat::Mp4 {
+                args.extend(["-movflags".into(), "+faststart".into()]);
+            }
+            args.push(rec.to_string_lossy().into_owned());
+        } else if let Some(ref seg_dir) = spec.replay_segment_dir {
+            args.extend([
+                "-f".into(), "segment".into(),
+                "-segment_time".into(), "10".into(),
+                "-segment_wrap".into(), "6".into(),
+                "-reset_timestamps".into(), "1".into(),
+                "-segment_format".into(), "matroska".into(),
+                seg_dir.join("seg_%02d.mkv").to_string_lossy().into_owned(),
+            ]);
+        }
+    } else if tee_parts.len() > 1 {
+        if !has_srt {
+            args.extend(["-flags".into(), "+global_header".into()]);
+        }
+        args.extend(["-f".into(), "tee".into(), tee_parts.join("|")]);
+    }
+
+    // Optional Sprint 3 center-cut 9:16 vertical secondary output (e.g. YouTube Shorts recording)
+    // Mirrors exact encoder preset/tune/RC/color/GOP settings (including CQP -b:v 0!).
+    if let Some((_, _, ref vpath)) = spec.vertical_output {
+        args.extend(["-map".into(), "[vvert]".into()]);
+        if let Some(aidx) = audio_idx {
+            args.extend(["-map".into(), format!("{aidx}:a:0")]);
+        }
+        let vert_br = (bitrate_k / 2).max(4000);
+        let vert_buf = if spec.rate_control == RateControl::Vbr { vert_br * 2 } else { vert_br };
+        push_video_encoder_args(
+            &mut args,
+            spec,
+            enc,
+            "yuv420p",
+            vert_br,
+            vert_buf,
+            qp,
+            effective_qp,
+            bf,
+            out_cs,
+            out_cp,
+            out_ct,
+            out_cr,
+            gop,
+            fps,
+        );
+        if audio_idx.is_some() {
+            args.extend([
+                "-c:a".into(), "aac".into(),
+                "-b:a".into(), "192k".into(),
+                "-ar".into(), "48000".into(),
+                "-ac".into(), "2".into(),
+            ]);
+        }
+        args.push(vpath.to_string_lossy().into_owned());
+    }
+
+    args
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_video_encoder_args(
+    args: &mut Vec<String>,
+    spec: &StreamJobSpec,
+    enc: &str,
+    enc_pix_fmt: &str,
+    bitrate_k: u32,
+    bufsize_k: u32,
+    qp: u32,
+    effective_qp: u32,
+    bf: u32,
+    out_cs: &str,
+    out_cp: &str,
+    out_ct: &str,
+    out_cr: &str,
+    gop: u32,
+    fps: u32,
+) {
+    let is_nvenc = enc.contains("nvenc");
+    let is_amf = enc.contains("amf");
+    let is_qsv = enc.contains("qsv");
 
     args.extend(["-c:v".into(), enc.to_string()]);
     if is_nvenc {
@@ -398,52 +621,41 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         "-keyint_min".into(), gop.to_string(),
         "-r".into(), fps.to_string(),
     ]);
+}
 
-    if audio_idx.is_some() {
-        let ab = spec.audio_bitrate_kbps.clamp(96, 320);
-        args.extend([
-            "-c:a".into(), "aac".into(),
-            "-b:a".into(), format!("{ab}k"),
-            "-ar".into(), "48000".into(),
-            "-ac".into(), "2".into(),
-        ]);
-    }
-
-    // Outputs
-    let mut tee_parts: Vec<String> = Vec::new();
-    let has_srt = spec.stream_endpoints.iter().any(|u| u.starts_with("srt://"));
-    for url in &spec.stream_endpoints {
-        let fmt = if url.starts_with("srt://") { "mpegts" } else { "flv" };
-        // Use onfail=abort so dead streams/keys surface as real errors instead of silently faking Live.
-        tee_parts.push(format!("[f={fmt}:onfail=abort]{}", escape_tee_path(url)));
-    }
-    if let Some(ref rec) = spec.record_path {
-        let rec_str = rec.to_string_lossy().replace('\\', "/");
-        match spec.record_format {
-            RecordFormat::Mkv => tee_parts.push(format!("[f=matroska:onfail=abort]{}", escape_tee_path(&rec_str))),
-            RecordFormat::Mov => tee_parts.push(format!("[f=mov:onfail=abort]{}", escape_tee_path(&rec_str))),
-            RecordFormat::Mp4 => tee_parts.push(format!("[f=mp4:movflags=+faststart:onfail=abort]{}", escape_tee_path(&rec_str))),
+pub fn resolve_drawtext_fontfile() -> Option<String> {
+    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let candidates = [
+        format!("{win_dir}\\Fonts\\segoeui.ttf"),
+        format!("{win_dir}\\Fonts\\arial.ttf"),
+        r"C:\Windows\Fonts\segoeui.ttf".to_string(),
+        r"C:\Windows\Fonts\arial.ttf".to_string(),
+    ];
+    for c in &candidates {
+        if Path::new(c).is_file() {
+            return Some(c.replace('\\', "/").replace(':', "\\:"));
         }
     }
+    None
+}
 
-    if tee_parts.len() == 1 {
-        if let Some(url) = spec.stream_endpoints.first() {
-            let fmt = if url.starts_with("srt://") { "mpegts" } else { "flv" };
-            args.extend(["-f".into(), fmt.into(), url.clone()]);
-        } else if let Some(ref rec) = spec.record_path {
-            if spec.record_format == RecordFormat::Mp4 {
-                args.extend(["-movflags".into(), "+faststart".into()]);
-            }
-            args.push(rec.to_string_lossy().into_owned());
+pub fn escape_drawtext(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\r' | '\n' => out.push(' '),
+            '\\' => out.push_str("\\\\"),
+            ':' => out.push_str("\\:"),
+            // Inside single-quoted FFmpeg filter options, `'` closes the token even with `\'`.
+            // Use typographic apostrophe (rendered cleanly by Segoe UI/Arial) so filtergraphs never break.
+            '\'' => out.push('\u{2019}'),
+            '%' => out.push_str("\\%"),
+            ',' => out.push_str("\\,"),
+            ';' => out.push_str("\\;"),
+            _ => out.push(c),
         }
-    } else if tee_parts.len() > 1 {
-        if !has_srt {
-            args.extend(["-flags".into(), "+global_header".into()]);
-        }
-        args.extend(["-f".into(), "tee".into(), tee_parts.join("|")]);
     }
-
-    args
+    out
 }
 
 pub fn escape_tee_path(s: &str) -> String {

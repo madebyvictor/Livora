@@ -58,7 +58,7 @@ class AudioMixer(
             }
             // Keep readIdx on an even L/R boundary and bound total drift.
             if (availableSamples > maxBufferSamples) {
-                var toDrop = (availableSamples - targetTrimSamples) and 1.inv()
+                val toDrop = (availableSamples - targetTrimSamples) and 1.inv()
                 if (toDrop > 0) {
                     readIdx = (readIdx + toDrop) % capacitySamples
                     availableSamples -= toDrop
@@ -112,9 +112,13 @@ class AudioMixer(
                     }
                 }
 
-                val mixedL = (gL * gGain + mL * mGain).toInt()
+                val rawL = (gL * gGain + mL * mGain) / 32768.0
+                val rawR = (gR * gGain + mR * mGain) / 32768.0
+                // Knee soft limiter: transparent below 0.95 (no gain loss/distortion on normal audio),
+                // smoothly tanh-clamped above 0.95 when game + mic peak together.
+                val mixedL = (softLimit(rawL) * 32767.0).toInt()
                     .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                val mixedR = (gR * gGain + mR * mGain).toInt()
+                val mixedR = (softLimit(rawR) * 32767.0).toInt()
                     .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                 outBuf.putShort(i * 4, mixedL.toShort())
                 outBuf.putShort(i * 4 + 2, mixedR.toShort())
@@ -132,5 +136,11 @@ class AudioMixer(
             lastGameL = 0f
             lastGameR = 0f
         }
+    }
+
+    private fun softLimit(x: Double): Double = when {
+        x > 0.95 -> 0.95 + kotlin.math.tanh(x - 0.95) * 0.05
+        x < -0.95 -> -0.95 + kotlin.math.tanh(x + 0.95) * 0.05
+        else -> x
     }
 }

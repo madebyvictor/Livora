@@ -83,6 +83,8 @@ struct LivoraDesktopApp {
     show_controls: bool,
     show_hud: bool,
     show_guide: bool,
+    show_close_confirm: bool,
+    allow_close_now: bool,
     is_fullscreen: bool,
     is_maximized: bool,
     did_initial_fit: bool,
@@ -191,6 +193,8 @@ impl LivoraDesktopApp {
             show_controls: false, // Clean Capture Card view by default
             show_hud: false,
             show_guide: false,
+            show_close_confirm: false,
+            allow_close_now: false,
             is_fullscreen: false,
             is_maximized: false,
             did_initial_fit: false,
@@ -296,6 +300,9 @@ impl eframe::App for LivoraDesktopApp {
             if ctx.input(|i| i.key_pressed(egui::Key::F9)) {
                 self.studio.toggle_game_mode();
             }
+            if ctx.input(|i| i.key_pressed(egui::Key::F10) && i.modifiers.ctrl && i.modifiers.shift) {
+                self.studio.save_pc_replay_clip();
+            }
             if ctx.input(|i| i.key_pressed(egui::Key::F8)) {
                 let st = self.studio.engine.stats();
                 if st.is_running && !st.is_streaming {
@@ -304,6 +311,51 @@ impl eframe::App for LivoraDesktopApp {
                     self.studio.start_stream_or_record(true);
                 }
             }
+        }
+        // Guard against accidental close while live streaming or recording!
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close_now {
+            let active = self.studio.engine.is_running()
+                || self.studio.has_pending_reconnect()
+                || self.engine.as_ref().is_some_and(|e| {
+                    let s = e.telemetry();
+                    s.is_recording || s.state == ConnectionState::Streaming
+                });
+            if active {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.show_close_confirm = true;
+            }
+        }
+        if self.show_close_confirm {
+            egui::Window::new("Confirm Exit")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .frame(
+                    egui::Frame::none()
+                        .fill(ONYX)
+                        .stroke(egui::Stroke::new(1.0_f32, STRONG_LINE))
+                        .rounding(6.0)
+                        .inner_margin(16.0),
+                )
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new("A stream or recording is currently active.").color(MARBLE).strong());
+                    ui.label(egui::RichText::new("Closing now stops all outputs cleanly.").small().color(STONE));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if pill_button(ui, "Cancel", false).clicked() {
+                            self.show_close_confirm = false;
+                        }
+                        if pill_button(ui, "Stop & Exit", true).clicked() {
+                            self.studio.stop_stream();
+                            if let Some(ref eng) = self.engine {
+                                eng.stop();
+                            }
+                            self.allow_close_now = true;
+                            self.show_close_confirm = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                });
         }
         if self.mode == AppMode::PhoneCapture && !typing {
             if ctx.input(|i| i.key_pressed(egui::Key::H)) {
@@ -1329,7 +1381,7 @@ fn render_guide_modal(ctx: &egui::Context, show_guide: &mut bool) {
                     ),
                     (
                         "KEYBOARD SHORTCUTS",
-                        "F9: Game Mode (PC Studio)   |   F8: Record MP4 (PC Studio)\nF1: User Guide   |   F11: Fullscreen\nPhone Mode: Tab Menu | H Stats | R Rotate | Ctrl+Shift+F9 60s Clip",
+                        "F9: Game Mode (PC Studio)   |   F8: Record Local (PC Studio)   |   Ctrl+Shift+F10: Save Replay (focused)\nF1: User Guide   |   F11: Fullscreen\nPhone Mode: Tab Menu | H Stats | R Rotate | Ctrl+Shift+F9 60s Clip",
                     ),
                 ] {
                     ui.label(

@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "[LivoraRtmp]"
 
@@ -34,6 +35,7 @@ class RtmpStreamMuxer(
 ) : StreamMuxer {
 
     @Volatile private var rtmpClient: RtmpClient? = null
+    private val connectGeneration = AtomicLong(0L)
     private val _isConnected = AtomicBoolean(false)
     private val videoInfoSet = AtomicBoolean(false)
     private val audioInfoSet = AtomicBoolean(false)
@@ -62,40 +64,47 @@ class RtmpStreamMuxer(
 
     override val isConnected: Boolean get() = _isConnected.get()
 
-    private val checker = object : ConnectChecker {
+    private fun makeChecker(gen: Long): ConnectChecker = object : ConnectChecker {
         override fun onConnectionStarted(url: String) {
+            if (connectGeneration.get() != gen) return
             Log.i(TAG, "[INFO] RTMP connecting to ${redactUrl(url)}")
         }
 
         override fun onConnectionSuccess() {
+            if (connectGeneration.get() != gen) return
             _isConnected.set(true)
             Log.i(TAG, "[PASS] RTMP connected")
             onConnectionEvent(RtmpConnectionEvent.Connected)
         }
 
         override fun onConnectionFailed(reason: String) {
+            if (connectGeneration.get() != gen) return
             _isConnected.set(false)
             Log.w(TAG, "[WARN] RTMP connection failed: $reason")
             onConnectionEvent(RtmpConnectionEvent.Failed(reason))
         }
 
         override fun onNewBitrate(bitrate: Long) {
+            if (connectGeneration.get() != gen) return
             onConnectionEvent(RtmpConnectionEvent.BitrateUpdate(bitrate))
         }
 
         override fun onDisconnect() {
+            if (connectGeneration.get() != gen) return
             _isConnected.set(false)
             Log.w(TAG, "[WARN] RTMP disconnected")
             onConnectionEvent(RtmpConnectionEvent.Disconnected)
         }
 
         override fun onAuthError() {
+            if (connectGeneration.get() != gen) return
             _isConnected.set(false)
             Log.e(TAG, "[FAIL] RTMP auth error -- stream key rejected")
             onConnectionEvent(RtmpConnectionEvent.AuthRejected)
         }
 
         override fun onAuthSuccess() {
+            if (connectGeneration.get() != gen) return
             Log.i(TAG, "[INFO] RTMP auth success")
         }
     }
@@ -116,9 +125,10 @@ class RtmpStreamMuxer(
         }
 
         val fullUrl = "$cleanBase/$cleanKey"
-        val client = RtmpClient(checker)
-        synchronized(clientLock) {
-            rtmpClient = client
+        val client = synchronized(clientLock) {
+            val gen = connectGeneration.incrementAndGet()
+            val c = RtmpClient(makeChecker(gen))
+            rtmpClient = c
             videoInfoSet.set(false)
             audioInfoSet.set(false)
             sentFirstKeyframe.set(false)
@@ -133,7 +143,8 @@ class RtmpStreamMuxer(
                 audioBaseOutUs = 0L
                 lastAudioPtsUs = -1L
             }
-            applyCachedConfig(client)
+            applyCachedConfig(c)
+            c
         }
 
         Log.i(TAG, "[INFO] Connecting to $cleanBase/[REDACTED]")
@@ -365,6 +376,7 @@ class RtmpStreamMuxer(
             lastAudioPtsUs = -1L
         }
         val oldClient = synchronized(clientLock) {
+            connectGeneration.incrementAndGet()
             val c = rtmpClient
             rtmpClient = null
             c

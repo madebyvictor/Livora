@@ -99,7 +99,8 @@ Use this when you don't want a cable (expect ~25–45 ms latency vs ~15–25 ms 
 
 | Control / Key | Action |
 |---|---|
-| **`F8`** | PC Studio: start / stop local MP4 recording |
+| **`F8`** | PC Studio: start / stop local recording (record-only) |
+| **`Ctrl + Shift + F10`** | PC Studio: save **60s Instant Replay** MKV clip (while Livora is focused and Replay buffer is enabled) |
 | **`F9`** | PC Studio: toggle **Low-RAM Game Mode** (pauses preview & docks, drops UI refresh to 1 Hz) |
 | **`Tab`** | Phone Capture: show / hide the full Menu side panel |
 | **`H`** | Show / hide the live Latency / FPS / Bitrate / Audio Stats overlay |
@@ -181,7 +182,7 @@ Keep total control during BGMI, Free Fire, CODM, or any mobile game without leav
 6. Tap the button to open the 3×3 control panel (**tap anywhere outside to close it**):
    - **Mic / Mic off**: Zero-latency microphone silence.
    - **Game Audio / Audio off**: Mutes game audio sent to viewers/PC (**you still hear the game in your own headphones**).
-   - **Clip**: Saves up to the last **10 seconds / 50 MB** (video-only) highlight clip in the background.
+   - **Clip**: Saves up to the last **30 seconds / 80 MB** (video-only) highlight clip in the background.
    - **Pause / Resume**: Displays a clean **`STREAM PAUSED / BE RIGHT BACK`** OLED slate and mutes both audio tracks while you type passwords, read OTPs, or answer a call.
    - **Stats / Stats on**: Toggles a **touch-passthrough** telemetry strip (`time · Mbps · FPS · battery °C`).
    - **Chat / Chat on**: Opens your floating translucent YouTube, Kick, or Twitch live chat.
@@ -197,7 +198,7 @@ Keep total control during BGMI, Free Fire, CODM, or any mobile game without leav
   - **Record MP4 (0% CPU)**: Remuxes raw video stream (`-c:v copy`) + mixed Game/Mic 192 kbps AAC-LC audio directly to `%USERPROFILE%\Videos\Livora\`.
   - **Save 60s Clip (`Ctrl+Shift+F9`)**: Exports up to the last 60 seconds aligned to a clean keyframe with synchronized mixed Game/Mic audio (falls back to video-only if no audio arrived).
 - **Android Phone:**
-  - Toggle **Local Recording** on the config screen, or tap **`Clip`** while live to save clips to app-private recordings storage (**full recordings include mixed AAC audio**; instant clips are **up to 10s / 50 MB, video-only**).
+  - Toggle **Local Recording** on the config screen, or tap **`Clip`** while live to save clips to app-private recordings storage (**full recordings include mixed AAC audio**; instant clips are **up to 30s / 80 MB, video-only**).
 
 ---
 

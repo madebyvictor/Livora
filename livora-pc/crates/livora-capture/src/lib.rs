@@ -20,10 +20,11 @@ pub use encoder::{
     build_ffmpeg_args, default_pc_recordings_dir, escape_tee_path, probe_encoders,
     redact_stream_secrets, EncoderInfo, EncoderProbeResult, StreamJobSpec,
 };
-pub use engine::{PcStreamEngine, PcStreamStats};
+pub use engine::{save_replay_from_segments, PcStreamEngine, PcStreamStats};
 pub use win32_sys::{
     capture_region_thumbnail, capture_window_thumbnail, enumerate_monitors, enumerate_windows,
-    get_work_area, sample_system_metrics, MonitorInfo, PreviewFrame, SystemMetrics, WindowInfo,
+    get_work_area, pick_folder_dialog, sample_system_metrics, MonitorInfo, PreviewFrame,
+    SystemMetrics, WindowInfo,
 };
 
 #[cfg(test)]
@@ -65,6 +66,15 @@ mod tests {
             audio_tcp_endpoint: Some("tcp://127.0.0.1:45123".into()),
             stream_endpoints: vec!["rtmps://a.rtmp.youtube.com:443/live2/SECRET_KEY".into()],
             record_path: None,
+            overlay_text: String::new(),
+            overlay_text_x: 24,
+            overlay_text_y: 24,
+            overlay_font_size: 28,
+            overlay_image_path: String::new(),
+            overlay_image_x: 24,
+            overlay_image_y: 24,
+            vertical_output: None,
+            replay_segment_dir: None,
         }
     }
 
@@ -145,6 +155,42 @@ mod tests {
         let qp_idx = args.iter().position(|a| a == "-qp").unwrap();
         assert_eq!(args[qp_idx + 1], "32");
         assert!(args.iter().any(|a| a.contains("trunc(iw/2)*2")));
+    }
+
+    #[test]
+    fn builds_overlay_drawtext_and_vertical_dual_canvas_and_replay() {
+        let mut spec = sample_spec();
+        spec.overlay_text = "LIVE: BGMI [vout] it's on".into();
+        spec.vertical_output = Some((1080, 1920, std::path::PathBuf::from(r"C:\Videos\Livora\vert.mkv")));
+        spec.replay_segment_dir = Some(std::path::PathBuf::from(r"C:\Videos\Livora\replay"));
+        let args = build_ffmpeg_args(&spec);
+        let fc = args.iter().find(|a| a.contains("drawtext=")).unwrap();
+        assert!(fc.contains("text='LIVE\\: BGMI [vout] it\u{2019}s on'"));
+        assert!(fc.contains("expansion=none"));
+        assert!(fc.contains("crop=w='min(iw\\,trunc(ih*9/16/2)*2)'"));
+        assert!(fc.contains("[vvert_in]"));
+        assert!(args.iter().any(|a| a.contains("segment_wrap=6")));
+    }
+
+    #[test]
+    fn builds_gdigrab_png_overlay_and_cqp_vertical_encoder_flags() {
+        let tmp_png = std::env::temp_dir().join("livora_test_overlay_unit.png");
+        let _ = std::fs::write(&tmp_png, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut spec = sample_spec();
+        spec.use_dxgi = false;
+        spec.rate_control = RateControl::Cqp;
+        spec.cqp_qp = 18;
+        spec.overlay_image_path = tmp_png.to_string_lossy().into_owned();
+        spec.vertical_output = Some((1080, 1920, std::path::PathBuf::from(r"C:\Videos\Livora\vert.mkv")));
+        let args = build_ffmpeg_args(&spec);
+        let _ = std::fs::remove_file(&tmp_png);
+        assert!(args.iter().any(|a| a == "-filter_complex"));
+        let fc = args.iter().find(|a| a.contains("overlay=")).unwrap();
+        assert!(fc.contains("[vbase]"));
+        assert!(fc.contains("overlay=24:24:format=auto"));
+        assert!(fc.contains("[vvert]"));
+        let qp_count = args.iter().filter(|a| a.as_str() == "constqp").count();
+        assert_eq!(qp_count, 2);
     }
 
     #[test]

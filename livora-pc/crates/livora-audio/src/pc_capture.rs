@@ -110,6 +110,15 @@ pub fn list_input_devices() -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub fn is_call_mode_label(label: &str) -> bool {
+    let l = label.to_lowercase();
+    l.contains("hands-free")
+        || l.contains("hf audio")
+        || l.contains("ag audio")
+        || l.contains("hfp")
+        || l.split(|c: char| !c.is_alphanumeric()).any(|tok| tok == "sco")
+}
+
 pub struct PcAudioCapture {
     controls: Arc<PcAudioControls>,
     _desktop_stream: Option<Stream>,
@@ -119,13 +128,30 @@ pub struct PcAudioCapture {
     sink: Arc<Mutex<Option<PcmSinkCallback>>>,
     pub desktop_device_label: String,
     pub mic_device_label: String,
+    pub desktop_error: Option<String>,
+    pub mic_error: Option<String>,
 }
 
 impl PcAudioCapture {
+    pub fn is_call_mode_output(&self) -> bool {
+        is_call_mode_label(&self.desktop_device_label)
+    }
+
     pub fn start(
         controls: Arc<PcAudioControls>,
         enable_desktop: bool,
         enable_mic: bool,
+    ) -> Self {
+        Self::start_with_devices(controls, enable_desktop, "", enable_mic, "", false)
+    }
+
+    pub fn start_with_devices(
+        controls: Arc<PcAudioControls>,
+        enable_desktop: bool,
+        desktop_device_name: &str,
+        enable_mic: bool,
+        mic_device_name: &str,
+        mic_high_pass: bool,
     ) -> Self {
         let host = cpal::default_host();
         let (desk_prod, mut desk_cons) = HeapRb::<f32>::new(RB_SAMPLES).split();
@@ -136,82 +162,138 @@ impl PcAudioCapture {
 
         let mut desktop_device_label = String::new();
         let mut mic_device_label = String::new();
+        let mut desktop_error = None;
+        let mut mic_error = None;
+
+        let chosen_out = if !desktop_device_name.trim().is_empty() {
+            let wanted = desktop_device_name.trim();
+            let exact = host.output_devices().ok().and_then(|mut it| {
+                it.find(|d| d.name().ok().as_deref() == Some(wanted))
+            });
+            if exact.is_some() {
+                exact
+            } else {
+                desktop_error = Some(format!("Saved output '{wanted}' not found; using default"));
+                host.default_output_device()
+            }
+        } else {
+            host.default_output_device()
+        };
 
         // On Windows WASAPI, calling build_input_stream on an output device captures loopback audio.
         let desktop_stream = if enable_desktop {
-            host.default_output_device().and_then(|dev| {
-                desktop_device_label = dev.name().unwrap_or_else(|_| "Default Output".into());
-                match dev.default_output_config() {
-                    Ok(supported) => {
-                        let sr = supported.sample_rate().0;
-                        let ch = supported.channels() as usize;
-                        let fmt = supported.sample_format();
-                        let cfg = StreamConfig {
-                            channels: supported.channels(),
-                            sample_rate: supported.sample_rate(),
-                            buffer_size: cpal::BufferSize::Default,
-                        };
-                        match build_capture_stream(&dev, &cfg, fmt, sr, ch, Arc::clone(&desk_prod), "desktop") {
-                            Ok(s) => {
-                                if let Err(e) = s.play() {
-                                    warn!("[WARN] WASAPI loopback play failed: {e}");
+            match chosen_out {
+                Some(dev) => {
+                    desktop_device_label = dev.name().unwrap_or_else(|_| "Default Output".into());
+                    match dev.default_output_config() {
+                        Ok(supported) => {
+                            let sr = supported.sample_rate().0;
+                            let ch = supported.channels() as usize;
+                            let fmt = supported.sample_format();
+                            let cfg = StreamConfig {
+                                channels: supported.channels(),
+                                sample_rate: supported.sample_rate(),
+                                buffer_size: cpal::BufferSize::Default,
+                            };
+                            match build_capture_stream(&dev, &cfg, fmt, sr, ch, Arc::clone(&desk_prod), "desktop") {
+                                Ok(s) => {
+                                    if let Err(e) = s.play() {
+                                        let msg = format!("WASAPI loopback play failed: {e}");
+                                        warn!("[WARN] {msg}");
+                                        desktop_error = Some(msg);
+                                        None
+                                    } else {
+                                        info!("[INFO] WASAPI loopback active: '{desktop_device_label}' ({sr}Hz {ch}ch)");
+                                        Some(s)
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = format!("WASAPI loopback init failed: {e}");
+                                    warn!("[WARN] {msg}");
+                                    desktop_error = Some(msg);
                                     None
-                                } else {
-                                    info!("[INFO] WASAPI loopback active: '{desktop_device_label}' ({sr}Hz {ch}ch)");
-                                    Some(s)
                                 }
                             }
-                            Err(e) => {
-                                warn!("[WARN] WASAPI loopback init failed: {e}");
-                                None
-                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("WASAPI loopback config error: {e}");
+                            warn!("[WARN] {msg}");
+                            desktop_error = Some(msg);
+                            None
                         }
                     }
-                    Err(e) => {
-                        warn!("[WARN] WASAPI loopback config error: {e}");
-                        None
-                    }
                 }
-            })
+                None => {
+                    desktop_error = Some("No output device found".into());
+                    None
+                }
+            }
         } else {
             None
         };
 
+        let chosen_in = if !mic_device_name.trim().is_empty() {
+            let wanted = mic_device_name.trim();
+            let exact = host.input_devices().ok().and_then(|mut it| {
+                it.find(|d| d.name().ok().as_deref() == Some(wanted))
+            });
+            if exact.is_some() {
+                exact
+            } else {
+                mic_error = Some(format!("Saved mic '{wanted}' not found; using default"));
+                host.default_input_device()
+            }
+        } else {
+            host.default_input_device()
+        };
+
         let mic_stream = if enable_mic {
-            host.default_input_device().and_then(|dev| {
-                mic_device_label = dev.name().unwrap_or_else(|_| "Default Mic".into());
-                match dev.default_input_config() {
-                    Ok(supported) => {
-                        let sr = supported.sample_rate().0;
-                        let ch = supported.channels() as usize;
-                        let fmt = supported.sample_format();
-                        let cfg = StreamConfig {
-                            channels: supported.channels(),
-                            sample_rate: supported.sample_rate(),
-                            buffer_size: cpal::BufferSize::Default,
-                        };
-                        match build_capture_stream(&dev, &cfg, fmt, sr, ch, Arc::clone(&mic_prod), "mic") {
-                            Ok(s) => {
-                                if let Err(e) = s.play() {
-                                    warn!("[WARN] PC mic play failed: {e}");
+            match chosen_in {
+                Some(dev) => {
+                    mic_device_label = dev.name().unwrap_or_else(|_| "Default Mic".into());
+                    match dev.default_input_config() {
+                        Ok(supported) => {
+                            let sr = supported.sample_rate().0;
+                            let ch = supported.channels() as usize;
+                            let fmt = supported.sample_format();
+                            let cfg = StreamConfig {
+                                channels: supported.channels(),
+                                sample_rate: supported.sample_rate(),
+                                buffer_size: cpal::BufferSize::Default,
+                            };
+                            match build_capture_stream(&dev, &cfg, fmt, sr, ch, Arc::clone(&mic_prod), "mic") {
+                                Ok(s) => {
+                                    if let Err(e) = s.play() {
+                                        let msg = format!("PC mic play failed: {e}");
+                                        warn!("[WARN] {msg}");
+                                        mic_error = Some(msg);
+                                        None
+                                    } else {
+                                        info!("[INFO] PC mic active: '{mic_device_label}' ({sr}Hz {ch}ch)");
+                                        Some(s)
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = format!("PC mic init failed: {e}");
+                                    warn!("[WARN] {msg}");
+                                    mic_error = Some(msg);
                                     None
-                                } else {
-                                    info!("[INFO] PC mic active: '{mic_device_label}' ({sr}Hz {ch}ch)");
-                                    Some(s)
                                 }
                             }
-                            Err(e) => {
-                                warn!("[WARN] PC mic init failed: {e}");
-                                None
-                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("PC mic config error: {e}");
+                            warn!("[WARN] {msg}");
+                            mic_error = Some(msg);
+                            None
                         }
                     }
-                    Err(e) => {
-                        warn!("[WARN] PC mic config error: {e}");
-                        None
-                    }
                 }
-            })
+                None => {
+                    mic_error = Some("No microphone found".into());
+                    None
+                }
+            }
         } else {
             None
         };
@@ -232,6 +314,10 @@ impl PcAudioCapture {
                 let mut pcm_bytes = vec![0u8; CHUNK_FRAMES * MIX_CH * 2];
                 let mut gate_gain = 1.0f32;
                 let mut gate_hold_secs = 0.0f32;
+                // 1-pole 80 Hz high-pass filter state per mic channel (cuts fan/desk rumble)
+                let hp_alpha = 1.0_f32 / (1.0 + (2.0 * std::f32::consts::PI * 80.0 / MIX_SR as f32));
+                let mut hp_prev_in = [0.0f32; 2];
+                let mut hp_prev_out = [0.0f32; 2];
                 let interval = Duration::from_millis(20);
                 let mut next_tick = Instant::now() + interval;
                 let mut last_iter = Instant::now();
@@ -310,8 +396,19 @@ impl PcAudioCapture {
                         gate_gain += (target_gate - gate_gain) * coeff;
                         let l_idx = f * 2;
                         let r_idx = l_idx + 1;
-                        let ml = mic_chunk[l_idx] * m_gain * gate_gain;
-                        let mr = mic_chunk[r_idx] * m_gain * gate_gain;
+                        let (raw_ml, raw_mr) = if mic_high_pass {
+                            let yl = hp_alpha * (hp_prev_out[0] + mic_chunk[l_idx] - hp_prev_in[0]);
+                            hp_prev_in[0] = mic_chunk[l_idx];
+                            hp_prev_out[0] = yl;
+                            let yr = hp_alpha * (hp_prev_out[1] + mic_chunk[r_idx] - hp_prev_in[1]);
+                            hp_prev_in[1] = mic_chunk[r_idx];
+                            hp_prev_out[1] = yr;
+                            (yl, yr)
+                        } else {
+                            (mic_chunk[l_idx], mic_chunk[r_idx])
+                        };
+                        let ml = raw_ml * m_gain * gate_gain;
+                        let mr = raw_mr * m_gain * gate_gain;
                         let mp = ml.abs().max(mr.abs());
                         if mp > m_out_peak {
                             m_out_peak = mp;
@@ -355,6 +452,8 @@ impl PcAudioCapture {
             sink,
             desktop_device_label,
             mic_device_label,
+            desktop_error,
+            mic_error,
         }
     }
 
@@ -420,11 +519,38 @@ where
             let mut stereo = Vec::with_capacity(frames * MIX_CH);
             for f in 0..frames {
                 let base = f * src_ch;
-                let l = f32::from_sample(data[base]);
-                let r = if src_ch >= 2 {
-                    f32::from_sample(data[base + 1])
+                // Proper surround (7.1 / 5.1 / quad) downmix preserving Center dialogue and all rear/side channels.
+                // Do not hard-clamp here so downstream `soft_limit()` handles peaks smoothly.
+                let (l, r) = if src_ch >= 8 {
+                    let fl = f32::from_sample(data[base]);
+                    let fr = f32::from_sample(data[base + 1]);
+                    let c = f32::from_sample(data[base + 2]) * 0.707;
+                    let rl = f32::from_sample(data[base + 4]) * 0.4;
+                    let rr = f32::from_sample(data[base + 5]) * 0.4;
+                    let sl = f32::from_sample(data[base + 6]) * 0.4;
+                    let sr = f32::from_sample(data[base + 7]) * 0.4;
+                    (fl + c + rl + sl, fr + c + rr + sr)
+                } else if src_ch >= 6 {
+                    let fl = f32::from_sample(data[base]);
+                    let fr = f32::from_sample(data[base + 1]);
+                    let c = f32::from_sample(data[base + 2]) * 0.707;
+                    let sl = f32::from_sample(data[base + 4]) * 0.5;
+                    let sr = f32::from_sample(data[base + 5]) * 0.5;
+                    (fl + c + sl, fr + c + sr)
+                } else if src_ch >= 4 {
+                    let fl = f32::from_sample(data[base]);
+                    let fr = f32::from_sample(data[base + 1]);
+                    let rl = f32::from_sample(data[base + 2]) * 0.5;
+                    let rr = f32::from_sample(data[base + 3]) * 0.5;
+                    (fl + rl, fr + rr)
                 } else {
-                    l
+                    let lv = f32::from_sample(data[base]);
+                    let rv = if src_ch >= 2 {
+                        f32::from_sample(data[base + 1])
+                    } else {
+                        lv
+                    };
+                    (lv, rv)
                 };
                 stereo.push(l);
                 stereo.push(r);

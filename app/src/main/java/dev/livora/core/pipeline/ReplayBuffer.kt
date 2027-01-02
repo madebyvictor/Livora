@@ -19,8 +19,8 @@ private const val TAG = "[LivoraReplayBuf]"
  * @param maxSizeBytes Hard cap on total buffer memory in bytes.
  */
 class ReplayBuffer(
-    private val maxDurationMs: Long = 10_000L,
-    private val maxSizeBytes: Long = 50L * 1024 * 1024 // 50 MB
+    private val maxDurationMs: Long = 30_000L,
+    private val maxSizeBytes: Long = 80L * 1024 * 1024 // 80 MB
 ) {
     data class EncodedFrame(
         val data: ByteArray,
@@ -55,6 +55,12 @@ class ReplayBuffer(
      * Returns all buffered frames ordered oldest-first, then clears the buffer.
      * Returns empty list if the oldest frame is beyond [stalenessWindowMs].
      */
+    @Synchronized
+    fun bufferedSeconds(): Float {
+        if (frames.isEmpty()) return 0f
+        return ((SystemClock.elapsedRealtime() - frames.first().capturedAtMs).coerceAtLeast(0L)) / 1000f
+    }
+
     @Synchronized
     fun drainForFlush(stalenessWindowMs: Long = maxDurationMs): List<EncodedFrame> {
         if (frames.isEmpty()) return emptyList()

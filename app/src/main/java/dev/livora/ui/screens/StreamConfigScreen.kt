@@ -616,8 +616,13 @@ fun StreamConfigScreen(
                             fontFeatureSettings = "tnum"
                         )
                     )
+                    val bitrateLabel = if (preset.bitrateKbps % 1000 == 0) {
+                        "${preset.bitrateKbps / 1000} Mbps"
+                    } else {
+                        String.format(java.util.Locale.US, "%.1f Mbps", preset.bitrateKbps / 1000f)
+                    }
                     Text(
-                        text = "${preset.fps} fps  /  ${preset.bitrateKbps / 1000} Mbps",
+                        text = "${preset.fps} fps  /  $bitrateLabel",
                         style = MaterialTheme.typography.bodyMedium.copy(
                             color = if (isSelected) BackgroundDeep else TextSecondary,
                             fontSize = 13.sp,

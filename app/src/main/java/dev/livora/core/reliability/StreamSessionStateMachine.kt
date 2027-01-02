@@ -81,6 +81,16 @@ class StreamSessionStateMachine(
         allowedFrom = setOf(StreamState.Live::class, StreamState.Degraded::class)
     )
 
+    @Synchronized
+    fun onRecovered() {
+        if (_state.value is StreamState.Degraded) {
+            transitionToLocked(
+                StreamState.Live,
+                allowedFrom = setOf(StreamState.Degraded::class)
+            )
+        }
+    }
+
     /**
      * Called when the socket closes or send failures pass the threshold.
      * Starts the exponential-backoff reconnect loop.

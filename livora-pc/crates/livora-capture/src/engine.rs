@@ -135,6 +135,7 @@ pub struct PcStreamEngine {
     stats: Arc<RwLock<PcStreamStats>>,
     logs: Arc<RwLock<VecDeque<String>>>,
     started_at: Option<Instant>,
+    active_replay_dir: Option<PathBuf>,
 }
 
 impl PcStreamEngine {
@@ -147,7 +148,12 @@ impl PcStreamEngine {
             stats: Arc::new(RwLock::new(PcStreamStats::default())),
             logs: Arc::new(RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             started_at: None,
+            active_replay_dir: None,
         }
+    }
+
+    pub fn active_replay_dir(&self) -> Option<&PathBuf> {
+        self.active_replay_dir.as_ref()
     }
 
     pub fn recent_logs(&self) -> Vec<String> {
@@ -214,6 +220,18 @@ impl PcStreamEngine {
         if let Some(ref rec) = spec.record_path {
             if let Some(parent) = rec.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create folder: {e}"))?;
+            }
+        }
+        if let Some(ref seg_dir) = spec.replay_segment_dir {
+            std::fs::create_dir_all(seg_dir).map_err(|e| format!("Cannot create replay folder: {e}"))?;
+            // Clear stale segments from previous sessions so different codecs/resolutions never mix in concat.
+            if let Ok(entries) = std::fs::read_dir(seg_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("mkv") {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
             }
         }
 
@@ -349,6 +367,7 @@ impl PcStreamEngine {
         self.audio_sender = audio_sender;
         self.stderr_thread = stderr_thread;
         self.started_at = Some(Instant::now());
+        self.active_replay_dir = spec.replay_segment_dir.clone();
         Ok(())
     }
 
@@ -401,6 +420,7 @@ impl PcStreamEngine {
             let _ = h.join();
         }
         self.started_at = None;
+        self.active_replay_dir = None;
         let mut st = self.stats.write();
         st.is_running = false;
         st.is_streaming = false;
@@ -419,6 +439,66 @@ impl Default for PcStreamEngine {
 impl Drop for PcStreamEngine {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+pub fn save_replay_from_segments(
+    seg_dir: &std::path::Path,
+    out_path: &std::path::Path,
+    exclude_active_newest: bool,
+) -> Result<PathBuf, String> {
+    let mut segs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(seg_dir)
+        .map_err(|e| format!("Replay folder missing: {e}"))?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("mkv") {
+                let m = e.metadata().ok()?;
+                if m.len() > 1024 {
+                    let t = m.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    return Some((t, p));
+                }
+            }
+            None
+        })
+        .collect();
+    if segs.is_empty() {
+        return Err("No replay segments buffered yet -- start Live/Record with Replay ON".into());
+    }
+    segs.sort_by_key(|(t, _)| *t);
+    // While FFmpeg is actively writing, skip the newest open MKV segment so concat never reads a half-written file.
+    if exclude_active_newest {
+        segs.pop();
+        if segs.is_empty() {
+            return Err("Buffering first 10s segment -- try again in a few seconds".into());
+        }
+    }
+    let list_file = seg_dir.join("concat_list.txt");
+    let mut body = String::new();
+    for (_, p) in &segs {
+        let escaped = p.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
+        body.push_str(&format!("file '{escaped}'\n"));
+    }
+    std::fs::write(&list_file, body).map_err(|e| format!("Cannot write concat list: {e}"))?;
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "concat", "-safe", "0",
+        "-i", &list_file.to_string_lossy(),
+        "-c", "copy",
+        &out_path.to_string_lossy(),
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let status = cmd.status().map_err(|e| format!("ffmpeg concat failed: {e}"))?;
+    let _ = std::fs::remove_file(&list_file);
+    if status.success() {
+        Ok(out_path.to_path_buf())
+    } else {
+        Err(format!("ffmpeg replay export failed ({status})"))
     }
 }
 
