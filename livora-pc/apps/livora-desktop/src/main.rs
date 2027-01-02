@@ -276,33 +276,43 @@ impl eframe::App for LivoraDesktopApp {
                 eng.save_replay_clip();
             }
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+        let typing = ctx.wants_keyboard_input();
+        if ctx.input(|i| i.key_pressed(egui::Key::F1)) && !typing {
             self.show_guide = !self.show_guide;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) && !typing {
             self.is_fullscreen = !self.is_fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
         }
-        if self.mode == AppMode::PcStudio {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !typing {
+            if self.show_guide {
+                self.show_guide = false;
+            } else if self.is_fullscreen {
+                self.is_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+        }
+        if self.mode == AppMode::PcStudio && !typing {
             if ctx.input(|i| i.key_pressed(egui::Key::F9)) {
                 self.studio.toggle_game_mode();
             }
             if ctx.input(|i| i.key_pressed(egui::Key::F8)) {
-                if self.studio.engine.is_running() {
+                let st = self.studio.engine.stats();
+                if st.is_running && !st.is_streaming {
                     self.studio.stop_stream();
-                } else {
+                } else if !st.is_running {
                     self.studio.start_stream_or_record(true);
                 }
             }
         }
-        if self.mode == AppMode::PhoneCapture {
-            if ctx.input(|i| i.key_pressed(egui::Key::H)) && !ctx.wants_keyboard_input() {
+        if self.mode == AppMode::PhoneCapture && !typing {
+            if ctx.input(|i| i.key_pressed(egui::Key::H)) {
                 self.show_hud = !self.show_hud;
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Tab)) {
                 self.show_controls = !self.show_controls;
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::R)) && !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::R)) {
                 self.rotation_steps = (self.rotation_steps + 1) % 4;
             }
         }
@@ -363,7 +373,14 @@ impl eframe::App for LivoraDesktopApp {
                     // Clean clickable menu buttons (isolated from drag handle!)
                     ui.menu_button(egui::RichText::new("File").color(STONE).size(11.5), |ui| {
                         if ui.button("Open Recordings").clicked() {
-                            let dir = self.studio.active_recordings_dir();
+                            let dir = if self.mode == AppMode::PhoneCapture {
+                                self.engine
+                                    .as_ref()
+                                    .map(|e| e.recordings_dir())
+                                    .unwrap_or_else(|| self.studio.active_recordings_dir())
+                            } else {
+                                self.studio.active_recordings_dir()
+                            };
                             let _ = std::fs::create_dir_all(&dir);
                             #[cfg(windows)]
                             let _ = std::process::Command::new("explorer").arg(dir).spawn();
@@ -617,7 +634,7 @@ impl eframe::App for LivoraDesktopApp {
         let audio = self.engine.as_ref().unwrap().audio_controls();
         let phone_port = self.engine.as_ref().unwrap().port();
         if let Some(ref caps) = snap.camera_caps {
-            if !caps.active_facing.is_empty() && caps.active_facing != self.cam_facing {
+            if self.cam_facing.is_empty() && !caps.active_facing.is_empty() {
                 self.cam_facing = caps.active_facing.clone();
             }
         }
@@ -1265,7 +1282,12 @@ impl eframe::App for LivoraDesktopApp {
                 }
             });
 
-        ctx.request_repaint_after(std::time::Duration::from_millis(8));
+        let phone_delay_ms = if snap.state == ConnectionState::Streaming {
+            16
+        } else {
+            150
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(phone_delay_ms));
     }
 }
 

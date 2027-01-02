@@ -88,6 +88,16 @@ class StreamSessionStateMachine(
     @Synchronized
     fun onNetworkLost() {
         val current = _state.value
+        if (current is StreamState.Connecting) {
+            // Initial connect failure must NOT hang forever on CONNECTING!
+            Log.w(TAG, "[WARN] Connection failed during Connecting state -- transitioning to Ended(NETWORK_EXHAUSTED)")
+            reconnectJob?.cancel()
+            transitionToLocked(
+                StreamState.Ended(EndCause.NETWORK_EXHAUSTED),
+                allowedFrom = setOf(StreamState.Connecting::class)
+            )
+            return
+        }
         if (current !is StreamState.Live &&
             current !is StreamState.Degraded &&
             current !is StreamState.Reconnecting

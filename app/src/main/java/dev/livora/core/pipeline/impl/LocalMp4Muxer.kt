@@ -32,6 +32,8 @@ class LocalMp4Muxer(private var expectAudio: Boolean = false) : StreamMuxer {
     private var outputPath: String? = null
     private var videoTrack = -1
     private var audioTrack = -1
+    private var pendingVideoFormat: MediaFormat? = null
+    private var pendingAudioFormat: MediaFormat? = null
     private var wroteAnySample = false
     private var baseOriginWallUs = 0L
     private var videoBaseRawUs = -1L
@@ -70,6 +72,14 @@ class LocalMp4Muxer(private var expectAudio: Boolean = false) : StreamMuxer {
             audioBaseOutUs = 0L
             lastAudioPtsUs = -1L
             _isConnected.set(true)
+            // Replay any encoder formats emitted before async connect() completed!
+            pendingVideoFormat?.let { fmt ->
+                if (videoTrack < 0) videoTrack = muxer!!.addTrack(fmt)
+            }
+            pendingAudioFormat?.let { fmt ->
+                if (audioTrack < 0) audioTrack = muxer!!.addTrack(fmt)
+            }
+            muxer?.let { tryStartLocked(it) }
         }
         Log.i(TAG, "[INFO] Local MP4 muxer opened: ${file.absolutePath}")
     }
@@ -152,6 +162,7 @@ class LocalMp4Muxer(private var expectAudio: Boolean = false) : StreamMuxer {
     /** Register encoder video output format; starts muxer once all expected tracks are ready. */
     fun setVideoFormat(format: MediaFormat) {
         synchronized(lock) {
+            pendingVideoFormat = format
             val m = muxer ?: return
             if (started || videoTrack >= 0) return
             videoTrack = m.addTrack(format)
@@ -162,6 +173,7 @@ class LocalMp4Muxer(private var expectAudio: Boolean = false) : StreamMuxer {
     /** Register encoder audio output format; starts muxer once all expected tracks are ready. */
     fun setAudioFormat(format: MediaFormat) {
         synchronized(lock) {
+            pendingAudioFormat = format
             val m = muxer ?: return
             if (started || audioTrack >= 0) return
             audioTrack = m.addTrack(format)

@@ -57,7 +57,9 @@ impl LoopbackPcmSender {
         let port = listener.local_addr()?.port();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop_flag);
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(24);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_c = Arc::clone(&accepted);
 
         let thread = std::thread::Builder::new()
             .name(format!("livora-pc-audio-{port}"))
@@ -74,6 +76,7 @@ impl LoopbackPcmSender {
                         Err(_) => return,
                     }
                 };
+                accepted_c.store(true, Ordering::Release);
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
                 while !stop_thread.load(Ordering::Relaxed) {
@@ -113,6 +116,12 @@ impl LoopbackPcmSender {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+    }
+}
+
+impl Drop for LoopbackPcmSender {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -179,9 +188,16 @@ impl PcStreamEngine {
                         };
                     }
                     self.child = None;
+                    self.started_at = None;
+                    st.fps = 0.0;
+                    st.bitrate_kbps = 0.0;
+                    drop(st);
                     *self.audio_tx_slot.lock() = None;
                     if let Some(mut sender) = self.audio_sender.take() {
                         sender.stop();
+                    }
+                    if let Some(h) = self.stderr_thread.take() {
+                        let _ = h.join();
                     }
                 }
                 Err(_) => return false,
@@ -201,14 +217,12 @@ impl PcStreamEngine {
             }
         }
 
-        let audio_sender = if include_audio {
+        let mut audio_sender = if include_audio {
             let s = LoopbackPcmSender::start().map_err(|e| format!("Audio pipe failed: {e}"))?;
             spec.audio_tcp_endpoint = Some(s.endpoint());
-            *self.audio_tx_slot.lock() = s.tx.clone();
             Some(s)
         } else {
             spec.audio_tcp_endpoint = None;
-            *self.audio_tx_slot.lock() = None;
             None
         };
 
@@ -225,17 +239,32 @@ impl PcStreamEngine {
 
         #[cfg(windows)]
         {
+            const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
             let prio = match spec.process_priority {
-                ProcessPriority::Normal => 0,
+                ProcessPriority::Normal => NORMAL_PRIORITY_CLASS,
                 ProcessPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
                 ProcessPriority::High => HIGH_PRIORITY_CLASS,
             };
             cmd.creation_flags(CREATE_NO_WINDOW | prio);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("ffmpeg launch failed (is ffmpeg installed?): {e}"))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(mut s) = audio_sender.take() {
+                    s.stop();
+                }
+                *self.audio_tx_slot.lock() = None;
+                return Err(format!("ffmpeg launch failed (is ffmpeg installed?): {e}"));
+            }
+        };
+
+        // Publish audio sender ONLY after ffmpeg spawns cleanly so zero stale PCM piles up.
+        if let Some(ref s) = audio_sender {
+            *self.audio_tx_slot.lock() = s.tx.clone();
+        } else {
+            *self.audio_tx_slot.lock() = None;
+        }
 
         let is_streaming = !spec.stream_endpoints.is_empty();
         let is_recording = spec.record_path.is_some();
@@ -268,34 +297,47 @@ impl PcStreamEngine {
             std::thread::Builder::new()
                 .name("livora-pc-stats".to_string())
                 .spawn(move || {
-                    let reader = BufReader::new(err_pipe);
-                    for line in reader.lines().map_while(Result::ok) {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
+                    use std::io::Read;
+                    let mut reader = BufReader::new(err_pipe);
+                    let mut chunk = [0u8; 2048];
+                    let mut line_buf = String::new();
+                    while let Ok(n) = reader.read(&mut chunk) {
+                        if n == 0 {
+                            break;
                         }
-                        if trimmed.contains("fps=") && trimmed.contains("bitrate=") {
-                            let mut st = stats_arc.write();
-                            if let Some(fps) = parse_kv_f32(trimmed, "fps=") {
-                                st.fps = fps;
-                            }
-                            if let Some(br) = parse_bitrate_kbps(trimmed) {
-                                st.bitrate_kbps = br;
-                            }
-                            if let Some(drop) = parse_kv_u64(trimmed, "drop=") {
-                                st.dropped_frames = drop;
-                            }
-                        } else {
-                            Self::push_log(&logs_arc, trimmed.chars().take(240).collect());
-                            if trimmed.contains("Error")
-                                || trimmed.contains("failed")
-                                || trimmed.contains("Connection refused")
-                                || trimmed.contains("Invalid")
-                                || trimmed.contains("Cannot")
-                                || trimmed.contains("No NVENC")
-                            {
-                                warn!("[WARN] ffmpeg-pc: {trimmed}");
-                                stats_arc.write().last_status = trimmed.chars().take(120).collect();
+                        let text = String::from_utf8_lossy(&chunk[..n]);
+                        for ch in text.chars() {
+                            if ch == '\r' || ch == '\n' {
+                                let trimmed = line_buf.trim();
+                                if !trimmed.is_empty() {
+                                    if trimmed.contains("fps=") && trimmed.contains("bitrate=") {
+                                        let mut st = stats_arc.write();
+                                        if let Some(fps) = parse_kv_f32(trimmed, "fps=") {
+                                            st.fps = fps;
+                                        }
+                                        if let Some(br) = parse_bitrate_kbps(trimmed) {
+                                            st.bitrate_kbps = br;
+                                        }
+                                        if let Some(drop) = parse_kv_u64(trimmed, "drop=") {
+                                            st.dropped_frames = drop;
+                                        }
+                                    } else {
+                                        Self::push_log(&logs_arc, trimmed.chars().take(240).collect());
+                                        if trimmed.contains("Error")
+                                            || trimmed.contains("Connection refused")
+                                            || trimmed.contains("No NVENC")
+                                            || trimmed.contains("Conversion failed")
+                                            || trimmed.contains("Could not open")
+                                            || trimmed.contains("Failed to")
+                                        {
+                                            warn!("[WARN] ffmpeg-pc: {trimmed}");
+                                            stats_arc.write().last_status = trimmed.chars().take(120).collect();
+                                        }
+                                    }
+                                }
+                                line_buf.clear();
+                            } else if line_buf.len() < 1024 {
+                                line_buf.push(ch);
                             }
                         }
                     }
@@ -336,7 +378,7 @@ impl PcStreamEngine {
                 let _ = stdin.write_all(b"q\n");
                 let _ = stdin.flush();
             }
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(6);
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => break,

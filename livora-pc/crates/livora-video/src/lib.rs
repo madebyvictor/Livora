@@ -248,21 +248,24 @@ impl FfmpegNv12Decoder {
             "-flags",
             "low_delay",
             "-probesize",
-            "65536",
+            "262144",
             "-analyzeduration",
             "0",
         ]);
 
-        if backend == DecoderBackend::D3d11va {
+        let thread_count = if backend == DecoderBackend::D3d11va {
             cmd.args(["-hwaccel", "d3d11va"]);
-        }
+            "1"
+        } else {
+            "0" // multi-threaded SW fallback so 1080p60/120 & HEVC keep up
+        };
 
         let size_arg = format!("{}x{}", self.width, self.height);
         cmd.args([
             "-f",
             self.codec.ffmpeg_format(),
             "-threads",
-            "1",
+            thread_count,
             "-i",
             "pipe:0",
             "-an",

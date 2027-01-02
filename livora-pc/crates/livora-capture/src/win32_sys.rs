@@ -694,6 +694,8 @@ pub fn capture_region_thumbnail(
             )
         };
 
+        // Deselect bitmap BEFORE calling GetDIBits (Win32 API contract requirement).
+        ffi::SelectObject(mem_dc, old_obj);
         let mut frame = None;
         if ok != 0 {
             let mut bmi = ffi::BITMAPINFO {
@@ -741,7 +743,6 @@ pub fn capture_region_thumbnail(
             }
         }
 
-        ffi::SelectObject(mem_dc, old_obj);
         ffi::DeleteObject(bmp);
         ffi::DeleteDC(mem_dc);
         ffi::ReleaseDC(core::ptr::null_mut(), screen_dc);
@@ -865,6 +866,14 @@ pub fn capture_window_thumbnail(hwnd: isize, max_width: u32) -> Option<PreviewFr
                 },
                 bmi_colors: [ffi::RGBQUAD { blue: 0, green: 0, red: 0, reserved: 0 }],
             };
+            // Deselect target bitmap BEFORE GetDIBits (Win32 API contract).
+            let mut src_deselected = false;
+            if !temp_dc.is_null() {
+                ffi::SelectObject(temp_dc, old_temp);
+            } else {
+                ffi::SelectObject(src_dc, old_src);
+                src_deselected = true;
+            }
             let mut buf = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
             let lines = ffi::GetDIBits(
                 read_dc,
@@ -876,24 +885,44 @@ pub fn capture_window_thumbnail(hwnd: isize, max_width: u32) -> Option<PreviewFr
                 ffi::DIB_RGB_COLORS,
             );
             if !temp_dc.is_null() {
-                ffi::SelectObject(temp_dc, old_temp);
                 ffi::DeleteObject(temp_bmp);
                 ffi::DeleteDC(temp_dc);
             }
+            if !src_deselected {
+                ffi::SelectObject(src_dc, old_src);
+            }
             if lines > 0 {
-                for px in buf.chunks_exact_mut(4) {
-                    px.swap(0, 2);
-                    px[3] = 255;
+                // Detect all-black PrintWindow surface (common on DX12/Vulkan/protected games)
+                // so we cleanly fall back to DWM region capture.
+                let total_px = (dst_w as usize) * (dst_h as usize);
+                let step = (total_px / 256).max(1);
+                let mut has_nonzero = false;
+                let mut idx = 0usize;
+                while idx < total_px {
+                    let b = idx * 4;
+                    if buf[b] != 0 || buf[b + 1] != 0 || buf[b + 2] != 0 {
+                        has_nonzero = true;
+                        break;
+                    }
+                    idx += step;
                 }
-                Some(PreviewFrame { width: dst_w, height: dst_h, rgba: buf })
+                if has_nonzero {
+                    for px in buf.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                        px[3] = 255;
+                    }
+                    Some(PreviewFrame { width: dst_w, height: dst_h, rgba: buf })
+                } else {
+                    None
+                }
             } else {
                 None
             }
         } else {
+            ffi::SelectObject(src_dc, old_src);
             None
         };
 
-        ffi::SelectObject(src_dc, old_src);
         ffi::DeleteObject(src_bmp);
         ffi::DeleteDC(src_dc);
         ffi::ReleaseDC(core::ptr::null_mut(), screen_dc);
@@ -901,7 +930,21 @@ pub fn capture_window_thumbnail(hwnd: isize, max_width: u32) -> Option<PreviewFr
         if frame.is_some() {
             frame
         } else {
-            capture_region_thumbnail(rect.left, rect.top, win_w as i32, win_h as i32, max_width)
+            // Prefer shadow-free DWM extended frame bounds for fallback capture
+            let mut dwm_rect = rect;
+            let _ = ffi::DwmGetWindowAttribute(
+                h,
+                ffi::DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut dwm_rect as *mut ffi::RECT as *mut core::ffi::c_void,
+                std::mem::size_of::<ffi::RECT>() as ffi::DWORD,
+            );
+            capture_region_thumbnail(
+                dwm_rect.left,
+                dwm_rect.top,
+                dwm_rect.right - dwm_rect.left,
+                dwm_rect.bottom - dwm_rect.top,
+                max_width,
+            )
         }
     }
     #[cfg(not(windows))]

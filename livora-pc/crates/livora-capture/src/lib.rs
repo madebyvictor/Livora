@@ -117,6 +117,37 @@ mod tests {
     }
 
     #[test]
+    fn redacts_secrets_in_tee_and_srt_urls() {
+        let mut spec = sample_spec();
+        spec.stream_endpoints = vec![
+            "rtmps://a.rtmp.youtube.com:443/live2/ULTRA_SECRET_YT".into(),
+            "srt://ingest.example.com:9000?passphrase=SRT_PASS&streamid=SRT_ID".into(),
+        ];
+        spec.record_path = Some(std::path::PathBuf::from(r"C:\Videos\Livora\out.mkv"));
+        let args = build_ffmpeg_args(&spec);
+        let redacted = redact_stream_secrets(&args);
+        assert!(!redacted.contains("ULTRA_SECRET_YT"));
+        assert!(!redacted.contains("SRT_PASS"));
+        assert!(!redacted.contains("SRT_ID"));
+        assert!(redacted.contains("[REDACTED]"));
+        assert!(redacted.contains("onfail=abort"));
+    }
+
+    #[test]
+    fn maps_av1_cqp_to_qindex_and_rounds_native_even() {
+        let mut spec = sample_spec();
+        spec.encoder_id = "av1_nvenc".into();
+        spec.output_width = 0;
+        spec.output_height = 0;
+        spec.rate_control = RateControl::Cqp;
+        spec.cqp_qp = 16;
+        let args = build_ffmpeg_args(&spec);
+        let qp_idx = args.iter().position(|a| a == "-qp").unwrap();
+        assert_eq!(args[qp_idx + 1], "32");
+        assert!(args.iter().any(|a| a.contains("trunc(iw/2)*2")));
+    }
+
+    #[test]
     fn dpapi_round_trip_protects_stream_key() {
         let mut dest = SavedDestination::empty(PlatformId::YouTube);
         dest.set_stream_key("abcd-1234-efgh-5678");

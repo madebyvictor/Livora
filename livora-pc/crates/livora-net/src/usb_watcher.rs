@@ -177,11 +177,13 @@ async fn run_adb(adb: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new(adb);
     cmd.args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+    let timeout_secs = if args.contains(&"install") { 60 } else { 20 };
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
         .map_err(|_| "adb command timed out".to_string())?
         .map_err(|e| format!("failed to execute adb: {e}"))?;

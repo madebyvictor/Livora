@@ -11,8 +11,15 @@ use ringbuf::HeapRb;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
 
 const MIX_SR: u32 = 48_000;
 const MIX_CH: usize = 2;
@@ -218,12 +225,30 @@ impl PcAudioCapture {
         let mixer_thread = std::thread::Builder::new()
             .name("livora-pc-audio-mix".to_string())
             .spawn(move || {
+                #[cfg(windows)]
+                unsafe {
+                    timeBeginPeriod(1);
+                }
                 let mut pcm_bytes = vec![0u8; CHUNK_FRAMES * MIX_CH * 2];
                 let mut gate_gain = 1.0f32;
-                let mut gate_hold_chunks: u32 = 0;
+                let mut gate_hold_secs = 0.0f32;
+                let interval = Duration::from_millis(20);
+                let mut next_tick = Instant::now() + interval;
+                let mut last_iter = Instant::now();
 
                 while !stop_thread.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(20));
+                    let now = Instant::now();
+                    if next_tick > now {
+                        std::thread::sleep(next_tick - now);
+                    }
+                    let tick_now = Instant::now();
+                    let dt_secs = tick_now.duration_since(last_iter).as_secs_f32().clamp(0.005, 0.25);
+                    last_iter = tick_now;
+                    next_tick += interval;
+                    // Resync cleanly if OS stalled far behind (>100ms) instead of bursting
+                    if tick_now > next_tick + Duration::from_millis(100) {
+                        next_tick = tick_now + interval;
+                    }
 
                     // Keep latency tight by discarding excess backlog beyond ~120 ms
                     let max_occ = (MIX_SR as usize * MIX_CH * 120) / 1000;
@@ -270,42 +295,53 @@ impl PcAudioCapture {
                         }
                     }
 
-                    // Simple hold-smoothed noise gate (prevents choppy word tails)
+                    // Time-based stereo-symmetric noise gate (zero L/R asymmetry or clicks)
                     if m_raw_peak >= gate_thresh {
-                        gate_hold_chunks = 8; // ~160 ms hold
-                    } else if gate_hold_chunks > 0 {
-                        gate_hold_chunks -= 1;
+                        gate_hold_secs = 0.16;
+                    } else {
+                        gate_hold_secs = (gate_hold_secs - dt_secs).max(0.0);
                     }
-                    let gate_is_open = gate_hold_chunks > 0 || ctrl_thread.noise_gate_db() <= -79.0;
+                    let gate_is_open = gate_hold_secs > 0.0 || ctrl_thread.noise_gate_db() <= -79.0;
                     ctrl_thread.gate_open.store(gate_is_open, Ordering::Relaxed);
                     let target_gate = if gate_is_open { 1.0 } else { 0.0 };
+                    let coeff = if gate_is_open { 0.012 } else { 0.0012 };
 
-                    for i in 0..(CHUNK_FRAMES * MIX_CH) {
-                        gate_gain += (target_gate - gate_gain) * 0.08;
-                        let ms = mic_chunk[i] * m_gain * gate_gain;
-                        let mp = ms.abs();
+                    for f in 0..CHUNK_FRAMES {
+                        gate_gain += (target_gate - gate_gain) * coeff;
+                        let l_idx = f * 2;
+                        let r_idx = l_idx + 1;
+                        let ml = mic_chunk[l_idx] * m_gain * gate_gain;
+                        let mr = mic_chunk[r_idx] * m_gain * gate_gain;
+                        let mp = ml.abs().max(mr.abs());
                         if mp > m_out_peak {
                             m_out_peak = mp;
                         }
-                        let mixed = soft_limit(desk_chunk[i] * d_gain + ms);
-                        let s16 = (mixed * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                        let bytes = s16.to_le_bytes();
-                        pcm_bytes[i * 2] = bytes[0];
-                        pcm_bytes[i * 2 + 1] = bytes[1];
+                        for (idx, ms) in [(l_idx, ml), (r_idx, mr)] {
+                            let mixed = soft_limit(desk_chunk[idx] * d_gain + ms);
+                            let s16 = (mixed * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                            let bytes = s16.to_le_bytes();
+                            pcm_bytes[idx * 2] = bytes[0];
+                            pcm_bytes[idx * 2 + 1] = bytes[1];
+                        }
                     }
 
-                    // Smooth meter decay
+                    // Time-based smooth meter decay
+                    let decay = (-9.0 * dt_secs).exp();
                     let prev_d = ctrl_thread.desktop_peak();
-                    let next_d = if d_peak >= prev_d { d_peak } else { prev_d * 0.85 };
+                    let next_d = if d_peak >= prev_d { d_peak } else { prev_d * decay };
                     ctrl_thread.desktop_peak_bits.store(next_d.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
 
                     let prev_m = ctrl_thread.mic_peak();
-                    let next_m = if m_out_peak >= prev_m { m_out_peak } else { prev_m * 0.85 };
+                    let next_m = if m_out_peak >= prev_m { m_out_peak } else { prev_m * decay };
                     ctrl_thread.mic_peak_bits.store(next_m.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
 
                     if let Some(ref cb) = *sink_thread.lock() {
                         cb(&pcm_bytes);
                     }
+                }
+                #[cfg(windows)]
+                unsafe {
+                    timeEndPeriod(1);
                 }
             })
             .ok();
@@ -353,8 +389,12 @@ fn build_capture_stream(
     match fmt {
         SampleFormat::F32 => build_typed_input::<f32>(dev, cfg, src_sr, src_ch, prod, label),
         SampleFormat::I16 => build_typed_input::<i16>(dev, cfg, src_sr, src_ch, prod, label),
+        SampleFormat::I32 => build_typed_input::<i32>(dev, cfg, src_sr, src_ch, prod, label),
         SampleFormat::U16 => build_typed_input::<u16>(dev, cfg, src_sr, src_ch, prod, label),
-        _ => build_typed_input::<f32>(dev, cfg, src_sr, src_ch, prod, label),
+        other => {
+            warn!("[WARN] Unsupported PC audio ({label}) sample format: {other:?}");
+            Err(cpal::BuildStreamError::StreamConfigNotSupported)
+        }
     }
 }
 

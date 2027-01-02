@@ -604,12 +604,12 @@ impl PcStudioState {
         }
 
         let record_path = if force_record_only || self.config.record_mp4 {
-            let secs = SystemTime::now()
+            let millis = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
+                .map(|d| d.as_millis())
                 .unwrap_or(0);
             Some(self.active_recordings_dir().join(format!(
-                "livora_pc_{secs}.{}",
+                "livora_pc_{millis}.{}",
                 self.config.record_format.ext()
             )))
         } else {
@@ -663,7 +663,10 @@ impl PcStudioState {
 
         let has_audio = self.config.desktop_audio_enabled || self.config.mic_audio_enabled;
         match self.engine.start(spec, has_audio) {
-            Ok(()) => self.status_message = format!("Live · {}", self.effective_encoder_id()),
+            Ok(()) => {
+                let kind = if force_record_only { "Recording" } else { "Live" };
+                self.status_message = format!("{kind} · {}", self.effective_encoder_id());
+            }
             Err(e) => self.status_message = format!("Error: {e}"),
         }
     }
@@ -671,7 +674,7 @@ impl PcStudioState {
     pub fn start_test_recording_3s(&mut self) {
         self.start_stream_or_record(true);
         if self.engine.is_running() {
-            self.auto_stop_record_at = Some(Instant::now() + Duration::from_secs(4));
+            self.auto_stop_record_at = Some(Instant::now() + Duration::from_secs(3));
             self.status_message = "Recording 3s quality test clip...".to_string();
         }
     }
@@ -744,19 +747,28 @@ impl PcStudioState {
             needs_anim_repaint = true;
         }
 
-        // Auto-stop 3s quality test clip cleanly and open folder
+        // Auto-stop 3s quality test clip cleanly and open folder only if recording survived
+        let stats = self.engine.stats();
         if let Some(deadline) = self.auto_stop_record_at {
-            if Instant::now() >= deadline {
+            if !stats.is_running {
                 self.auto_stop_record_at = None;
+                self.status_message = format!("Test clip failed: {}", stats.last_status);
+            } else if Instant::now() >= deadline {
+                self.auto_stop_record_at = None;
+                let saved_path = stats.record_path.clone();
                 self.engine.stop();
-                let dir = self.active_recordings_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                #[cfg(windows)]
-                let _ = std::process::Command::new("explorer").arg(dir).spawn();
-                self.status_message = "Test clip saved -- opened recordings folder".to_string();
+                let exists = saved_path.as_ref().is_some_and(|p| p.metadata().is_ok_and(|m| m.len() > 0));
+                if exists {
+                    let dir = self.active_recordings_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    #[cfg(windows)]
+                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    self.status_message = "Test clip saved -- opened recordings folder".to_string();
+                } else {
+                    self.status_message = "Test clip empty -- check Console Log".to_string();
+                }
             }
         }
-
         let stats = self.engine.stats();
 
         if self.config.is_panel_visible(PanelId::Preview) && !self.game_mode {
@@ -1902,7 +1914,7 @@ impl PcStudioState {
             active_names.join(" + ")
         };
         ui.label(egui::RichText::new(dest_text).color(MARBLE).size(12.5).strong());
-        let res_str = if self.config.output_width == 0 {
+        let res_str = if self.config.output_width == 0 || self.config.output_height == 0 {
             "Native".to_string()
         } else {
             format!("{}x{}", self.config.output_width, self.config.output_height)
@@ -2030,12 +2042,19 @@ impl PcStudioState {
                 if pill_button(ui, "Save Key", true).clicked() {
                     dest.url = self.draft_url.trim().to_string();
                     if !self.draft_key.trim().is_empty() {
-                        dest.set_stream_key(&self.draft_key);
+                        if dest.set_stream_key(&self.draft_key) {
+                            dest.enabled = true;
+                            self.status_message = format!("Saved {} key (DPAPI)", self.selected_platform.label());
+                        } else {
+                            self.status_message = "DPAPI encryption failed -- key not saved".to_string();
+                        }
+                    } else if dest.url.starts_with("srt://") {
                         dest.enabled = true;
+                        self.status_message = format!("Saved {} URL", self.selected_platform.label());
                     }
                     self.draft_key.clear();
+                    self.show_key_text = false;
                     need_save = true;
-                    self.status_message = format!("Saved {} key (DPAPI)", self.selected_platform.label());
                 }
             });
             if dest.has_key() && subtle_btn(ui, "Clear saved key").clicked() {
@@ -2289,10 +2308,14 @@ impl PcStudioState {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("B-Frames:");
-                    for bf in [0u32, 2, 4] {
-                        if pill_button(ui, &format!("{bf}"), self.config.b_frames == bf).clicked() {
-                            self.config.b_frames = bf;
-                            self.config.save();
+                    if self.config.latency_tune == LatencyTune::UltraLow {
+                        ui.label(egui::RichText::new("0 (forced by Ultra-Low)").small().color(STONE));
+                    } else {
+                        for bf in [0u32, 2, 4] {
+                            if pill_button(ui, &format!("{bf}"), self.config.b_frames == bf).clicked() {
+                                self.config.b_frames = bf;
+                                self.config.save();
+                            }
                         }
                     }
                     ui.add_space(10.0);

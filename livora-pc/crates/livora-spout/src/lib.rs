@@ -468,13 +468,18 @@ impl Drop for SpoutSender {
 pub fn nv12_to_bgra_bt709(width: u32, height: u32, y_plane: &[u8], uv_plane: &[u8], out: &mut [u8]) {
     let w = width as usize;
     let h = height as usize;
+    let uv_stride = w & !1;
     for row in 0..h {
         let y_row = row * w;
-        let uv_row = (row / 2) * w;
+        let uv_row = (row / 2) * uv_stride;
         let out_row = row * w * 4;
         for col in 0..w {
-            let y_val = y_plane[y_row + col] as i32 - 16;
+            let y_idx = y_row + col;
             let uv_idx = uv_row + (col & !1);
+            if y_idx >= y_plane.len() || uv_idx + 1 >= uv_plane.len() || out_row + col * 4 + 3 >= out.len() {
+                continue;
+            }
+            let y_val = y_plane[y_idx] as i32 - 16;
             let u_val = uv_plane[uv_idx] as i32 - 128;
             let v_val = uv_plane[uv_idx + 1] as i32 - 128;
 

@@ -184,7 +184,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
                 "scale={w}:{h}:force_original_aspect_ratio=decrease:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
             )
         } else {
-            format!("scale=iw:ih:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr}")
+            format!("scale=trunc(iw/2)*2:trunc(ih/2)*2:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr}")
         };
         args.extend([
             "-filter_complex".into(),
@@ -258,7 +258,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         } else {
             args.extend([
                 "-vf".into(),
-                format!("scale=iw:ih:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},format=yuv420p"),
+                format!("scale=trunc(iw/2)*2:trunc(ih/2)*2:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},format=yuv420p"),
             ]);
         }
     }
@@ -282,6 +282,8 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         spec.b_frames.min(4)
     };
     let qp = spec.cqp_qp.clamp(12, 36);
+    let is_av1 = enc.contains("av1");
+    let effective_qp = if is_av1 { (qp * 2).clamp(16, 120) } else { qp };
 
     args.extend(["-c:v".into(), enc.to_string()]);
     if is_nvenc {
@@ -318,7 +320,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
                 args.extend(["-rc".into(), "vbr".into(), "-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{}k", (bitrate_k * 3) / 2), "-bufsize".into(), format!("{bufsize_k}k")]);
             }
             RateControl::Cqp => {
-                args.extend(["-rc".into(), "constqp".into(), "-b:v".into(), "0".into(), "-qp".into(), qp.to_string()]);
+                args.extend(["-rc".into(), "constqp".into(), "-b:v".into(), "0".into(), "-qp".into(), effective_qp.to_string()]);
             }
         }
         args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), enc_pix_fmt.into()]);
@@ -338,7 +340,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
                 args.extend(["-rc".into(), "vbr_latency".into(), "-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{}k", (bitrate_k * 3) / 2), "-bufsize".into(), format!("{bufsize_k}k")]);
             }
             RateControl::Cqp => {
-                args.extend(["-rc".into(), "cqp".into(), "-qp_i".into(), qp.to_string(), "-qp_p".into(), qp.to_string()]);
+                args.extend(["-rc".into(), "cqp".into(), "-qp_i".into(), effective_qp.to_string(), "-qp_p".into(), effective_qp.to_string()]);
             }
         }
         args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), enc_pix_fmt.into()]);
@@ -356,9 +358,12 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         }
         match spec.rate_control {
             RateControl::Cqp => {
-                args.extend(["-global_quality".into(), qp.to_string()]);
+                args.extend(["-global_quality".into(), effective_qp.to_string()]);
             }
-            _ => {
+            RateControl::Vbr => {
+                args.extend(["-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{}k", (bitrate_k * 3) / 2), "-bufsize".into(), format!("{bufsize_k}k")]);
+            }
+            RateControl::Cbr => {
                 args.extend(["-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{bitrate_k}k"), "-bufsize".into(), format!("{bufsize_k}k")]);
             }
         }
@@ -377,7 +382,8 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         }
         match spec.rate_control {
             RateControl::Cqp => args.extend(["-crf".into(), qp.to_string()]),
-            _ => args.extend(["-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{bitrate_k}k"), "-bufsize".into(), format!("{bufsize_k}k")]),
+            RateControl::Vbr => args.extend(["-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{}k", (bitrate_k * 3) / 2), "-bufsize".into(), format!("{bufsize_k}k")]),
+            RateControl::Cbr => args.extend(["-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{bitrate_k}k"), "-bufsize".into(), format!("{bufsize_k}k")]),
         }
         args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), "yuv420p".into()]);
     }
@@ -405,16 +411,18 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
 
     // Outputs
     let mut tee_parts: Vec<String> = Vec::new();
+    let has_srt = spec.stream_endpoints.iter().any(|u| u.starts_with("srt://"));
     for url in &spec.stream_endpoints {
         let fmt = if url.starts_with("srt://") { "mpegts" } else { "flv" };
-        tee_parts.push(format!("[f={fmt}:onfail=ignore]{}", escape_tee_path(url)));
+        // Use onfail=abort so dead streams/keys surface as real errors instead of silently faking Live.
+        tee_parts.push(format!("[f={fmt}:onfail=abort]{}", escape_tee_path(url)));
     }
     if let Some(ref rec) = spec.record_path {
         let rec_str = rec.to_string_lossy().replace('\\', "/");
         match spec.record_format {
-            RecordFormat::Mkv => tee_parts.push(format!("[f=matroska:onfail=ignore]{}", escape_tee_path(&rec_str))),
-            RecordFormat::Mov => tee_parts.push(format!("[f=mov:onfail=ignore]{}", escape_tee_path(&rec_str))),
-            RecordFormat::Mp4 => tee_parts.push(format!("[f=mp4:movflags=+faststart:onfail=ignore]{}", escape_tee_path(&rec_str))),
+            RecordFormat::Mkv => tee_parts.push(format!("[f=matroska:onfail=abort]{}", escape_tee_path(&rec_str))),
+            RecordFormat::Mov => tee_parts.push(format!("[f=mov:onfail=abort]{}", escape_tee_path(&rec_str))),
+            RecordFormat::Mp4 => tee_parts.push(format!("[f=mp4:movflags=+faststart:onfail=abort]{}", escape_tee_path(&rec_str))),
         }
     }
 
@@ -429,28 +437,69 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             args.push(rec.to_string_lossy().into_owned());
         }
     } else if tee_parts.len() > 1 {
-        args.extend(["-flags".into(), "+global_header".into(), "-f".into(), "tee".into(), tee_parts.join("|")]);
+        if !has_srt {
+            args.extend(["-flags".into(), "+global_header".into()]);
+        }
+        args.extend(["-f".into(), "tee".into(), tee_parts.join("|")]);
     }
 
     args
 }
 
 pub fn escape_tee_path(s: &str) -> String {
-    s.replace(':', "\\:")
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\\' | ':' | '[' | ']' | '|' | '\'' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn redact_single_endpoint(part: &str) -> String {
+    // Handle optional tee prefix `[f=...]`
+    let (prefix, rest) = if let Some(end_bracket) = part.find(']') {
+        (&part[..=end_bracket], &part[end_bracket + 1..])
+    } else {
+        ("", part)
+    };
+    if rest.contains("rtmp://") || rest.contains("rtmps://") {
+        if let Some(idx) = rest.rfind('/') {
+            if idx > 10 {
+                return format!("{prefix}{}/[REDACTED]", &rest[..idx]);
+            }
+        }
+    }
+    if rest.contains("srt://") {
+        let mut sanitized = rest.to_string();
+        for key in ["passphrase=", "streamid="] {
+            if let Some(pos) = sanitized.find(key) {
+                let val_start = pos + key.len();
+                let val_end = sanitized[val_start..]
+                    .find('&')
+                    .map(|off| val_start + off)
+                    .unwrap_or(sanitized.len());
+                sanitized.replace_range(val_start..val_end, "[REDACTED]");
+            }
+        }
+        return format!("{prefix}{sanitized}");
+    }
+    part.to_string()
 }
 
 pub fn redact_stream_secrets(args: &[String]) -> String {
     let mut out = Vec::with_capacity(args.len());
     for a in args {
-        if a.contains("rtmp://") || a.contains("rtmps://") {
-            if let Some(idx) = a.rfind('/') {
-                if idx > 10 {
-                    out.push(format!("{}/[REDACTED]", &a[..idx]));
-                    continue;
-                }
-            }
+        if a.contains("rtmp://") || a.contains("rtmps://") || a.contains("srt://") {
+            let parts: Vec<String> = a.split('|').map(redact_single_endpoint).collect();
+            out.push(parts.join("|"));
+        } else {
+            out.push(a.clone());
         }
-        out.push(a.clone());
     }
     out.join(" ")
 }

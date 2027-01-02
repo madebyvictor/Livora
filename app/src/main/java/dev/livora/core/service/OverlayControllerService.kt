@@ -261,6 +261,8 @@ class OverlayControllerService : Service() {
         outsideScrimView = null
         bubbleView = null
         statsView = null
+        // Reset live telemetry so Quick Settings tile never stays stuck on "Live".
+        _telemetry.value = _telemetry.value.copy(isLive = false)
         Log.i(TAG, "[INFO] Overlay controller service destroyed")
         super.onDestroy()
     }

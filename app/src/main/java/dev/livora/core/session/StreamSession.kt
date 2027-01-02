@@ -96,6 +96,7 @@ class StreamSession(
     @Volatile private var micGainPercent: Int = 100
     @Volatile private var gameGainPercent: Int = 100
     @Volatile private var micCaptureActive: Boolean = false
+    @Volatile private var lastMicPacketMs: Long = 0L
     @Volatile private var tornDown: Boolean = false
     @Volatile private var resizing: Boolean = false
     @Volatile private var hasExplicitContentSize: Boolean = false
@@ -165,15 +166,19 @@ class StreamSession(
             if (!isLanMode || mp4Muxer != null) {
                 when (trackId) {
                     AudioTrackId.GAME -> {
-                        // Only route Game through AudioMixer when Mic capture is ACTUALLY active;
-                        // otherwise forward Game straight to AAC encoder so it never goes silent.
-                        if (micCaptureActive) {
+                        // Only route Game through AudioMixer when Mic is actively delivering chunks;
+                        // if Discord/VoIP/BT stalls MicAudioCapture (>150 ms gap), encode Game directly
+                        // so stream/recording audio never freezes silent!
+                        val micFresh = micCaptureActive &&
+                            (android.os.SystemClock.elapsedRealtime() - lastMicPacketMs <= 150L)
+                        if (micFresh) {
                             audioMixer.submitGameStereoPcm(payload)
                         } else {
                             audioEncoder.encodePcm(payload)
                         }
                     }
                     AudioTrackId.MIC -> {
+                        lastMicPacketMs = android.os.SystemClock.elapsedRealtime()
                         val mixed = audioMixer.mixWithMic(payload, channels)
                         if (mixed.isNotEmpty()) {
                             audioEncoder.encodePcm(mixed)
@@ -203,6 +208,7 @@ class StreamSession(
         },
         onCaptureStopped = {
             micCaptureActive = false
+        lastMicPacketMs = 0L
             audioMixer.clear()
         }
     )
@@ -265,7 +271,7 @@ class StreamSession(
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
-    private var currentBitrateBps = config.bitrateBps
+    @Volatile private var currentBitrateBps = config.bitrateBps
 
     fun start(projection: MediaProjection? = null) {
         activeProjection = projection
@@ -553,9 +559,12 @@ class StreamSession(
         stateMachine.startConnecting()
         connectTransport()
 
-        // 10. Start thermal governance & connectivity monitor
+        // 10. Start thermal governance & connectivity monitor (skip internet check in USB/LAN mode
+        // so offline Wi-Fi LAN hotspots and adb reverse tunnels are never falsely torn down!)
         thermalGovernor.start()
-        connectivityMonitor.start(this)
+        if (!isLanMode) {
+            connectivityMonitor.start(this)
+        }
     }
 
     private fun connectTransport() {
@@ -746,7 +755,12 @@ class StreamSession(
     fun gameAudioEnabled(): Boolean = !isGameMuted()
 
     fun stop() {
-        stateMachine.stopByUser()
+        if (stateMachine.state.value is StreamState.Idle) {
+            // Startup failed before startConnecting() -- tear down any allocated resources directly.
+            teardown()
+        } else {
+            stateMachine.stopByUser()
+        }
     }
 
     override fun onDegradationStepChanged(step: DegradationStep, headroom: Float) {
@@ -1043,6 +1057,7 @@ class StreamSession(
         gameAudioCapture.stop()
         micAudioCapture.stop()
         micCaptureActive = false
+        lastMicPacketMs = 0L
         _micSilenced.value = false
         audioMixer.clear()
         audioEncoder.release()

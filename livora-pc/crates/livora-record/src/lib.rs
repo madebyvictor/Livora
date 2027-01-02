@@ -126,7 +126,12 @@ impl RecordingAudioMixer {
     /// Aligns Game + Mic when both are active, or drains whichever track is arriving solo.
     pub fn drain_mixed_s16le(&mut self) -> Option<Vec<u8>> {
         let mut count = if !self.pending_game.is_empty() && !self.pending_mic.is_empty() {
-            let n = self.pending_game.len().min(self.pending_mic.len());
+            // Avoid letting a sparse/stalled mic trap Game audio beyond ~200 ms (19_200 samples @ 48k stereo).
+            let n = if self.pending_game.len() >= 19_200 && self.pending_mic.len() < 1920 {
+                self.pending_game.len()
+            } else {
+                self.pending_game.len().min(self.pending_mic.len())
+            };
             n & !1 // keep L/R frame aligned
         } else if self.pending_game.len() >= 3840 && self.pending_mic.is_empty() {
             // Game-only fallback (~40ms)
@@ -551,14 +556,15 @@ impl Mp4Recorder {
     }
 
     pub fn stop(&mut self) -> Option<PathBuf> {
-        // Close video stdin first so ffmpeg receives EOF and begins finalizing the moov atom.
+        // Signal audio stop flag FIRST (non-blocking), drop video stdin so ffmpeg gets EOF,
+        // wait/kill ffmpeg so its TCP socket closes cleanly, and ONLY THEN join LivePcmSink
+        // (joining before killing can deadlock if ffmpeg stalled with a full TCP receive buffer!).
         drop(self.stdin.take());
-        // Stop audio sender before waiting so ffmpeg also sees EOF on the loopback TCP audio input.
-        if let Some(mut sink) = self.audio_sink.take() {
-            sink.stop();
+        if let Some(sink) = &self.audio_sink {
+            sink.stop_flag.store(true, Ordering::Relaxed);
         }
         if let Some(mut child) = self.child.take() {
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
@@ -573,6 +579,10 @@ impl Mp4Recorder {
                     }
                 }
             }
+        }
+        if let Some(mut sink) = self.audio_sink.take() {
+            sink.stop();
+        }
         }
         let path = self.output_path.take();
         if let Some(ref p) = path {
@@ -824,15 +834,18 @@ impl MultistreamEngine {
                 }
             }
         }
-        // Reap dead targets immediately so no orphaned ffmpeg/sink threads linger.
+        // Reap dead targets immediately: kill ffmpeg FIRST so LivePcmSink::stop() cannot deadlock.
         for idx in dead_indices.into_iter().rev() {
             let mut dead = self.targets.remove(idx);
             drop(dead.stdin);
-            if let Some(mut sink) = dead.audio_sink.take() {
-                sink.stop();
+            if let Some(sink) = &dead.audio_sink {
+                sink.stop_flag.store(true, Ordering::Relaxed);
             }
             let _ = dead.child.kill();
             let _ = dead.child.wait();
+            if let Some(mut sink) = dead.audio_sink.take() {
+                sink.stop();
+            }
         }
     }
 
@@ -855,11 +868,14 @@ impl MultistreamEngine {
     pub fn stop_all(&mut self) {
         for mut t in self.targets.drain(..) {
             drop(t.stdin);
-            if let Some(mut sink) = t.audio_sink.take() {
-                sink.stop();
+            if let Some(sink) = &t.audio_sink {
+                sink.stop_flag.store(true, Ordering::Relaxed);
             }
             let _ = t.child.kill();
             let _ = t.child.wait();
+            if let Some(mut sink) = t.audio_sink.take() {
+                sink.stop();
+            }
             info!("[INFO] Multistream target stopped: {}", t.name);
         }
         self.statuses.lock().clear();

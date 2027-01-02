@@ -86,17 +86,21 @@ impl SavedDestination {
     }
 
     pub fn has_key(&self) -> bool {
-        !self.encrypted_key_hex.is_empty() && !self.url.trim().is_empty()
+        let u = self.url.trim();
+        !u.is_empty() && (u.starts_with("srt://") || !self.encrypted_key_hex.is_empty())
     }
 
-    pub fn set_stream_key(&mut self, plaintext: &str) {
+    pub fn set_stream_key(&mut self, plaintext: &str) -> bool {
         let trimmed = plaintext.trim();
         if trimmed.is_empty() {
             self.encrypted_key_hex.clear();
-            return;
+            return true;
         }
         if let Some(enc) = dpapi_protect(trimmed.as_bytes()) {
             self.encrypted_key_hex = bytes_to_hex(&enc);
+            true
+        } else {
+            false
         }
     }
 
@@ -691,10 +695,18 @@ impl StudioConfig {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        let Ok(raw) = std::fs::read_to_string(path) else {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut cfg: Self = match serde_json::from_str(&raw) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("[WARN] Corrupt studio_config.json ({e}); backing up before reset");
+                let bak = path.with_extension("json.bak");
+                let _ = std::fs::copy(&path, bak);
+                Self::default()
+            }
+        };
         for p in PlatformId::ALL {
             cfg.destinations
                 .entry(p)
@@ -876,7 +888,13 @@ impl StudioConfig {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::write(&path, &json);
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
         }
     }
 }
