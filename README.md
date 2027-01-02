@@ -1,4 +1,4 @@
-# Livora (`v0.2.5`)
+# Livora (`v0.2.6`)
 
 Free, ad-free, watermark-free **Windows + Android** screen/game streaming and facecam platform with zero capture card required.
 
@@ -35,7 +35,8 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **`v0.2.2` Zero-Copy AMD `vsrc_amf` & Live CPU Fix** | Done (Released) | Native zero-copy `vsrc_amf` -> `h264_amf` (`7.8%` CPU / `88.6 MB` RAM vs `250%` CPU / `685 MB` on hybrid laptops), `-filler_data 1` true CBR, removed `-max_interleave_delta 0` muxer stalling, skipped redundant `ddagrab` scale/pad, throttled live dashboard preview to `5 fps / 640px`, clean shutdown pipe flags, and 5s `[HB]` audio/video telemetry heartbeat |
 | **`v0.2.3` Studio Audio DSP & RDNA3 Zero-Copy AV1** | Done (Released) | 40 ms WASAPI jitter pre-buffer + smooth underrun decay, 180 ms BT ceiling, 4-point Catmull-Rom cubic Hermite resampler, live WASAPI error forwarding + auto-recovery on default output switch, `-aac_coder twoloop` (256–320k), and zero-copy `AV1` / `HEVC` / `H.264 120 fps` AMD presets |
 | **`v0.2.4` Android Happy-Eyeballs RTMP & Windows Icon** | Done (Released) | Loopback Happy-Eyeballs TCP/TLS relay (`RtmpTlsRelay`) with proper SNI, HTTPS cert verification, `tcUrl` rewrite, and instant cancel on broken-IPv6 Wi-Fi; real failure reasons on `Session Ended`; embedded 7-frame "The Bridge" `livora.ico` in `livora-desktop.exe` |
-| **`v0.2.5` IPv4 Loopback Bind Hotfix** | Done (CI Pending) | Fixed Android `InetAddress.getLoopbackAddress()` returning `::1` vs `127.0.0.1` (`ECONNREFUSED`) by binding the local relay explicitly to IPv4 `127.0.0.1` (backlog `4`) |
+| **`v0.2.5` IPv4 Loopback Bind Hotfix** | Done (Released) | Fixed Android `InetAddress.getLoopbackAddress()` returning `::1` vs `127.0.0.1` (`ECONNREFUSED`) by binding the local relay explicitly to IPv4 `127.0.0.1` (backlog `4`); verified live 1080p60 YouTube streaming (`463 ms` connect) |
+| **`v0.2.6` Android `CLOCK_MONOTONIC` Audio Sync** | Done (CI Pending) | Anchored `MediaCodecAudioEncoder` and muxers (`RtmpStreamMuxer`, `LocalMp4Muxer`) to video's `CLOCK_MONOTONIC` clock with `80 ms` deadband snap, drop compensation, sync diagnostics, `RtmpSender.setLogs(false)`, and tighter `100 ms` `AudioMixer` cap |
 
 ## Project Structure
 
@@ -134,6 +135,7 @@ Requires JDK 17 + Android SDK 35.
 - [Chapter 28 — `v0.2.2`: Zero-Copy AMD `vsrc_amf` Capture, Removing Muxer Stalls & Preview CPU Fix](docs/chapter-28-zero-copy-amf-and-live-cpu-fix.md)
 - [Chapter 29 — `v0.2.3`: Studio Desktop Audio DSP, Auto-Recovery & Zero-Copy RDNA3 AV1](docs/chapter-29-studio-audio-dsp-and-rdna3-av1.md)
 - [Chapter 30 — `v0.2.4`: Android Happy-Eyeballs RTMP/RTMPS Relay & Embedded Windows Icon](docs/chapter-30-android-happy-eyeballs-rtmp-fix.md)
+- [Chapter 31 — `v0.2.6`: Android `CLOCK_MONOTONIC` Audio Sync Lock](docs/chapter-31-android-audio-clock-sync.md)
 - [Chapter 18 — PC Studio Phase 3: No-Limit Quality, Ultra-Low Latency & Dialog Suite](docs/chapter-18-pc-studio-no-limit-engine.md)
 - [Chapter 19 — PC Studio Phase 4: Unified Modular Dock, Multi-Monitor OS Windows & Real Quality Fix](docs/chapter-19-pc-studio-modular-dock-and-quality.md)
 - [Chapter 20 — PC Studio Phase 5: Isolated Single-Window Capture & Fluid Drag-to-Dock Animations](docs/chapter-20-isolated-window-capture-and-fluid-dock.md)

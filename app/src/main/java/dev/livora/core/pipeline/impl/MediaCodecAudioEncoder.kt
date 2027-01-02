@@ -20,8 +20,9 @@ interface AudioEncoderOutputListener {
  * Async MediaCodec implementation for AAC-LC audio encoding.
  *
  * Uses a lock-free input index queue fed by [MediaCodec.Callback.onInputBufferAvailable]
- * (fixing the illegal dequeueInputBuffer() call in callback mode) and monotonic
- * sample-counted presentation timestamps.
+ * (fixing the illegal dequeueInputBuffer() call in callback mode) and sample-accurate
+ * timestamps locked to CLOCK_MONOTONIC (System.nanoTime() / 1000L) so audio stays in
+ * sync with MediaProjection/EGL video even across CPU, GC, or AudioRecord stalls.
  */
 class MediaCodecAudioEncoder {
 
@@ -33,7 +34,13 @@ class MediaCodecAudioEncoder {
 
     private var configuredSampleRate = 48_000
     private var configuredChannelCount = 2
-    private var totalInputFrames = 0L
+    private var anchorUs = -1L
+    private var framesSinceAnchor = 0L
+    private var lastQueuedPtsUs = -1L
+    private var droppedChunks = 0L
+    private var gapSnaps = 0L
+    private var maxGapUs = 0L
+    private var lastDiagLogMs = 0L
 
     var outputFormat: MediaFormat? = null
         private set
@@ -47,7 +54,7 @@ class MediaCodecAudioEncoder {
         this.listener = listener
         this.configuredSampleRate = sampleRate
         this.configuredChannelCount = channelCount
-        this.totalInputFrames = 0L
+        resetClockState()
         freeInputBuffers.clear()
 
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channelCount).apply {
@@ -111,9 +118,31 @@ class MediaCodecAudioEncoder {
         }
     }
 
+    private fun resetClockState() {
+        anchorUs = -1L
+        framesSinceAnchor = 0L
+        lastQueuedPtsUs = -1L
+        droppedChunks = 0L
+        gapSnaps = 0L
+        maxGapUs = 0L
+        lastDiagLogMs = 0L
+    }
+
+    private fun currentCursorUs(): Long =
+        anchorUs + (framesSinceAnchor * 1_000_000L) / configuredSampleRate
+
+    private fun maybeLogDiagnostics(nowMs: Long) {
+        if ((droppedChunks == 0L && gapSnaps == 0L) || nowMs - lastDiagLogMs < 5_000L) return
+        Log.w(TAG, "[WARN] Audio sync stats: droppedChunks=$droppedChunks gapSnaps=$gapSnaps maxGapMs=${maxGapUs / 1000L}")
+        droppedChunks = 0L
+        gapSnaps = 0L
+        maxGapUs = 0L
+        lastDiagLogMs = nowMs
+    }
+
     fun start() {
         freeInputBuffers.clear()
-        totalInputFrames = 0L
+        resetClockState()
         started = true
         codec?.start()
         Log.i(TAG, "[INFO] Audio encoder started")
@@ -121,7 +150,10 @@ class MediaCodecAudioEncoder {
 
     /**
      * Push raw 16-bit PCM audio frame into the next callback-provided input buffer.
-     * Drops silently if the encoder temporarily falls behind rather than blocking capture.
+     *
+     * Preserves exact sample-accurate AAC spacing in steady state (zero jitter), while
+     * advancing past dropped buffers and snapping forward when CLOCK_MONOTONIC moves ahead
+     * by more than 80 ms (e.g. AudioRecord stall or GC pause) to prevent cumulative drift.
      */
     fun encodePcm(pcmData: ByteArray) {
         synchronized(codecLock) {
@@ -129,14 +161,49 @@ class MediaCodecAudioEncoder {
             if (!started || pcmData.isEmpty()) return
 
             val bytesPerFrame = configuredChannelCount * 2
-            var offset = 0
+            val totalCallFrames = pcmData.size / bytesPerFrame
+            if (totalCallFrames <= 0) return
 
+            val nowUs = System.nanoTime() / 1000L
+            val callDurationUs = (totalCallFrames * 1_000_000L) / configuredSampleRate
+            val chunkStartUs = nowUs - callDurationUs
+
+            if (anchorUs < 0L) {
+                anchorUs = chunkStartUs
+                framesSinceAnchor = 0L
+            } else {
+                val driftUs = chunkStartUs - currentCursorUs()
+                if (driftUs > SYNC_SNAP_THRESHOLD_US) {
+                    // Wall clock moved ahead (AudioRecord overrun, GC pause, or dropped encoder input).
+                    anchorUs = chunkStartUs
+                    framesSinceAnchor = 0L
+                    gapSnaps++
+                    if (driftUs > maxGapUs) maxGapUs = driftUs
+                } else if (driftUs < -SYNC_SNAP_THRESHOLD_US && lastQueuedPtsUs >= 0L && chunkStartUs > lastQueuedPtsUs + 1_000L) {
+                    anchorUs = chunkStartUs
+                    framesSinceAnchor = 0L
+                }
+            }
+
+            var offset = 0
             while (offset < pcmData.size) {
-                val inputIndex = freeInputBuffers.poll() ?: return
+                val inputIndex = freeInputBuffers.poll()
+                if (inputIndex == null) {
+                    // Account for dropped frames immediately so single drops never accumulate drift.
+                    val droppedFrames = (pcmData.size - offset) / bytesPerFrame
+                    framesSinceAnchor += droppedFrames
+                    droppedChunks++
+                    maybeLogDiagnostics(nowUs / 1000L)
+                    return
+                }
                 var queued = false
                 try {
                     val inputBuffer = c.getInputBuffer(inputIndex) ?: run {
                         freeInputBuffers.offer(inputIndex)
+                        val droppedFrames = (pcmData.size - offset) / bytesPerFrame
+                        framesSinceAnchor += droppedFrames
+                        droppedChunks++
+                        maybeLogDiagnostics(nowUs / 1000L)
                         return
                     }
                     inputBuffer.clear()
@@ -148,8 +215,12 @@ class MediaCodecAudioEncoder {
                         return
                     }
                     inputBuffer.put(pcmData, offset, alignedChunk)
-                    val ptsUs = (totalInputFrames * 1_000_000L) / configuredSampleRate
-                    totalInputFrames += (alignedChunk / bytesPerFrame)
+                    var ptsUs = currentCursorUs()
+                    if (lastQueuedPtsUs >= 0L && ptsUs <= lastQueuedPtsUs) {
+                        ptsUs = lastQueuedPtsUs + 1_000L
+                    }
+                    lastQueuedPtsUs = ptsUs
+                    framesSinceAnchor += (alignedChunk / bytesPerFrame)
                     c.queueInputBuffer(inputIndex, 0, alignedChunk, ptsUs, 0)
                     queued = true
                     offset += alignedChunk
@@ -159,7 +230,13 @@ class MediaCodecAudioEncoder {
                     return
                 }
             }
+            maybeLogDiagnostics(nowUs / 1000L)
         }
+    }
+
+    companion object {
+        // Deadband keeping steady-state 21.33 ms AAC chunks jitter-free while bounding drift.
+        private const val SYNC_SNAP_THRESHOLD_US = 80_000L
     }
 
     fun release() {

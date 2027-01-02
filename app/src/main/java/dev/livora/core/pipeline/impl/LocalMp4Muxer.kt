@@ -148,7 +148,15 @@ class LocalMp4Muxer(private var expectAudio: Boolean = false) : StreamMuxer {
             lastVideoPtsUs = pts
             pts
         } else {
-            if (audioBaseRawUs < 0L || rawPtsUs < audioBaseRawUs) {
+            if (audioBaseRawUs < 0L) {
+                if (videoBaseRawUs >= 0L && kotlin.math.abs(rawPtsUs - videoBaseRawUs) < 10_000_000L) {
+                    audioBaseRawUs = videoBaseRawUs
+                    audioBaseOutUs = videoBaseOutUs
+                } else {
+                    audioBaseRawUs = rawPtsUs
+                    audioBaseOutUs = if (lastAudioPtsUs >= 0L) lastAudioPtsUs + 21_333L else wallRelUs
+                }
+            } else if (rawPtsUs < audioBaseRawUs) {
                 audioBaseRawUs = rawPtsUs
                 audioBaseOutUs = if (lastAudioPtsUs >= 0L) lastAudioPtsUs + 21_333L else wallRelUs
             }

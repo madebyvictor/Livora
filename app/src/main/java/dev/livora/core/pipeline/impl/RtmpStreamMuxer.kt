@@ -53,6 +53,7 @@ class RtmpStreamMuxer(
     private var audioBaseRawUs: Long = -1L
     private var audioBaseOutUs: Long = 0L
     private var lastAudioPtsUs: Long = -1L
+    private var lastSyncLogMs: Long = 0L
 
     // Cached stream metadata so connect()/reconnect() always applies complete headers
     private var pendingWidth: Int = 0
@@ -135,7 +136,10 @@ class RtmpStreamMuxer(
             val g = connectGeneration.incrementAndGet()
             val prevRelay = activeRelay
             activeRelay = null
-            val c = RtmpClient(makeChecker(g))
+            val c = RtmpClient(makeChecker(g)).apply {
+                // Disable per-packet INFO logs (~100 lines/s) to cut logcat IPC and CPU overhead.
+                setLogs(false)
+            }
             rtmpClient = c
             videoInfoSet.set(false)
             audioInfoSet.set(false)
@@ -150,6 +154,7 @@ class RtmpStreamMuxer(
                 audioBaseRawUs = -1L
                 audioBaseOutUs = 0L
                 lastAudioPtsUs = -1L
+                lastSyncLogMs = 0L
             }
             applyCachedConfig(c)
             Triple(g, prevRelay, c)
@@ -371,10 +376,10 @@ class RtmpStreamMuxer(
         val wallRelUs = (nowUs - sessionOriginWallUs).coerceAtLeast(0L)
 
         if (isVideo) {
-            if (videoBaseRawUs < 0L || rawPtsUs < videoBaseRawUs || (rawPtsUs - videoBaseRawUs) > 5_000_000L && lastVideoPtsUs < 0L) {
+            if (videoBaseRawUs < 0L || rawPtsUs < videoBaseRawUs) {
                 videoBaseRawUs = rawPtsUs
-                videoBaseOutUs = wallRelUs
-            } else if (lastVideoPtsUs >= 0L && (videoBaseOutUs + (rawPtsUs - videoBaseRawUs) - lastVideoPtsUs) > 5_000_000L) {
+                videoBaseOutUs = if (lastVideoPtsUs >= 0L) lastVideoPtsUs + 16_667L else wallRelUs
+            } else if (lastVideoPtsUs >= 0L && (videoBaseOutUs + (rawPtsUs - videoBaseRawUs) - lastVideoPtsUs) > 60_000_000L) {
                 videoBaseRawUs = rawPtsUs
                 videoBaseOutUs = lastVideoPtsUs + 16_667L
             }
@@ -385,10 +390,19 @@ class RtmpStreamMuxer(
             lastVideoPtsUs = pts
             pts
         } else {
-            if (audioBaseRawUs < 0L || rawPtsUs < audioBaseRawUs) {
+            if (audioBaseRawUs < 0L) {
+                // Share the exact CLOCK_MONOTONIC origin with video when both are in the same domain.
+                if (videoBaseRawUs >= 0L && kotlin.math.abs(rawPtsUs - videoBaseRawUs) < 10_000_000L) {
+                    audioBaseRawUs = videoBaseRawUs
+                    audioBaseOutUs = videoBaseOutUs
+                } else {
+                    audioBaseRawUs = rawPtsUs
+                    audioBaseOutUs = if (lastAudioPtsUs >= 0L) lastAudioPtsUs + 21_333L else wallRelUs
+                }
+            } else if (rawPtsUs < audioBaseRawUs) {
                 audioBaseRawUs = rawPtsUs
                 audioBaseOutUs = if (lastAudioPtsUs >= 0L) lastAudioPtsUs + 21_333L else wallRelUs
-            } else if (lastAudioPtsUs >= 0L && (audioBaseOutUs + (rawPtsUs - audioBaseRawUs) - lastAudioPtsUs) > 5_000_000L) {
+            } else if (lastAudioPtsUs >= 0L && (audioBaseOutUs + (rawPtsUs - audioBaseRawUs) - lastAudioPtsUs) > 60_000_000L) {
                 audioBaseRawUs = rawPtsUs
                 audioBaseOutUs = lastAudioPtsUs + 21_333L
             }
@@ -397,6 +411,11 @@ class RtmpStreamMuxer(
                 pts = lastAudioPtsUs + 1_000L
             }
             lastAudioPtsUs = pts
+            val nowMs = nowUs / 1000L
+            if (lastVideoPtsUs >= 0L && nowMs - lastSyncLogMs >= 10_000L) {
+                lastSyncLogMs = nowMs
+                Log.i(TAG, "[INFO] RTMP sync: vPtsMs=${lastVideoPtsUs / 1000L} aPtsMs=${pts / 1000L} avDiffMs=${(pts - lastVideoPtsUs) / 1000L}")
+            }
             pts
         }
     }

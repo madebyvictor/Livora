@@ -25,8 +25,8 @@ class AudioMixer(
     private val capacityFrames = sampleRate / 2          // 500 ms stereo ring buffer
     private val capacitySamples = capacityFrames * channels
     private val prebufferSamples = (sampleRate * 40 / 1000) * channels  // 40 ms cushion
-    private val maxBufferSamples = (sampleRate * 160 / 1000) * channels // 160 ms drift cap
-    private val targetTrimSamples = (sampleRate * 60 / 1000) * channels // trim smoothly to 60 ms
+    private val maxBufferSamples = (sampleRate * 100 / 1000) * channels // 100 ms drift cap
+    private val targetTrimSamples = (sampleRate * 40 / 1000) * channels // trim smoothly to 40 ms
 
     private val lock = Any()
     private val ring = ShortArray(capacitySamples)
