@@ -35,6 +35,7 @@ class RtmpStreamMuxer(
 ) : StreamMuxer {
 
     @Volatile private var rtmpClient: RtmpClient? = null
+    @Volatile private var activeRelay: RtmpTlsRelay? = null
     private val connectGeneration = AtomicLong(0L)
     private val _isConnected = AtomicBoolean(false)
     private val videoInfoSet = AtomicBoolean(false)
@@ -125,9 +126,15 @@ class RtmpStreamMuxer(
             throw MuxerConnectionException("Stream key is empty")
         }
 
-        val fullUrl = "$cleanBase/$cleanKey"
-        val (gen, client) = synchronized(clientLock) {
+        val parsed = try {
+            ParsedRtmpEndpoint.parse(cleanBase)
+        } catch (e: Exception) {
+            throw MuxerConnectionException(e.message ?: "Invalid RTMP URL")
+        }
+        val (gen, oldRelay, client) = synchronized(clientLock) {
             val g = connectGeneration.incrementAndGet()
+            val prevRelay = activeRelay
+            activeRelay = null
             val c = RtmpClient(makeChecker(g))
             rtmpClient = c
             videoInfoSet.set(false)
@@ -145,14 +152,42 @@ class RtmpStreamMuxer(
                 lastAudioPtsUs = -1L
             }
             applyCachedConfig(c)
-            g to c
+            Triple(g, prevRelay, c)
         }
+        runCatching { oldRelay?.close() }
 
         if (connectGeneration.get() != gen) return@withContext
         Log.i(TAG, "[INFO] Connecting to ${redactUrl(cleanBase)}/[REDACTED]")
-        client.connect(fullUrl)
+
+        val relay = try {
+            RtmpTlsRelay.open(
+                endpoint = parsed,
+                isCancelled = { connectGeneration.get() != gen }
+            )
+        } catch (e: Exception) {
+            if (connectGeneration.get() != gen) return@withContext
+            val safeMsg = redactEmbeddedUrls(e.message ?: "Could not connect to ${parsed.host}:${parsed.port}")
+            Log.e(TAG, "[FAIL] RTMP Happy-Eyeballs connect failed: $safeMsg")
+            throw MuxerConnectionException(safeMsg, e)
+        }
+
+        val stillCurrent = synchronized(clientLock) {
+            if (connectGeneration.get() == gen && rtmpClient === client) {
+                activeRelay = relay
+                true
+            } else {
+                false
+            }
+        }
+        if (!stillCurrent) {
+            runCatching { relay.close() }
+            return@withContext
+        }
+
+        client.connect(relay.localUrlForKey(cleanKey))
         if (connectGeneration.get() != gen) {
             runCatching { client.disconnect() }
+            runCatching { relay.close() }
         }
     }
 
@@ -367,7 +402,7 @@ class RtmpStreamMuxer(
     }
 
     override suspend fun disconnect(): Unit = withContext(Dispatchers.IO) {
-        val oldClient = synchronized(clientLock) {
+        val (oldClient, oldRelay) = synchronized(clientLock) {
             connectGeneration.incrementAndGet()
             _isConnected.set(false)
             videoInfoSet.set(false)
@@ -383,9 +418,12 @@ class RtmpStreamMuxer(
                 lastAudioPtsUs = -1L
             }
             val c = rtmpClient
+            val r = activeRelay
             rtmpClient = null
-            c
+            activeRelay = null
+            c to r
         }
+        runCatching { oldRelay?.close() }
         runCatching { oldClient?.disconnect() }
         Log.i(TAG, "[INFO] RTMP disconnected cleanly")
     }

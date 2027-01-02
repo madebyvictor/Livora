@@ -242,6 +242,7 @@ class MainActivity : ComponentActivity() {
                                     measuredBitrateKbps = streamUiState.measuredBitrateKbps,
                                     rttMs = streamUiState.rttMs,
                                     thermalWarning = streamUiState.thermalWarning,
+                                    lastError = streamUiState.error,
                                     onStop = {
                                         streamViewModel.stopStream(this@MainActivity)
                                     },

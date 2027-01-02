@@ -53,6 +53,7 @@ fun StreamingScreen(
     measuredBitrateKbps: Long,
     rttMs: Long = 0L,
     thermalWarning: String?,
+    lastError: String? = null,
     onStop: () -> Unit,
     onClipCapture: () -> Unit,
     onDismiss: () -> Unit
@@ -155,7 +156,7 @@ fun StreamingScreen(
 
             if (streamState is StreamState.Ended) {
                 Spacer(modifier = Modifier.height(20.dp))
-                EndedPanel(streamState.cause, onDismiss)
+                EndedPanel(streamState.cause, lastError, onDismiss)
             }
         }
 
@@ -213,14 +214,19 @@ private fun NoticeBox(message: String) {
 }
 
 @Composable
-private fun EndedPanel(cause: EndCause, onDismiss: () -> Unit) {
-    val message = when (cause) {
+private fun EndedPanel(cause: EndCause, lastError: String?, onDismiss: () -> Unit) {
+    val defaultMessage = when (cause) {
         EndCause.USER_STOPPED -> "Session ended."
         EndCause.MAX_RETRIES_EXHAUSTED -> "Could not reconnect after multiple attempts."
         EndCause.AUTH_REJECTED -> "Stream key rejected. Check your destination settings."
         EndCause.API_REJECTION -> "Stream rejected by the platform. Check channel status."
         EndCause.ENCODER_FATAL -> "A hardware encoder error stopped the session."
         EndCause.CONNECTION_TIMEOUT -> "Connection timed out. Check your USB cable or network."
+    }
+    val message = if (cause == EndCause.USER_STOPPED || lastError.isNullOrBlank()) {
+        defaultMessage
+    } else {
+        lastError
     }
     Column(
         modifier = Modifier

@@ -12,8 +12,8 @@ android {
         applicationId = "dev.livora"
         minSdk = 26          // AudioPlaybackCapture requires 29; MediaProjection 21+; we hold 26 for thermal API groundwork
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.2.3"
+        versionCode = 6
+        versionName = "0.2.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

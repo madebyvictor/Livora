@@ -607,6 +607,7 @@ class StreamSession(
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "[FAIL] Initial connect failed: ${e.message}")
+                _lastError.value = e.message?.takeIf { it.isNotBlank() } ?: "Connection failed"
                 stateMachine.onConnectionTimeout()
             }
         }
