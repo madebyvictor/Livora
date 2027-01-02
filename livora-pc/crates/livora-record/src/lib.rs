@@ -583,7 +583,6 @@ impl Mp4Recorder {
         if let Some(mut sink) = self.audio_sink.take() {
             sink.stop();
         }
-        }
         let path = self.output_path.take();
         if let Some(ref p) = path {
             info!("[INFO] MP4 recording finalized: {}", p.display());

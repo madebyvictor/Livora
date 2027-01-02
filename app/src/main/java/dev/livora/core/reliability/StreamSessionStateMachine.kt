@@ -90,10 +90,10 @@ class StreamSessionStateMachine(
         val current = _state.value
         if (current is StreamState.Connecting) {
             // Initial connect failure must NOT hang forever on CONNECTING!
-            Log.w(TAG, "[WARN] Connection failed during Connecting state -- transitioning to Ended(NETWORK_EXHAUSTED)")
+            Log.w(TAG, "[WARN] Connection failed during Connecting state -- transitioning to Ended(CONNECTION_TIMEOUT)")
             reconnectJob?.cancel()
             transitionToLocked(
-                StreamState.Ended(EndCause.NETWORK_EXHAUSTED),
+                StreamState.Ended(EndCause.CONNECTION_TIMEOUT),
                 allowedFrom = setOf(StreamState.Connecting::class)
             )
             return

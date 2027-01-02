@@ -19,7 +19,7 @@ Following the full 3-agent deep audit across PC Studio, PC Receiver & Bridges, a
 - **Phone Capture UI Fixes (`main.rs`):** Fixed `Flip Cam` reverting to stale `SessionHello` capabilities, fixed `File -> Open Recordings` to open the Phone Capture folder in Phone mode, and lowered idle Phone Capture repaint from `8 ms` (125 Hz spin) to `150 ms`.
 
 ## 3. Android App (`app/`)
-- **`Connecting` Hang Fixed (`StreamSessionStateMachine.kt`):** `onNetworkLost()` now transitions cleanly from `Connecting` -> `Ended(NETWORK_EXHAUSTED)` instead of hanging forever.
+- **`Connecting` Hang Fixed (`StreamSessionStateMachine.kt`):** `onNetworkLost()` now transitions cleanly from `Connecting` -> `Ended(CONNECTION_TIMEOUT)` instead of hanging forever.
 - **Startup Leak Fixed (`StreamSession.kt`):** `stop()` calls `teardown()` directly when still in `Idle`.
 - **Mic-Stall Game Audio Guard (`StreamSession.kt`):** Tracks `lastMicPacketMs`; if Discord/VoIP/BT stalls mic delivery for >150 ms, Game audio encodes directly to AAC instead of freezing silent.
 - **Local MP4 Format Race Fixed (`LocalMp4Muxer.kt`):** Caches `pendingVideoFormat` and `pendingAudioFormat` so formats emitted before async `connect()` finishes are immediately registered when the muxer opens.
