@@ -452,10 +452,28 @@ class OverlayControllerService : Service() {
 
         val (sw, sh) = screenSize()
         val panelWidth = minOf(dp(304), (sw - dp(24)).coerceAtLeast(dp(240)))
+        val maxPanelH = (sh - dp(40)).coerceAtLeast(dp(180))
+        // Wrap panel in a bounded ScrollView so the expanded More drawer never clips in landscape.
+        val scrollWrapper = object : android.widget.ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val cappedH = MeasureSpec.makeMeasureSpec(maxPanelH, MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, cappedH)
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(
+                panel,
+                android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
         val bParams = bubbleParams
         val anchorX = bParams?.x ?: (sw - panelWidth - dp(12))
         val anchorY = bParams?.y ?: (sh / 3)
-        val estPanelH = dp(178)
+        val estPanelH = dp(178).coerceAtMost(maxPanelH)
         val params = WindowManager.LayoutParams(
             panelWidth,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -464,6 +482,9 @@ class OverlayControllerService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
             x = (anchorX - panelWidth / 2 + dp(22)).coerceIn(dp(10), (sw - panelWidth - dp(10)).coerceAtLeast(dp(10)))
             y = anchorY.coerceIn(dp(20), (sh - estPanelH - dp(20)).coerceAtLeast(dp(20)))
         }
@@ -472,8 +493,8 @@ class OverlayControllerService : Service() {
         runCatching {
             wm.addView(scrim, scrimParams)
             outsideScrimView = scrim
-            wm.addView(panel, params)
-            panelView = panel
+            wm.addView(scrollWrapper, params)
+            panelView = scrollWrapper
             panelParams = params
             updateButtonStates(currentTelemetry)
         }.onFailure { e ->
@@ -675,6 +696,9 @@ class OverlayControllerService : Service() {
             buildChatFlags(chatLocked), PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
             x = cx; y = cy
         }
         bindChatDragAndResize(wm, root, header, resizeHandle, params)
@@ -886,14 +910,49 @@ class OverlayControllerService : Service() {
                 domStorageEnabled = true
                 allowFileAccess = false
                 allowContentAccess = false
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = false
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = false
+                setSupportMultipleWindows(false)
+                javaScriptCanOpenWindowsAutomatically = false
                 mediaPlaybackRequiresUserGesture = true
                 cacheMode = WebSettings.LOAD_DEFAULT
                 textZoom = 100
                 // Use desktop Chrome UA so Kick/Twitch popouts never hit mobile WebView blocks.
                 userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             }
-            webChromeClient = WebChromeClient()
+            webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(request: android.webkit.PermissionRequest?) {
+                    request?.deny()
+                }
+
+                override fun onGeolocationPermissionsShowPrompt(
+                    origin: String?,
+                    callback: android.webkit.GeolocationPermissions.Callback?
+                ) {
+                    callback?.invoke(origin.orEmpty(), false, false)
+                }
+            }
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: android.webkit.WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return true
+                    val scheme = uri.scheme?.lowercase() ?: return true
+                    val host = uri.host?.lowercase() ?: return true
+                    val allowed = scheme == "https" && (
+                        host == "youtube.com" || host.endsWith(".youtube.com") || host == "youtu.be" ||
+                            host == "kick.com" || host.endsWith(".kick.com") ||
+                            host == "twitch.tv" || host.endsWith(".twitch.tv")
+                        )
+                    if (!allowed) {
+                        Log.w(TAG, "[WARN] Blocked chat navigation outside allowlist: $scheme://$host")
+                    }
+                    return !allowed
+                }
+
                 override fun onPageFinished(view: WebView?, loadedUrl: String?) {
                     injectOledChatCss(view)
                     cssRetryRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -927,6 +986,9 @@ class OverlayControllerService : Service() {
             buildChatFlags(chatLocked), PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
             x = cx; y = cy
         }
         bindChatDragAndResize(wm, root, header, resizeHandle, params)
@@ -1216,6 +1278,12 @@ class OverlayControllerService : Service() {
     }
 
     private fun screenSize(): Pair<Int, Int> {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val bounds = windowManager?.currentWindowMetrics?.bounds
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                return bounds.width() to bounds.height()
+            }
+        }
         val dm = resources.displayMetrics
         return dm.widthPixels to dm.heightPixels
     }

@@ -103,10 +103,16 @@ class StreamKeyStore(context: Context) {
         Log.i(TAG, "[INFO] Saved encrypted credentials for ${platform.id}")
     }
 
-    /** Returns the saved URL for [platform], or its official default URL if empty. */
+    /** Returns the saved URL for [platform], migrating legacy YouTube RTMPS hostnames automatically. */
     fun rtmpUrl(platform: StreamPlatform = selectedPlatform()): String? {
-        val saved = prefs.getString(urlKeyFor(platform), null)?.trim()
-        return if (!saved.isNullOrBlank()) saved else platform.defaultUrl.ifBlank { null }
+        val raw = prefs.getString(urlKeyFor(platform), null)?.trim()
+        if (raw.isNullOrBlank()) return platform.defaultUrl.ifBlank { null }
+        val migrated = migrateLegacyYoutubeUrl(raw)
+        if (migrated != raw) {
+            prefs.edit().putString(urlKeyFor(platform), migrated).apply()
+            Log.i(TAG, "[INFO] Migrated legacy YouTube RTMPS hostname for ${platform.id}")
+        }
+        return migrated
     }
 
     /**
@@ -126,6 +132,17 @@ class StreamKeyStore(context: Context) {
     }
 
     companion object {
+        private fun migrateLegacyYoutubeUrl(url: String): String {
+            val lower = url.lowercase()
+            return when {
+                lower.contains("://a.rtmp.youtube.com") ->
+                    url.replace(Regex("a\\.rtmp\\.youtube\\.com", RegexOption.IGNORE_CASE), "a.rtmps.youtube.com")
+                lower.contains("://b.rtmp.youtube.com") ->
+                    url.replace(Regex("b\\.rtmp\\.youtube\\.com", RegexOption.IGNORE_CASE), "b.rtmps.youtube.com")
+                else -> url
+            }
+        }
+
         fun isValidRtmpUrl(url: String): Boolean {
             val trimmed = url.trim().trimEnd('/')
             val rest = when {

@@ -105,7 +105,9 @@ impl RecordingAudioMixer {
         let samples = pcm_to_stereo_f32(raw, channels);
         for s in samples {
             if self.pending_game.len() >= 96_000 {
-                self.pending_game.pop_front();
+                // Always drop an aligned L/R stereo pair so channels never swap.
+                let _ = self.pending_game.pop_front();
+                let _ = self.pending_game.pop_front();
             }
             self.pending_game.push_back(s * eff_gain);
         }
@@ -116,7 +118,8 @@ impl RecordingAudioMixer {
         let samples = pcm_to_stereo_f32(raw, channels);
         for s in samples {
             if self.pending_mic.len() >= 96_000 {
-                self.pending_mic.pop_front();
+                let _ = self.pending_mic.pop_front();
+                let _ = self.pending_mic.pop_front();
             }
             self.pending_mic.push_back(s * eff_gain);
         }
@@ -154,7 +157,15 @@ impl RecordingAudioMixer {
         for _ in 0..count {
             let g = self.pending_game.pop_front().unwrap_or(0.0);
             let m = self.pending_mic.pop_front().unwrap_or(0.0);
-            let sum = (g + m).clamp(-1.0, 1.0);
+            let x = g + m;
+            // C1-smooth soft limiter above 0.95 (no hard clipping when game + mic peak together).
+            let sum = if x > 0.95 {
+                0.95 + ((x - 0.95) / 0.05).tanh() * 0.05
+            } else if x < -0.95 {
+                -0.95 + ((x + 0.95) / 0.05).tanh() * 0.05
+            } else {
+                x
+            };
             let sample = (sum * 32767.0) as i16;
             out.extend_from_slice(&sample.to_le_bytes());
         }
@@ -412,7 +423,6 @@ pub struct Mp4Recorder {
     stdin: Option<ChildStdin>,
     audio_sink: Option<LivePcmSink>,
     output_path: Option<PathBuf>,
-    codec: VideoCodec,
     bytes_written: u64,
 }
 
@@ -423,7 +433,6 @@ impl Mp4Recorder {
             stdin: None,
             audio_sink: None,
             output_path: None,
-            codec: VideoCodec::H264,
             bytes_written: 0,
         }
     }
@@ -533,7 +542,6 @@ impl Mp4Recorder {
         self.stdin = Some(stdin);
         self.audio_sink = audio_sink;
         self.output_path = Some(out_path.clone());
-        self.codec = codec;
         self.bytes_written = 0;
         Ok(out_path)
     }
@@ -564,7 +572,8 @@ impl Mp4Recorder {
             sink.stop_flag.store(true, Ordering::Relaxed);
         }
         if let Some(mut child) = self.child.take() {
-            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            // Allow 20s for multi-GB MP4 (+faststart moov relocation) before terminating.
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
@@ -817,23 +826,25 @@ impl MultistreamEngine {
         if self.targets.is_empty() {
             return;
         }
-        let mut statuses = self.statuses.lock();
         let mut dead_indices = Vec::new();
-        for (idx, t) in self.targets.iter_mut().enumerate() {
-            if t.stdin.write_all(data).is_ok() {
-                t.bytes_sent += data.len() as u64;
-                if let Some(st) = statuses.iter_mut().find(|s| s.id == t.id) {
-                    st.bytes_sent = t.bytes_sent;
-                }
-            } else {
-                dead_indices.push(idx);
-                if let Some(st) = statuses.iter_mut().find(|s| s.id == t.id) {
-                    st.live = false;
-                    st.message = "Disconnected".to_string();
+        {
+            let mut statuses = self.statuses.lock();
+            for (idx, t) in self.targets.iter_mut().enumerate() {
+                if t.stdin.write_all(data).is_ok() {
+                    t.bytes_sent += data.len() as u64;
+                    if let Some(st) = statuses.iter_mut().find(|s| s.id == t.id) {
+                        st.bytes_sent = t.bytes_sent;
+                    }
+                } else {
+                    dead_indices.push(idx);
+                    if let Some(st) = statuses.iter_mut().find(|s| s.id == t.id) {
+                        st.live = false;
+                        st.message = "Disconnected".to_string();
+                    }
                 }
             }
         }
-        // Reap dead targets immediately: kill ffmpeg FIRST so LivePcmSink::stop() cannot deadlock.
+        // Reap dead targets OUTSIDE statuses mutex so UI/telemetry polling never stalls.
         for idx in dead_indices.into_iter().rev() {
             let mut dead = self.targets.remove(idx);
             drop(dead.stdin);

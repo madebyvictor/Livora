@@ -29,18 +29,18 @@ enum class DegradationStep {
     /** All features enabled. Normal operation. */
     NONE,
 
-    /** Animated overlays and GIF alerts disabled. */
+    /** Signals the session to reduce non-essential thermal load. */
     OVERLAYS_REDUCED,
 
-    /** Bitrate dropped by [ThermalGovernor.BITRATE_REDUCTION_FACTOR]. */
+    /** Bitrate dropped by [ThermalGovernor.BITRATE_REDUCTION_FACTOR] (Balanced) or [ThermalGovernor.COOL_BITRATE_REDUCTION_FACTOR] (Cool). */
     BITRATE_REDUCED,
 
-    /** Frame rate capped at 30fps regardless of user selection. */
+    /** High thermal pressure in Cool mode: signals warning and reduced bitrate. */
     FPS_CAPPED_30,
 
     /**
      * Thermal pressure is at maximum. Cannot safely degrade further
-     * automatically — the user must be notified and decide.
+     * automatically -- surfaces a warning banner for the user.
      */
     USER_ACTION_REQUIRED
 }
@@ -75,6 +75,7 @@ class ThermalGovernor(
         private const val COOL_CRITICAL_AT = 1.10f
 
         private const val MAX_WARN_AT = 1.05f
+        private const val RECOVERY_HYSTERESIS = 0.05f
 
         const val BITRATE_REDUCTION_FACTOR = 0.72f
         const val COOL_BITRATE_REDUCTION_FACTOR = 0.60f
@@ -109,6 +110,7 @@ class ThermalGovernor(
     fun stop() {
         pollJob?.cancel()
         pollJob = null
+        coolTicks = 0
         scope.cancel()
         _currentStep.value = DegradationStep.NONE
         Log.i(TAG, "[INFO] Thermal governor stopped")
@@ -118,48 +120,50 @@ class ThermalGovernor(
         val headroom = readHeadroom()
         Log.i(TAG, "[INFO] Thermal headroom: $headroom (mode=$mode)")
 
-        val newStep = when {
-            !headroom.isFinite() || headroom < 0f -> DegradationStep.NONE
-            mode == ThermalMode.MAX_PERFORMANCE -> {
-                // Respect user's unlocked power choice: never throttle automatically, only warn.
-                if (headroom >= MAX_WARN_AT) DegradationStep.USER_ACTION_REQUIRED
-                else DegradationStep.NONE
-            }
-            mode == ThermalMode.COOL_STREAM -> when {
-                headroom >= COOL_CRITICAL_AT -> DegradationStep.USER_ACTION_REQUIRED
-                headroom >= COOL_FPS_CAP_AT -> DegradationStep.FPS_CAPPED_30
-                headroom >= COOL_BITRATE_AT -> DegradationStep.BITRATE_REDUCED
-                headroom >= COOL_OVERLAY_AT -> DegradationStep.OVERLAYS_REDUCED
-                else -> DegradationStep.NONE
-            }
-            else -> when { // BALANCED
-                headroom >= BALANCED_CRITICAL_AT -> DegradationStep.USER_ACTION_REQUIRED
-                headroom >= BALANCED_BITRATE_AT -> DegradationStep.BITRATE_REDUCED
-                headroom >= BALANCED_OVERLAY_AT -> DegradationStep.OVERLAYS_REDUCED
-                else -> DegradationStep.NONE
-            }
-        }
-
-        // Advance downward immediately on heat spikes; recover upward cleanly after 3 consecutive
-        // cool evaluations (prevents oscillation while avoiding permanent throttling).
-        val currentOrdinal = _currentStep.value.ordinal
+        val current = _currentStep.value
+        val currentOrdinal = current.ordinal
+        val newStep = evaluateStep(headroom, margin = 0f)
         val newOrdinal = newStep.ordinal
 
         if (newOrdinal > currentOrdinal) {
             coolTicks = 0
-            Log.w(TAG, "[WARN] Degradation: ${_currentStep.value} -> $newStep (headroom=$headroom)")
+            Log.w(TAG, "[WARN] Degradation: $current -> $newStep (headroom=$headroom)")
             _currentStep.value = newStep
             listener.onDegradationStepChanged(newStep, headroom)
-        } else if (newOrdinal < currentOrdinal && currentOrdinal > 0) {
+        } else if (currentOrdinal > 0 && evaluateStep(headroom, margin = RECOVERY_HYSTERESIS).ordinal < currentOrdinal) {
             coolTicks++
             if (coolTicks >= 3) {
                 coolTicks = 0
-                Log.i(TAG, "[INFO] Thermal recovery: ${_currentStep.value} -> $newStep (headroom=$headroom)")
-                _currentStep.value = newStep
-                listener.onDegradationStepChanged(newStep, headroom)
+                // Step upward at most one rung per 30s cool window for smooth recovery.
+                val recoveredStep = DegradationStep.entries[currentOrdinal - 1]
+                Log.i(TAG, "[INFO] Thermal recovery: $current -> $recoveredStep (headroom=$headroom)")
+                _currentStep.value = recoveredStep
+                listener.onDegradationStepChanged(recoveredStep, headroom)
             }
         } else {
             coolTicks = 0
+        }
+    }
+
+    private fun evaluateStep(headroom: Float, margin: Float): DegradationStep = when {
+        !headroom.isFinite() || headroom < 0f -> DegradationStep.NONE
+        mode == ThermalMode.MAX_PERFORMANCE -> {
+            // Respect user's unlocked power choice: never throttle automatically, only warn.
+            if (headroom >= MAX_WARN_AT - margin) DegradationStep.USER_ACTION_REQUIRED
+            else DegradationStep.NONE
+        }
+        mode == ThermalMode.COOL_STREAM -> when {
+            headroom >= COOL_CRITICAL_AT - margin -> DegradationStep.USER_ACTION_REQUIRED
+            headroom >= COOL_FPS_CAP_AT - margin -> DegradationStep.FPS_CAPPED_30
+            headroom >= COOL_BITRATE_AT - margin -> DegradationStep.BITRATE_REDUCED
+            headroom >= COOL_OVERLAY_AT - margin -> DegradationStep.OVERLAYS_REDUCED
+            else -> DegradationStep.NONE
+        }
+        else -> when { // BALANCED
+            headroom >= BALANCED_CRITICAL_AT - margin -> DegradationStep.USER_ACTION_REQUIRED
+            headroom >= BALANCED_BITRATE_AT - margin -> DegradationStep.BITRATE_REDUCED
+            headroom >= BALANCED_OVERLAY_AT - margin -> DegradationStep.OVERLAYS_REDUCED
+            else -> DegradationStep.NONE
         }
     }
 

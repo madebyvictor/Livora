@@ -146,6 +146,7 @@ pub enum PanelId {
     Sources,
     Audio,
     Stream,
+    Health,
     Settings,
     Presets,
     Scenes,
@@ -155,11 +156,12 @@ pub enum PanelId {
 }
 
 impl PanelId {
-    pub const ALL: [PanelId; 10] = [
+    pub const ALL: [PanelId; 11] = [
         Self::Preview,
         Self::Sources,
         Self::Audio,
         Self::Stream,
+        Self::Health,
         Self::Settings,
         Self::Presets,
         Self::Scenes,
@@ -174,6 +176,7 @@ impl PanelId {
             Self::Sources => "Sources",
             Self::Audio => "Audio",
             Self::Stream => "Stream",
+            Self::Health => "Stream Health",
             Self::Settings => "Settings",
             Self::Presets => "Quality Presets",
             Self::Scenes => "Scene Manager",
@@ -189,6 +192,7 @@ impl PanelId {
             Self::Sources => "Sources",
             Self::Audio => "Audio",
             Self::Stream => "Stream",
+            Self::Health => "Health",
             Self::Settings => "Settings",
             Self::Presets => "Presets",
             Self::Scenes => "Scenes",
@@ -204,6 +208,7 @@ impl PanelId {
             Self::Sources => [320.0, 220.0],
             Self::Audio => [320.0, 240.0],
             Self::Stream => [340.0, 220.0],
+            Self::Health => [440.0, 480.0],
             Self::Settings => [590.0, 440.0],
             Self::Presets => [460.0, 380.0],
             Self::Scenes => [380.0, 280.0],
@@ -468,6 +473,7 @@ fn default_placements() -> BTreeMap<PanelId, PanelPlacement> {
     m.insert(PanelId::Scenes, PanelPlacement::Left);
     m.insert(PanelId::Console, PanelPlacement::Bottom);
     m.insert(PanelId::Stats, PanelPlacement::Right);
+    m.insert(PanelId::Health, PanelPlacement::Right);
     m.insert(PanelId::About, PanelPlacement::Float);
     m
 }
@@ -763,14 +769,18 @@ impl StudioConfig {
                 .or_insert_with(|| SavedDestination::empty(p));
         }
         // Auto-migrate legacy YouTube RTMPS hostnames missing the 's' (fails strict TLS SAN checks in FFmpeg gnutls).
-        if let Some(yt) = cfg.destinations.get_mut(&PlatformId::YouTube) {
-            if yt.url.contains("rtmps://a.rtmp.youtube.com") {
-                yt.url = yt.url.replace("rtmps://a.rtmp.youtube.com", "rtmps://a.rtmps.youtube.com");
-            } else if yt.url.contains("rtmps://b.rtmp.youtube.com") {
-                yt.url = yt.url.replace("rtmps://b.rtmp.youtube.com", "rtmps://b.rtmps.youtube.com");
+        for p in [PlatformId::YouTube, PlatformId::Custom] {
+            if let Some(dest) = cfg.destinations.get_mut(&p) {
+                let low = dest.url.to_ascii_lowercase();
+                if low.starts_with("rtmps://a.rtmp.youtube.com") {
+                    dest.url = format!("rtmps://a.rtmps.youtube.com{}", &dest.url["rtmps://a.rtmp.youtube.com".len()..]);
+                } else if low.starts_with("rtmps://b.rtmp.youtube.com") {
+                    dest.url = format!("rtmps://b.rtmps.youtube.com{}", &dest.url["rtmps://b.rtmp.youtube.com".len()..]);
+                }
             }
         }
-        if cfg.panel_order.len() != PanelId::ALL.len() {
+        // Always dedup and backfill panel_order (handles corrupted duplicate lists or new panels like Health).
+        {
             let mut order = Vec::with_capacity(PanelId::ALL.len());
             for id in cfg.panel_order {
                 if !order.contains(&id) {
@@ -795,6 +805,39 @@ impl StudioConfig {
             ));
             cfg.panel_weights.entry(id).or_insert(1.0);
         }
+        // Backfill newly added panels into saved custom layouts too.
+        if let Some(ref mut snap) = cfg.saved_custom_layout {
+            let mut order = Vec::with_capacity(PanelId::ALL.len());
+            for &id in &snap.order {
+                if !order.contains(&id) {
+                    order.push(id);
+                }
+            }
+            for id in PanelId::ALL {
+                if !order.contains(&id) {
+                    order.push(id);
+                }
+                snap.placements
+                    .entry(id)
+                    .or_insert_with(|| *def_p.get(&id).unwrap_or(&PanelPlacement::Right));
+                snap.visible.entry(id).or_insert(false);
+                snap.weights.entry(id).or_insert(1.0);
+            }
+            snap.order = order;
+        }
+        // Guard loaded numbers/floats against NaN, zero, or out-of-range corruption.
+        cfg.fps = cfg.fps.clamp(15, 240);
+        cfg.bitrate_kbps = cfg.bitrate_kbps.clamp(1000, 150_000);
+        cfg.keyframe_secs = cfg.keyframe_secs.clamp(1, 4);
+        cfg.cqp_qp = cfg.cqp_qp.clamp(12, 36);
+        cfg.b_frames = cfg.b_frames.min(4);
+        cfg.audio_bitrate_kbps = cfg.audio_bitrate_kbps.clamp(96, 320);
+        cfg.preview_fps = cfg.preview_fps.clamp(5, 60);
+        cfg.left_dock_width = clamp_finite(cfg.left_dock_width, 200.0, 720.0, default_side_left());
+        cfg.right_dock_width = clamp_finite(cfg.right_dock_width, 200.0, 720.0, default_side_right());
+        cfg.bottom_dock_height = clamp_finite(cfg.bottom_dock_height, 110.0, 620.0, default_dock_height());
+        cfg.preview_zoom = clamp_finite(cfg.preview_zoom, 0.4, 1.0, 1.0);
+        cfg.ui_scale = clamp_finite(cfg.ui_scale, 0.8, 1.35, 1.0);
         if cfg.preview_max_width != 0 && cfg.preview_max_width < 320 {
             cfg.preview_max_width = default_preview_max_width();
         }
@@ -802,10 +845,15 @@ impl StudioConfig {
     }
 
     pub fn panel_placement(&self, id: PanelId) -> PanelPlacement {
-        *self
-            .panel_placements
+        self.panel_placements
             .get(&id)
-            .unwrap_or(&PanelPlacement::Bottom)
+            .copied()
+            .unwrap_or_else(|| {
+                default_placements()
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(PanelPlacement::Bottom)
+            })
     }
 
     pub fn is_panel_visible(&self, id: PanelId) -> bool {
@@ -935,6 +983,7 @@ impl StudioConfig {
                 self.panel_placements.insert(PanelId::Stream, PanelPlacement::Bottom);
                 self.panel_visible.insert(PanelId::Preview, false);
                 self.preview_enabled = false;
+                self.active_center_tab = PanelId::Settings;
                 self.bottom_dock_height = 240.0;
             }
         }
@@ -943,18 +992,46 @@ impl StudioConfig {
     pub fn save(&self) {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &json).is_ok() {
-                if std::fs::rename(&tmp, &path).is_err() {
-                    let _ = std::fs::write(&path, &json);
-                    let _ = std::fs::remove_file(&tmp);
-                }
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                tracing::warn!("[WARN] Failed creating config dir: {e}");
+                return;
             }
         }
+        let Ok(json) = serde_json::to_string_pretty(self) else {
+            tracing::warn!("[WARN] Failed serializing studio_config.json");
+            return;
+        };
+        let pid = std::process::id();
+        let tmp = path.with_extension(format!("json.{pid}.tmp"));
+        let write_ok = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_ok {
+            tracing::warn!("[WARN] Failed writing temp config: {e}");
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        let mut renamed = false;
+        for _ in 0..4 {
+            if std::fs::rename(&tmp, &path).is_ok() {
+                renamed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if !renamed {
+            tracing::warn!("[WARN] Atomic rename of studio_config.json failed; keeping prior config intact");
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
+}
+
+#[inline]
+fn clamp_finite(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v.clamp(min, max) } else { fallback }
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {

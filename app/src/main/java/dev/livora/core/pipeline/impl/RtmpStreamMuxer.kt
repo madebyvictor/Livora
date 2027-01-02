@@ -80,8 +80,9 @@ class RtmpStreamMuxer(
         override fun onConnectionFailed(reason: String) {
             if (connectGeneration.get() != gen) return
             _isConnected.set(false)
-            Log.w(TAG, "[WARN] RTMP connection failed: $reason")
-            onConnectionEvent(RtmpConnectionEvent.Failed(reason))
+            val safeReason = redactEmbeddedUrls(reason)
+            Log.w(TAG, "[WARN] RTMP connection failed: $safeReason")
+            onConnectionEvent(RtmpConnectionEvent.Failed(safeReason))
         }
 
         override fun onNewBitrate(bitrate: Long) {
@@ -125,9 +126,9 @@ class RtmpStreamMuxer(
         }
 
         val fullUrl = "$cleanBase/$cleanKey"
-        val client = synchronized(clientLock) {
-            val gen = connectGeneration.incrementAndGet()
-            val c = RtmpClient(makeChecker(gen))
+        val (gen, client) = synchronized(clientLock) {
+            val g = connectGeneration.incrementAndGet()
+            val c = RtmpClient(makeChecker(g))
             rtmpClient = c
             videoInfoSet.set(false)
             audioInfoSet.set(false)
@@ -144,11 +145,15 @@ class RtmpStreamMuxer(
                 lastAudioPtsUs = -1L
             }
             applyCachedConfig(c)
-            c
+            g to c
         }
 
-        Log.i(TAG, "[INFO] Connecting to $cleanBase/[REDACTED]")
+        if (connectGeneration.get() != gen) return@withContext
+        Log.i(TAG, "[INFO] Connecting to ${redactUrl(cleanBase)}/[REDACTED]")
         client.connect(fullUrl)
+        if (connectGeneration.get() != gen) {
+            runCatching { client.disconnect() }
+        }
     }
 
     fun setVideoResolution(width: Int, height: Int, fps: Int) {
@@ -362,21 +367,21 @@ class RtmpStreamMuxer(
     }
 
     override suspend fun disconnect(): Unit = withContext(Dispatchers.IO) {
-        _isConnected.set(false)
-        videoInfoSet.set(false)
-        audioInfoSet.set(false)
-        sentFirstKeyframe.set(false)
-        synchronized(ptsLock) {
-            sessionOriginWallUs = 0L
-            videoBaseRawUs = -1L
-            videoBaseOutUs = 0L
-            lastVideoPtsUs = -1L
-            audioBaseRawUs = -1L
-            audioBaseOutUs = 0L
-            lastAudioPtsUs = -1L
-        }
         val oldClient = synchronized(clientLock) {
             connectGeneration.incrementAndGet()
+            _isConnected.set(false)
+            videoInfoSet.set(false)
+            audioInfoSet.set(false)
+            sentFirstKeyframe.set(false)
+            synchronized(ptsLock) {
+                sessionOriginWallUs = 0L
+                videoBaseRawUs = -1L
+                videoBaseOutUs = 0L
+                lastVideoPtsUs = -1L
+                audioBaseRawUs = -1L
+                audioBaseOutUs = 0L
+                lastAudioPtsUs = -1L
+            }
             val c = rtmpClient
             rtmpClient = null
             c
@@ -386,11 +391,23 @@ class RtmpStreamMuxer(
     }
 
     companion object {
+        private val RTMP_URL_REGEX = Regex("rtmps?://\\S+", RegexOption.IGNORE_CASE)
+
         fun redactUrl(url: String): String {
             val trimmed = url.trim().trimEnd('/')
-            val lastSlash = trimmed.lastIndexOf('/')
-            return if (lastSlash > 8) "${trimmed.substring(0, lastSlash)}/[REDACTED]" else trimmed
+            val schemeEnd = trimmed.indexOf("://")
+            if (schemeEnd < 0) {
+                val lastSlash = trimmed.lastIndexOf('/')
+                return if (lastSlash > 0) "${trimmed.substring(0, lastSlash)}/[REDACTED]" else trimmed
+            }
+            val appSlash = trimmed.indexOf('/', schemeEnd + 3)
+            if (appSlash < 0) return trimmed
+            val keySlash = trimmed.indexOf('/', appSlash + 1)
+            return if (keySlash >= 0) "${trimmed.substring(0, keySlash)}/[REDACTED]" else trimmed
         }
+
+        fun redactEmbeddedUrls(text: String): String =
+            RTMP_URL_REGEX.replace(text) { match -> redactUrl(match.value) }
 
         private fun readByteBuffer(format: MediaFormat, key: String): ByteArray? {
             if (!format.containsKey(key)) return null

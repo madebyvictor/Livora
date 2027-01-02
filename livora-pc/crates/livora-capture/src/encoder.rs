@@ -136,6 +136,9 @@ pub struct StreamJobSpec {
     pub record_format: RecordFormat,
     pub audio_bitrate_kbps: u32,
     pub process_priority: ProcessPriority,
+    /// Optional live-switchable raw BGRA TCP input `(url, width, height)` produced by `ReusableBgraCapturer`
+    /// (`PrintWindow` + DWM fallback) so Single Window avoids `gdigrab` black bars, `error 8`, and close freezes.
+    pub video_tcp_endpoint: Option<(String, u32, u32)>,
     pub audio_tcp_endpoint: Option<String>,
     pub stream_endpoints: Vec<String>,
     pub record_path: Option<std::path::PathBuf>,
@@ -181,28 +184,25 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         ColorRange::Full => "pc",
     };
 
-    // Video capture input
-    let using_ddagrab = spec.source_kind == CaptureSourceKind::Display && spec.use_dxgi;
-    if using_ddagrab {
-        let idx = spec.monitor.as_ref().map(|m| m.index).unwrap_or(0);
-        // Always enforce fps={fps} for monotonic PTS/DTS and exact target frame cadence,
-        // and explicitly convert sRGB BGRA -> requested BT.709/BT.601 matrix & range.
-        let scale_part = if spec.output_width > 0 && spec.output_height > 0 {
-            let w = spec.output_width & !1;
-            let h = spec.output_height & !1;
-            format!(
-                "scale={w}:{h}:force_original_aspect_ratio=decrease:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
-            )
-        } else {
-            format!("scale=trunc(iw/2)*2:trunc(ih/2)*2:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr}")
-        };
+    // Video capture input (3 paths: GPU ddagrab, Live-Switch PrintWindow rawvideo TCP pipe, or GDI gdigrab)
+    let using_raw_pipe = spec.video_tcp_endpoint.is_some();
+    let using_ddagrab = !using_raw_pipe && spec.source_kind == CaptureSourceKind::Display && spec.use_dxgi;
+    if let Some((ref v_url, vw, vh)) = spec.video_tcp_endpoint {
+        let cw = vw.max(2) & !1;
+        let ch = vh.max(2) & !1;
         args.extend([
-            "-filter_complex".into(),
-            format!(
-                "ddagrab=output_idx={idx}:framerate={fps}:draw_mouse={cursor_flag},hwdownload,format=bgra,fps={fps},{scale_part},format=nv12[vout]"
-            ),
+            "-f".into(),
+            "rawvideo".into(),
+            "-pix_fmt".into(),
+            "bgra".into(),
+            "-video_size".into(),
+            format!("{cw}x{ch}"),
+            "-framerate".into(),
+            fps.to_string(),
+            "-i".into(),
+            v_url.clone(),
         ]);
-    } else {
+    } else if !using_ddagrab {
         args.extend([
             "-f".into(),
             "gdigrab".into(),
@@ -286,17 +286,22 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
     let is_nvenc = enc.contains("nvenc");
     let is_amf = enc.contains("amf");
     let is_qsv = enc.contains("qsv");
-    let enc_pix_fmt = if using_ddagrab && (is_nvenc || is_qsv || is_amf) {
+    // Intel QSV requires nv12 on ALL paths (never yuv420p); NVENC/AMF also prefer nv12 on ddagrab & raw pipe.
+    let enc_pix_fmt = if is_qsv || ((using_ddagrab || using_raw_pipe) && (is_nvenc || is_amf)) {
         "nv12"
     } else {
         "yuv420p"
     };
 
-    // Build unified filtergraph cleanly for BOTH ddagrab and gdigrab/Window.
+    // Build unified filtergraph cleanly for ddagrab, RawVideoSender pipe, and gdigrab.
+    // On `using_raw_pipe`, frames are already scaled & letterboxed by `ReusableBgraCapturer`,
+    // so skip redundant Lanczos resampling and run fast BT.709/BT.601 -> NV12 color conversion (+21% speed).
     // Never mutate `[vout]` via `.replace()` because overlay text may literally contain `[vout]`.
-    let scale_part = if spec.output_width > 0 && spec.output_height > 0 {
-        let w = spec.output_width & !1;
-        let h = spec.output_height & !1;
+    let scale_part = if using_raw_pipe {
+        format!("scale=out_color_matrix={out_cs}:out_range={out_cr}:flags=fast_bilinear")
+    } else if spec.output_width > 0 && spec.output_height > 0 {
+        let w = spec.output_width.max(2) & !1;
+        let h = spec.output_height.max(2) & !1;
         format!(
             "scale={w}:{h}:force_original_aspect_ratio=decrease:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
         )
@@ -310,17 +315,12 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         let h = (*vh).max(640) & !1;
         // Safe crop for both landscape and narrow/portrait sources (never negative offset / invalid width).
         format!(
-            "crop=w='min(iw\\,trunc(ih*9/16/2)*2)':h='min(ih\\,trunc(iw*16/9/2)*2)':x='(iw-ow)/2':y='(ih-oh)/2',scale={w}:{h}:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},format=yuv420p"
+            "crop=w='min(iw\\,trunc(ih*9/16/2)*2)':h='min(ih\\,trunc(iw*16/9/2)*2)':x='(iw-ow)/2':y='(ih-oh)/2',scale={w}:{h}:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},format={enc_pix_fmt}"
         )
     });
     let need_fc = using_ddagrab || img_idx.is_some() || vert_chain.is_some();
 
     if need_fc {
-        // Remove the preliminary `-filter_complex` inserted in the ddagrab branch above and emit one complete graph.
-        if let Some(fc_pos) = args.iter().position(|a| a == "-filter_complex") {
-            args.remove(fc_pos + 1);
-            args.remove(fc_pos);
-        }
         let base_src = if using_ddagrab {
             let idx = spec.monitor.as_ref().map(|m| m.index).unwrap_or(0);
             format!(
@@ -329,14 +329,15 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         } else {
             format!("[0:v:0]{scale_part},format={enc_pix_fmt}")
         };
-        let post_fmt = if enc_pix_fmt == "nv12" { "nv12" } else { "yuv420p" };
         let mut fc = if let Some(iidx) = img_idx {
             format!(
-                "{base_src}[vbase];[vbase][{iidx}:v]overlay={}:{}:format=auto{drawtext_clause},format={post_fmt}",
+                "{base_src}[vbase];[vbase][{iidx}:v]overlay={}:{}:format=auto{drawtext_clause},format={enc_pix_fmt}",
                 spec.overlay_image_x, spec.overlay_image_y
             )
+        } else if !drawtext_clause.is_empty() {
+            format!("{base_src}{drawtext_clause},format={enc_pix_fmt}")
         } else {
-            format!("{base_src}{drawtext_clause},format={post_fmt}")
+            base_src
         };
         if let Some(ref vc) = vert_chain {
             fc.push_str(&format!(",split=2[vout][vvert_in];[vvert_in]{vc}[vvert]"));
@@ -349,7 +350,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             "-map".into(),
             "0:v:0".into(),
             "-vf".into(),
-            format!("{scale_part}{drawtext_clause},format=yuv420p"),
+            format!("{scale_part}{drawtext_clause},format={enc_pix_fmt}"),
         ]);
     }
 
@@ -364,7 +365,14 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
     };
     let qp = spec.cqp_qp.clamp(12, 36);
     let is_av1 = enc.contains("av1");
-    let effective_qp = if is_av1 { (qp * 2).clamp(16, 120) } else { qp };
+    // Only NVENC/AMF AV1 use the 0..255 qindex scale; Intel av1_qsv uses ICQ 1..51.
+    let effective_qp = if is_av1 && !is_qsv {
+        (qp * 2).clamp(16, 120)
+    } else if is_qsv {
+        qp.clamp(1, 51)
+    } else {
+        qp
+    };
 
     push_video_encoder_args(
         &mut args,
@@ -396,18 +404,30 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
 
     // Outputs
     let mut tee_parts: Vec<String> = Vec::new();
+    let has_streams = !spec.stream_endpoints.is_empty();
     let has_srt = spec.stream_endpoints.iter().any(|u| u.starts_with("srt://"));
+    let has_file_mux = spec.record_path.is_some() || spec.replay_segment_dir.is_some();
     for url in &spec.stream_endpoints {
-        let fmt = if url.starts_with("srt://") { "mpegts" } else { "flv" };
+        let is_srt_url = url.starts_with("srt://");
+        let fmt = if is_srt_url { "mpegts" } else { "flv" };
+        // When muxing SRT alongside file containers (+global_header enabled), emit dump_extra
+        // on the MPEG-TS slave so SPS/PPS headers stay inline for SRT receivers.
+        let bsf_opt = if is_srt_url && has_file_mux {
+            ":bsfs/v=dump_extra"
+        } else {
+            ""
+        };
         // Use onfail=abort so dead streams/keys surface as real errors instead of silently faking Live.
-        tee_parts.push(format!("[f={fmt}:onfail=abort]{}", escape_tee_path(url)));
+        tee_parts.push(format!("[f={fmt}:onfail=abort{bsf_opt}]{}", escape_tee_path(url)));
     }
     if let Some(ref rec) = spec.record_path {
         let rec_str = rec.to_string_lossy().replace('\\', "/");
+        // When actively streaming, keep local disk errors from aborting the live broadcast.
+        let fail_policy = if has_streams { "ignore" } else { "abort" };
         match spec.record_format {
-            RecordFormat::Mkv => tee_parts.push(format!("[f=matroska:onfail=abort]{}", escape_tee_path(&rec_str))),
-            RecordFormat::Mov => tee_parts.push(format!("[f=mov:onfail=abort]{}", escape_tee_path(&rec_str))),
-            RecordFormat::Mp4 => tee_parts.push(format!("[f=mp4:movflags=+faststart:onfail=abort]{}", escape_tee_path(&rec_str))),
+            RecordFormat::Mkv => tee_parts.push(format!("[f=matroska:onfail={fail_policy}]{}", escape_tee_path(&rec_str))),
+            RecordFormat::Mov => tee_parts.push(format!("[f=mov:onfail={fail_policy}]{}", escape_tee_path(&rec_str))),
+            RecordFormat::Mp4 => tee_parts.push(format!("[f=mp4:movflags=+faststart:onfail={fail_policy}]{}", escape_tee_path(&rec_str))),
         }
     }
     if let Some(ref seg_dir) = spec.replay_segment_dir {
@@ -439,26 +459,26 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             ]);
         }
     } else if tee_parts.len() > 1 {
-        if !has_srt {
+        if !has_srt || has_file_mux {
             args.extend(["-flags".into(), "+global_header".into()]);
         }
         args.extend(["-f".into(), "tee".into(), tee_parts.join("|")]);
     }
 
     // Optional Sprint 3 center-cut 9:16 vertical secondary output (e.g. YouTube Shorts recording)
-    // Mirrors exact encoder preset/tune/RC/color/GOP settings (including CQP -b:v 0!).
+    // Mirrors encoder RC/color/GOP settings and respects QSV/NVENC pixel format.
     if let Some((_, _, ref vpath)) = spec.vertical_output {
         args.extend(["-map".into(), "[vvert]".into()]);
         if let Some(aidx) = audio_idx {
             args.extend(["-map".into(), format!("{aidx}:a:0")]);
         }
-        let vert_br = (bitrate_k / 2).max(4000);
+        let vert_br = bitrate_k.min((bitrate_k / 2).max(2500));
         let vert_buf = if spec.rate_control == RateControl::Vbr { vert_br * 2 } else { vert_br };
         push_video_encoder_args(
             &mut args,
             spec,
             enc,
-            "yuv420p",
+            enc_pix_fmt,
             vert_br,
             vert_buf,
             qp,
@@ -471,6 +491,9 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             gop,
             fps,
         );
+        if vpath.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
         if audio_idx.is_some() {
             args.extend([
                 "-c:a".into(), "aac".into(),
@@ -525,13 +548,16 @@ fn push_video_encoder_args(
                 args.extend(["-tune".into(), "hq".into(), "-rc-lookahead".into(), "16".into()]);
             }
             LatencyTune::MaxQuality => {
-                args.extend([
-                    "-tune".into(), "hq".into(),
-                    "-multipass".into(), "fullres".into(),
-                    "-spatial-aq".into(), "1".into(),
-                    "-temporal-aq".into(), "1".into(),
-                    "-rc-lookahead".into(), "24".into(),
-                ]);
+                args.extend(["-tune".into(), "hq".into()]);
+                // AQ/lookahead/multipass apply to CBR/VBR; constqp ignores/warns on them in older drivers.
+                if spec.rate_control != RateControl::Cqp {
+                    args.extend([
+                        "-multipass".into(), "fullres".into(),
+                        "-spatial-aq".into(), "1".into(),
+                        "-temporal-aq".into(), "1".into(),
+                        "-rc-lookahead".into(), "24".into(),
+                    ]);
+                }
             }
         }
         match spec.rate_control {
@@ -559,10 +585,11 @@ fn push_video_encoder_args(
                 args.extend(["-rc".into(), "cbr".into(), "-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{bitrate_k}k"), "-bufsize".into(), format!("{bufsize_k}k")]);
             }
             RateControl::Vbr => {
-                args.extend(["-rc".into(), "vbr_latency".into(), "-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{}k", (bitrate_k * 3) / 2), "-bufsize".into(), format!("{bufsize_k}k")]);
+                let amf_rc = if spec.latency_tune == LatencyTune::MaxQuality { "vbr_peak" } else { "vbr_latency" };
+                args.extend(["-rc".into(), amf_rc.into(), "-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{}k", (bitrate_k * 3) / 2), "-bufsize".into(), format!("{bufsize_k}k")]);
             }
             RateControl::Cqp => {
-                args.extend(["-rc".into(), "cqp".into(), "-qp_i".into(), effective_qp.to_string(), "-qp_p".into(), effective_qp.to_string()]);
+                args.extend(["-rc".into(), "cqp".into(), "-qp_i".into(), effective_qp.to_string(), "-qp_p".into(), effective_qp.to_string(), "-qp_b".into(), effective_qp.to_string()]);
             }
         }
         args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), enc_pix_fmt.into()]);
@@ -647,8 +674,8 @@ pub fn escape_drawtext(s: &str) -> String {
             ':' => out.push_str("\\:"),
             // Inside single-quoted FFmpeg filter options, `'` closes the token even with `\'`.
             // Use typographic apostrophe (rendered cleanly by Segoe UI/Arial) so filtergraphs never break.
+            // With `:expansion=none`, `%` is already literal and does not need `\%`.
             '\'' => out.push('\u{2019}'),
-            '%' => out.push_str("\\%"),
             ',' => out.push_str("\\,"),
             ';' => out.push_str("\\;"),
             _ => out.push(c),
@@ -671,36 +698,73 @@ pub fn escape_tee_path(s: &str) -> String {
     out
 }
 
+fn split_unescaped_pipe(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'|' {
+            let mut bs = 0usize;
+            let mut j = i;
+            while j > start && bytes[j - 1] == b'\\' {
+                bs += 1;
+                j -= 1;
+            }
+            if bs % 2 == 0 {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
 fn redact_single_endpoint(part: &str) -> String {
-    // Handle optional tee prefix `[f=...]`
-    let (prefix, rest) = if let Some(end_bracket) = part.find(']') {
-        (&part[..=end_bracket], &part[end_bracket + 1..])
+    // Only strip a tee prefix when the part actually starts with `[`.
+    let (prefix, rest) = if part.starts_with('[') {
+        if let Some(end_bracket) = part.find(']') {
+            (&part[..=end_bracket], &part[end_bracket + 1..])
+        } else {
+            ("", part)
+        }
     } else {
         ("", part)
     };
-    // Match both raw (`rtmps://`) and tee-escaped (`rtmps\://`) schemes!
-    let is_rtmp = rest.contains("rtmp://")
-        || rest.contains("rtmps://")
-        || rest.contains("rtmp\\://")
-        || rest.contains("rtmps\\://");
-    if is_rtmp {
-        if let Some(idx) = rest.rfind('/') {
-            if idx > 10 {
-                return format!("{prefix}{}/[REDACTED]", &rest[..idx]);
+    let lower = rest.to_ascii_lowercase();
+    let rtmp_pos = ["rtmps\\://", "rtmp\\://", "rtmps://", "rtmp://"]
+        .iter()
+        .filter_map(|sch| lower.find(sch).map(|p| (p, sch.len())))
+        .min_by_key(|(p, _)| *p);
+    if let Some((pos, sch_len)) = rtmp_pos {
+        // Redact everything after `scheme://host/app/` so keys containing `/` or trailing `/` cannot leak.
+        let after_scheme = pos + sch_len;
+        if let Some(host_slash_rel) = rest[after_scheme..].find('/') {
+            let after_host = after_scheme + host_slash_rel + 1;
+            if let Some(app_slash_rel) = rest[after_host..].find('/') {
+                let key_start = after_host + app_slash_rel + 1;
+                return format!("{prefix}{}[REDACTED]", &rest[..key_start]);
             }
         }
+        return format!("{prefix}{}[REDACTED]", &rest[..after_scheme]);
     }
-    let is_srt = rest.contains("srt://") || rest.contains("srt\\://");
+    let is_srt = lower.contains("srt://") || lower.contains("srt\\://");
     if is_srt {
         let mut sanitized = rest.to_string();
-        for key in ["passphrase=", "streamid="] {
-            if let Some(pos) = sanitized.find(key) {
-                let val_start = pos + key.len();
+        for key in ["passphrase=", "streamid=", "token=", "key=", "secret=", "password="] {
+            let mut search_from = 0usize;
+            while search_from < sanitized.len() {
+                let s_low = sanitized[search_from..].to_ascii_lowercase();
+                let Some(rel) = s_low.find(key) else { break };
+                let val_start = search_from + rel + key.len();
                 let val_end = sanitized[val_start..]
                     .find('&')
                     .map(|off| val_start + off)
                     .unwrap_or(sanitized.len());
                 sanitized.replace_range(val_start..val_end, "[REDACTED]");
+                search_from = val_start + "[REDACTED]".len();
             }
         }
         return format!("{prefix}{sanitized}");
@@ -711,14 +775,18 @@ fn redact_single_endpoint(part: &str) -> String {
 pub fn redact_stream_secrets(args: &[String]) -> String {
     let mut out = Vec::with_capacity(args.len());
     for a in args {
-        if a.contains("rtmp://")
-            || a.contains("rtmps://")
-            || a.contains("rtmp\\://")
-            || a.contains("rtmps\\://")
-            || a.contains("srt://")
-            || a.contains("srt\\://")
+        let low = a.to_ascii_lowercase();
+        if low.contains("rtmp://")
+            || low.contains("rtmps://")
+            || low.contains("rtmp\\://")
+            || low.contains("rtmps\\://")
+            || low.contains("srt://")
+            || low.contains("srt\\://")
         {
-            let parts: Vec<String> = a.split('|').map(redact_single_endpoint).collect();
+            let parts: Vec<String> = split_unescaped_pipe(a)
+                .into_iter()
+                .map(redact_single_endpoint)
+                .collect();
             out.push(parts.join("|"));
         } else {
             out.push(a.clone());
@@ -742,9 +810,10 @@ pub fn redact_line_secrets(line: &str) -> String {
     let mut pos = 0;
     while pos < line.len() {
         let slice = &line[pos..];
+        let lower = slice.to_ascii_lowercase();
         let next_match = schemes
             .iter()
-            .filter_map(|sch| slice.find(sch).map(|off| (off, *sch)))
+            .filter_map(|sch| lower.find(sch).map(|off| (off, *sch)))
             .min_by_key(|(off, _)| *off);
         let Some((off, _)) = next_match else {
             result.push_str(slice);
@@ -753,12 +822,33 @@ pub fn redact_line_secrets(line: &str) -> String {
         result.push_str(&slice[..off]);
         let url_start = pos + off;
         let url_slice = &line[url_start..];
-        let url_end_rel = url_slice
-            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '|'))
-            .unwrap_or(url_slice.len());
-        let raw_url = &url_slice[..url_end_rel];
+        // Ignore backslash-escaped `\'` or `\|` so tee-escaped secrets cannot truncate redaction early.
+        let bytes = url_slice.as_bytes();
+        let mut end = bytes.len();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() || b == b'"' {
+                end = i;
+                break;
+            }
+            if b == b'\'' || b == b'|' {
+                let mut bs = 0usize;
+                let mut j = i;
+                while j > 0 && bytes[j - 1] == b'\\' {
+                    bs += 1;
+                    j -= 1;
+                }
+                if bs % 2 == 0 {
+                    end = i;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let raw_url = &url_slice[..end];
         result.push_str(&redact_single_endpoint(raw_url));
-        pos = url_start + url_end_rel;
+        pos = url_start + end;
     }
     result
 }

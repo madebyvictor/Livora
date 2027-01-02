@@ -505,6 +505,7 @@ impl eframe::App for LivoraDesktopApp {
                         });
                         ui.menu_button(egui::RichText::new("Tools").color(STONE).size(11.5), |ui| {
                             for id in [
+                                livora_capture::PanelId::Health,
                                 livora_capture::PanelId::Presets,
                                 livora_capture::PanelId::Scenes,
                                 livora_capture::PanelId::Console,
@@ -619,17 +620,22 @@ impl eframe::App for LivoraDesktopApp {
             let sr = ctx.screen_rect();
             let t = 4.0_f32;
             let c = 12.0_f32;
+            let ne_c = 6.0_f32;
+            // Exclude top-right Close button hit area so resize corners never steal Close clicks.
             let zones = [
-                ("rz_n", egui::Rect::from_min_max(egui::pos2(sr.left() + c, sr.top()), egui::pos2(sr.right() - c, sr.top() + t)), egui::CursorIcon::ResizeVertical, egui::ResizeDirection::North),
+                ("rz_n", egui::Rect::from_min_max(egui::pos2(sr.left() + c, sr.top()), egui::pos2((sr.right() - 40.0).max(sr.left() + c), sr.top() + t)), egui::CursorIcon::ResizeVertical, egui::ResizeDirection::North),
                 ("rz_s", egui::Rect::from_min_max(egui::pos2(sr.left() + c, sr.bottom() - t), egui::pos2(sr.right() - c, sr.bottom())), egui::CursorIcon::ResizeVertical, egui::ResizeDirection::South),
                 ("rz_w", egui::Rect::from_min_max(egui::pos2(sr.left(), sr.top() + c), egui::pos2(sr.left() + t, sr.bottom() - c)), egui::CursorIcon::ResizeHorizontal, egui::ResizeDirection::West),
                 ("rz_e", egui::Rect::from_min_max(egui::pos2(sr.right() - t, sr.top() + c), egui::pos2(sr.right(), sr.bottom() - c)), egui::CursorIcon::ResizeHorizontal, egui::ResizeDirection::East),
                 ("rz_nw", egui::Rect::from_min_max(sr.left_top(), sr.left_top() + egui::vec2(c, c)), egui::CursorIcon::ResizeNwSe, egui::ResizeDirection::NorthWest),
-                ("rz_ne", egui::Rect::from_min_max(egui::pos2(sr.right() - c, sr.top()), egui::pos2(sr.right(), sr.top() + c)), egui::CursorIcon::ResizeNeSw, egui::ResizeDirection::NorthEast),
+                ("rz_ne", egui::Rect::from_min_max(egui::pos2(sr.right() - ne_c, sr.top()), egui::pos2(sr.right(), sr.top() + ne_c)), egui::CursorIcon::ResizeNeSw, egui::ResizeDirection::NorthEast),
                 ("rz_sw", egui::Rect::from_min_max(egui::pos2(sr.left(), sr.bottom() - c), egui::pos2(sr.left() + c, sr.bottom())), egui::CursorIcon::ResizeNeSw, egui::ResizeDirection::SouthWest),
                 ("rz_se", egui::Rect::from_min_max(sr.right_bottom() - egui::vec2(c, c), sr.right_bottom()), egui::CursorIcon::ResizeNwSe, egui::ResizeDirection::SouthEast),
             ];
             for (id_s, zrect, cursor, dir) in zones {
+                if zrect.width() <= 0.0 || zrect.height() <= 0.0 {
+                    continue;
+                }
                 egui::Area::new(egui::Id::new(id_s))
                     .order(egui::Order::Foreground)
                     .fixed_pos(zrect.min)
@@ -637,8 +643,8 @@ impl eframe::App for LivoraDesktopApp {
                         let (r, resp) = ui.allocate_exact_size(zrect.size(), egui::Sense::drag());
                         if id_s == "rz_se" {
                             ui.painter().line_segment(
-                                [r.left_bottom() + egui::vec2(3.0, -2.0), r.right_top() + egui::vec2(-2.0, 3.0)],
-                                egui::Stroke::new(1.0_f32, STONE),
+                                [r.left_bottom() + egui::vec2(5.0, -2.0), r.right_top() + egui::vec2(-2.0, 5.0)],
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 56, 56)),
                             );
                         }
                         if resp.hovered() {
@@ -902,6 +908,7 @@ impl eframe::App for LivoraDesktopApp {
                                 zoom_ratio: self.cam_zoom,
                             });
                         }
+                        let ev_max = ev_max.max(ev_min);
                         if ui.add(egui::Slider::new(&mut self.cam_ev, ev_min..=ev_max).text("EV")).changed() {
                             self.engine.as_ref().unwrap().send_control(ControlMessage::SetExposureComp {
                                 ev_steps: self.cam_ev,
@@ -1341,13 +1348,20 @@ impl eframe::App for LivoraDesktopApp {
         };
         ctx.request_repaint_after(std::time::Duration::from_millis(phone_delay_ms));
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.studio.flush_config();
+    }
 }
 
 fn render_guide_modal(ctx: &egui::Context, show_guide: &mut bool) {
+    let sr = ctx.screen_rect();
+    let modal_w = (sr.width() - 48.0).clamp(320.0, 520.0);
+    let modal_h = (sr.height() - 48.0).clamp(240.0, 440.0);
     egui::Window::new("User Guide")
         .collapsible(false)
         .resizable(false)
-        .fixed_size([520.0, 440.0])
+        .fixed_size([modal_w, modal_h])
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .frame(
             egui::Frame::none()

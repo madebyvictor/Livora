@@ -20,7 +20,9 @@ private const val TAG = "[LivoraReplayBuf]"
  */
 class ReplayBuffer(
     private val maxDurationMs: Long = 30_000L,
-    private val maxSizeBytes: Long = 80L * 1024 * 1024 // 80 MB
+    // Keep default heap footprint conservative (48 MB) so snapshot() + live encoding
+    // stay safely inside standard 192-256 MB Android app heaps without largeHeap.
+    private val maxSizeBytes: Long = 48L * 1024 * 1024
 ) {
     data class EncodedFrame(
         val data: ByteArray,
@@ -51,16 +53,17 @@ class ReplayBuffer(
         currentSizeBytes += frame.data.size
     }
 
-    /**
-     * Returns all buffered frames ordered oldest-first, then clears the buffer.
-     * Returns empty list if the oldest frame is beyond [stalenessWindowMs].
-     */
+    /** Returns the age in seconds of the oldest currently buffered frame. */
     @Synchronized
     fun bufferedSeconds(): Float {
         if (frames.isEmpty()) return 0f
         return ((SystemClock.elapsedRealtime() - frames.first().capturedAtMs).coerceAtLeast(0L)) / 1000f
     }
 
+    /**
+     * Returns all buffered frames ordered oldest-first, then clears the buffer.
+     * Returns empty list if the oldest frame is beyond [stalenessWindowMs].
+     */
     @Synchronized
     fun drainForFlush(stalenessWindowMs: Long = maxDurationMs): List<EncodedFrame> {
         if (frames.isEmpty()) return emptyList()

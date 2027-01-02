@@ -8,7 +8,7 @@ use cpal::{Sample, SampleFormat, Stream, StreamConfig};
 use parking_lot::Mutex;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -19,6 +19,22 @@ use tracing::{info, warn};
 extern "system" {
     fn timeBeginPeriod(u_period: u32) -> u32;
     fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+#[cfg(windows)]
+struct TimerPeriodGuard;
+#[cfg(windows)]
+impl TimerPeriodGuard {
+    fn new() -> Self {
+        unsafe { timeBeginPeriod(1); }
+        Self
+    }
+}
+#[cfg(windows)]
+impl Drop for TimerPeriodGuard {
+    fn drop(&mut self) {
+        unsafe { timeEndPeriod(1); }
+    }
 }
 
 const MIX_SR: u32 = 48_000;
@@ -37,6 +53,10 @@ pub struct PcAudioControls {
     desktop_peak_bits: AtomicU32,
     mic_peak_bits: AtomicU32,
     gate_open: AtomicBool,
+    desktop_overruns: AtomicU64,
+    mic_overruns: AtomicU64,
+    desktop_underruns: AtomicU64,
+    mic_underruns: AtomicU64,
 }
 
 impl Default for PcAudioControls {
@@ -50,19 +70,25 @@ impl Default for PcAudioControls {
             desktop_peak_bits: AtomicU32::new(0.0f32.to_bits()),
             mic_peak_bits: AtomicU32::new(0.0f32.to_bits()),
             gate_open: AtomicBool::new(true),
+            desktop_overruns: AtomicU64::new(0),
+            mic_overruns: AtomicU64::new(0),
+            desktop_underruns: AtomicU64::new(0),
+            mic_underruns: AtomicU64::new(0),
         }
     }
 }
 
 impl PcAudioControls {
     pub fn set_desktop_gain(&self, g: f32) {
-        self.desktop_gain_bits.store(g.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+        let safe = if g.is_finite() { g.clamp(0.0, 2.0) } else { 1.0 };
+        self.desktop_gain_bits.store(safe.to_bits(), Ordering::Relaxed);
     }
     pub fn desktop_gain(&self) -> f32 {
         f32::from_bits(self.desktop_gain_bits.load(Ordering::Relaxed))
     }
     pub fn set_mic_gain(&self, g: f32) {
-        self.mic_gain_bits.store(g.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+        let safe = if g.is_finite() { g.clamp(0.0, 2.0) } else { 1.0 };
+        self.mic_gain_bits.store(safe.to_bits(), Ordering::Relaxed);
     }
     pub fn mic_gain(&self) -> f32 {
         f32::from_bits(self.mic_gain_bits.load(Ordering::Relaxed))
@@ -93,6 +119,24 @@ impl PcAudioControls {
     }
     pub fn is_gate_open(&self) -> bool {
         self.gate_open.load(Ordering::Relaxed)
+    }
+    pub fn desktop_overruns(&self) -> u64 {
+        self.desktop_overruns.load(Ordering::Relaxed)
+    }
+    pub fn mic_overruns(&self) -> u64 {
+        self.mic_overruns.load(Ordering::Relaxed)
+    }
+    pub fn desktop_underruns(&self) -> u64 {
+        self.desktop_underruns.load(Ordering::Relaxed)
+    }
+    pub fn mic_underruns(&self) -> u64 {
+        self.mic_underruns.load(Ordering::Relaxed)
+    }
+    pub fn reset_counters(&self) {
+        self.desktop_overruns.store(0, Ordering::Relaxed);
+        self.mic_overruns.store(0, Ordering::Relaxed);
+        self.desktop_underruns.store(0, Ordering::Relaxed);
+        self.mic_underruns.store(0, Ordering::Relaxed);
     }
 }
 
@@ -128,6 +172,8 @@ pub struct PcAudioCapture {
     sink: Arc<Mutex<Option<PcmSinkCallback>>>,
     pub desktop_device_label: String,
     pub mic_device_label: String,
+    pub desktop_format_label: String,
+    pub mic_format_label: String,
     pub desktop_error: Option<String>,
     pub mic_error: Option<String>,
 }
@@ -162,26 +208,28 @@ impl PcAudioCapture {
 
         let mut desktop_device_label = String::new();
         let mut mic_device_label = String::new();
+        let mut desktop_format_label = String::new();
+        let mut mic_format_label = String::new();
         let mut desktop_error = None;
         let mut mic_error = None;
 
-        let chosen_out = if !desktop_device_name.trim().is_empty() {
-            let wanted = desktop_device_name.trim();
-            let exact = host.output_devices().ok().and_then(|mut it| {
-                it.find(|d| d.name().ok().as_deref() == Some(wanted))
-            });
-            if exact.is_some() {
-                exact
-            } else {
-                desktop_error = Some(format!("Saved output '{wanted}' not found; using default"));
-                host.default_output_device()
-            }
-        } else {
-            host.default_output_device()
-        };
-
         // On Windows WASAPI, calling build_input_stream on an output device captures loopback audio.
+        // Only resolve/validate output devices when desktop audio is enabled (prevents false errors).
         let desktop_stream = if enable_desktop {
+            let chosen_out = if !desktop_device_name.trim().is_empty() {
+                let wanted = desktop_device_name.trim();
+                let exact = host.output_devices().ok().and_then(|mut it| {
+                    it.find(|d| d.name().ok().as_deref() == Some(wanted))
+                });
+                if exact.is_some() {
+                    exact
+                } else {
+                    desktop_error = Some(format!("Saved output '{wanted}' not found; using default"));
+                    host.default_output_device()
+                }
+            } else {
+                host.default_output_device()
+            };
             match chosen_out {
                 Some(dev) => {
                     desktop_device_label = dev.name().unwrap_or_else(|_| "Default Output".into());
@@ -203,6 +251,7 @@ impl PcAudioCapture {
                                         desktop_error = Some(msg);
                                         None
                                     } else {
+                                        desktop_format_label = format!("{sr} Hz · {ch}ch · {fmt:?}");
                                         info!("[INFO] WASAPI loopback active: '{desktop_device_label}' ({sr}Hz {ch}ch)");
                                         Some(s)
                                     }
@@ -232,22 +281,21 @@ impl PcAudioCapture {
             None
         };
 
-        let chosen_in = if !mic_device_name.trim().is_empty() {
-            let wanted = mic_device_name.trim();
-            let exact = host.input_devices().ok().and_then(|mut it| {
-                it.find(|d| d.name().ok().as_deref() == Some(wanted))
-            });
-            if exact.is_some() {
-                exact
-            } else {
-                mic_error = Some(format!("Saved mic '{wanted}' not found; using default"));
-                host.default_input_device()
-            }
-        } else {
-            host.default_input_device()
-        };
-
         let mic_stream = if enable_mic {
+            let chosen_in = if !mic_device_name.trim().is_empty() {
+                let wanted = mic_device_name.trim();
+                let exact = host.input_devices().ok().and_then(|mut it| {
+                    it.find(|d| d.name().ok().as_deref() == Some(wanted))
+                });
+                if exact.is_some() {
+                    exact
+                } else {
+                    mic_error = Some(format!("Saved mic '{wanted}' not found; using default"));
+                    host.default_input_device()
+                }
+            } else {
+                host.default_input_device()
+            };
             match chosen_in {
                 Some(dev) => {
                     mic_device_label = dev.name().unwrap_or_else(|_| "Default Mic".into());
@@ -269,6 +317,7 @@ impl PcAudioCapture {
                                         mic_error = Some(msg);
                                         None
                                     } else {
+                                        mic_format_label = format!("{sr} Hz · {ch}ch · {fmt:?}");
                                         info!("[INFO] PC mic active: '{mic_device_label}' ({sr}Hz {ch}ch)");
                                         Some(s)
                                     }
@@ -298,6 +347,8 @@ impl PcAudioCapture {
             None
         };
 
+        let desktop_active = desktop_stream.is_some();
+        let mic_active = mic_stream.is_some();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop_flag);
         let sink: Arc<Mutex<Option<PcmSinkCallback>>> = Arc::new(Mutex::new(None));
@@ -308,12 +359,15 @@ impl PcAudioCapture {
             .name("livora-pc-audio-mix".to_string())
             .spawn(move || {
                 #[cfg(windows)]
-                unsafe {
-                    timeBeginPeriod(1);
-                }
+                let _timer_guard = TimerPeriodGuard::new();
                 let mut pcm_bytes = vec![0u8; CHUNK_FRAMES * MIX_CH * 2];
                 let mut gate_gain = 1.0f32;
                 let mut gate_hold_secs = 0.0f32;
+                let mut gate_is_open = true;
+                let mut smooth_d_gain = ctrl_thread.desktop_gain();
+                let mut smooth_m_gain = ctrl_thread.mic_gain();
+                let mut desk_seen_audio = false;
+                let mut mic_seen_audio = false;
                 // 1-pole 80 Hz high-pass filter state per mic channel (cuts fan/desk rumble)
                 let hp_alpha = 1.0_f32 / (1.0 + (2.0 * std::f32::consts::PI * 80.0 / MIX_SR as f32));
                 let mut hp_prev_in = [0.0f32; 2];
@@ -331,7 +385,6 @@ impl PcAudioCapture {
                     let dt_secs = tick_now.duration_since(last_iter).as_secs_f32().clamp(0.005, 0.25);
                     last_iter = tick_now;
                     next_tick += interval;
-                    // Resync cleanly if OS stalled far behind (>100ms) instead of bursting
                     if tick_now > next_tick + Duration::from_millis(100) {
                         next_tick = tick_now + interval;
                     }
@@ -340,81 +393,109 @@ impl PcAudioCapture {
                     let max_occ = (MIX_SR as usize * MIX_CH * 120) / 1000;
                     let trim_to = (MIX_SR as usize * MIX_CH * 40) / 1000;
                     let d_occ = desk_cons.occupied_len();
+                    if d_occ > 0 {
+                        desk_seen_audio = true;
+                    }
                     if d_occ > max_occ {
                         desk_cons.skip((d_occ - trim_to) & !1);
+                        ctrl_thread.desktop_overruns.fetch_add(1, Ordering::Relaxed);
+                    } else if d_occ == 0 {
+                        // Windows WASAPI loopback sends ZERO callbacks during silence; do not count silence as underrun.
+                        desk_seen_audio = false;
+                    } else if desk_active && desk_seen_audio && d_occ < CHUNK_FRAMES * MIX_CH {
+                        ctrl_thread.desktop_underruns.fetch_add(1, Ordering::Relaxed);
                     }
                     let m_occ = mic_cons.occupied_len();
+                    if m_occ > 0 {
+                        mic_seen_audio = true;
+                    }
                     if m_occ > max_occ {
                         mic_cons.skip((m_occ - trim_to) & !1);
+                        ctrl_thread.mic_overruns.fetch_add(1, Ordering::Relaxed);
+                    } else if mic_active && mic_seen_audio && m_occ < CHUNK_FRAMES * MIX_CH {
+                        ctrl_thread.mic_underruns.fetch_add(1, Ordering::Relaxed);
                     }
 
-                    let d_gain = if ctrl_thread.desktop_muted() {
+                    let target_d_gain = if ctrl_thread.desktop_muted() {
                         0.0
                     } else {
                         ctrl_thread.desktop_gain()
                     };
-                    let m_gain = if ctrl_thread.mic_muted() {
+                    let target_m_gain = if ctrl_thread.mic_muted() {
                         0.0
                     } else {
                         ctrl_thread.mic_gain()
                     };
-                    let gate_thresh = 10.0f32.powf(ctrl_thread.noise_gate_db() / 20.0);
+                    let gate_open_thresh = 10.0f32.powf(ctrl_thread.noise_gate_db() / 20.0);
+                    let gate_close_thresh = gate_open_thresh * 0.707; // 3 dB hysteresis stops chatter
 
                     let mut d_peak = 0.0f32;
-                    let mut m_raw_peak = 0.0f32;
+                    let mut m_hp_peak = 0.0f32;
                     let mut m_out_peak = 0.0f32;
 
                     let mut desk_chunk = [0.0f32; CHUNK_FRAMES * MIX_CH];
                     let mut mic_chunk = [0.0f32; CHUNK_FRAMES * MIX_CH];
-                    for i in 0..(CHUNK_FRAMES * MIX_CH) {
-                        let ds = desk_cons.try_pop().unwrap_or(0.0);
-                        let ms = mic_cons.try_pop().unwrap_or(0.0);
-                        desk_chunk[i] = ds;
-                        mic_chunk[i] = ms;
-                        let dp = (ds * d_gain).abs();
-                        if dp > d_peak {
-                            d_peak = dp;
+                    for f in 0..CHUNK_FRAMES {
+                        let l_idx = f * 2;
+                        let r_idx = l_idx + 1;
+                        desk_chunk[l_idx] = desk_cons.try_pop().unwrap_or(0.0);
+                        desk_chunk[r_idx] = desk_cons.try_pop().unwrap_or(0.0);
+                        let raw_ml = mic_cons.try_pop().unwrap_or(0.0);
+                        let raw_mr = mic_cons.try_pop().unwrap_or(0.0);
+                        // Apply 80 Hz HPF BEFORE noise gate peak measurement so fan/desk rumble won't open the gate.
+                        if mic_high_pass {
+                            let yl = hp_alpha * (hp_prev_out[0] + raw_ml - hp_prev_in[0]);
+                            hp_prev_in[0] = raw_ml;
+                            hp_prev_out[0] = yl;
+                            let yr = hp_alpha * (hp_prev_out[1] + raw_mr - hp_prev_in[1]);
+                            hp_prev_in[1] = raw_mr;
+                            hp_prev_out[1] = yr;
+                            mic_chunk[l_idx] = yl;
+                            mic_chunk[r_idx] = yr;
+                        } else {
+                            mic_chunk[l_idx] = raw_ml;
+                            mic_chunk[r_idx] = raw_mr;
                         }
-                        let mp = ms.abs();
-                        if mp > m_raw_peak {
-                            m_raw_peak = mp;
+                        let mp = mic_chunk[l_idx].abs().max(mic_chunk[r_idx].abs());
+                        if mp > m_hp_peak {
+                            m_hp_peak = mp;
                         }
                     }
 
-                    // Time-based stereo-symmetric noise gate (zero L/R asymmetry or clicks)
-                    if m_raw_peak >= gate_thresh {
+                    // Time-based stereo-symmetric noise gate with 3 dB hysteresis (zero L/R asymmetry or chatter)
+                    let gate_disabled = ctrl_thread.noise_gate_db() <= -79.0;
+                    let trig = if gate_is_open { gate_close_thresh } else { gate_open_thresh };
+                    if m_hp_peak >= trig {
                         gate_hold_secs = 0.16;
                     } else {
                         gate_hold_secs = (gate_hold_secs - dt_secs).max(0.0);
                     }
-                    let gate_is_open = gate_hold_secs > 0.0 || ctrl_thread.noise_gate_db() <= -79.0;
+                    gate_is_open = gate_hold_secs > 0.0 || gate_disabled;
                     ctrl_thread.gate_open.store(gate_is_open, Ordering::Relaxed);
                     let target_gate = if gate_is_open { 1.0 } else { 0.0 };
                     let coeff = if gate_is_open { 0.012 } else { 0.0012 };
 
                     for f in 0..CHUNK_FRAMES {
                         gate_gain += (target_gate - gate_gain) * coeff;
+                        // Smooth per-sample gain/mute ramp (~4 ms) eliminates zipper clicks on slider drags.
+                        smooth_d_gain += (target_d_gain - smooth_d_gain) * 0.008;
+                        smooth_m_gain += (target_m_gain - smooth_m_gain) * 0.008;
                         let l_idx = f * 2;
                         let r_idx = l_idx + 1;
-                        let (raw_ml, raw_mr) = if mic_high_pass {
-                            let yl = hp_alpha * (hp_prev_out[0] + mic_chunk[l_idx] - hp_prev_in[0]);
-                            hp_prev_in[0] = mic_chunk[l_idx];
-                            hp_prev_out[0] = yl;
-                            let yr = hp_alpha * (hp_prev_out[1] + mic_chunk[r_idx] - hp_prev_in[1]);
-                            hp_prev_in[1] = mic_chunk[r_idx];
-                            hp_prev_out[1] = yr;
-                            (yl, yr)
-                        } else {
-                            (mic_chunk[l_idx], mic_chunk[r_idx])
-                        };
-                        let ml = raw_ml * m_gain * gate_gain;
-                        let mr = raw_mr * m_gain * gate_gain;
+                        let dl = desk_chunk[l_idx] * smooth_d_gain;
+                        let dr = desk_chunk[r_idx] * smooth_d_gain;
+                        let dp = dl.abs().max(dr.abs());
+                        if dp > d_peak {
+                            d_peak = dp;
+                        }
+                        let ml = mic_chunk[l_idx] * smooth_m_gain * gate_gain;
+                        let mr = mic_chunk[r_idx] * smooth_m_gain * gate_gain;
                         let mp = ml.abs().max(mr.abs());
                         if mp > m_out_peak {
                             m_out_peak = mp;
                         }
-                        for (idx, ms) in [(l_idx, ml), (r_idx, mr)] {
-                            let mixed = soft_limit(desk_chunk[idx] * d_gain + ms);
+                        for (idx, mixed_raw) in [(l_idx, dl + ml), (r_idx, dr + mr)] {
+                            let mixed = soft_limit(mixed_raw);
                             let s16 = (mixed * 32767.0).clamp(-32768.0, 32767.0) as i16;
                             let bytes = s16.to_le_bytes();
                             pcm_bytes[idx * 2] = bytes[0];
@@ -432,13 +513,11 @@ impl PcAudioCapture {
                     let next_m = if m_out_peak >= prev_m { m_out_peak } else { prev_m * decay };
                     ctrl_thread.mic_peak_bits.store(next_m.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
 
-                    if let Some(ref cb) = *sink_thread.lock() {
+                    // Clone Arc outside the mutex so slow callbacks never contend with set_sink().
+                    let cb_opt = sink_thread.lock().clone();
+                    if let Some(cb) = cb_opt {
                         cb(&pcm_bytes);
                     }
-                }
-                #[cfg(windows)]
-                unsafe {
-                    timeEndPeriod(1);
                 }
             })
             .ok();
@@ -452,6 +531,8 @@ impl PcAudioCapture {
             sink,
             desktop_device_label,
             mic_device_label,
+            desktop_format_label,
+            mic_format_label,
             desktop_error,
             mic_error,
         }
@@ -509,6 +590,14 @@ where
     T: Sample + cpal::SizedSample,
     f32: cpal::FromSample<T>,
 {
+    let mut stereo_buf: Vec<f32> = Vec::with_capacity(4096);
+    let mut resamp_buf: Vec<f32> = Vec::with_capacity(4096);
+    // Stateful linear resampler phase & previous stereo frame eliminate 100 Hz callback boundary clicks.
+    let mut rs_pos: f64 = 0.0;
+    let mut rs_prev: [f32; 2] = [0.0, 0.0];
+    let mut rs_primed = false;
+    let ratio = src_sr as f64 / MIX_SR as f64;
+
     dev.build_input_stream(
         cfg,
         move |data: &[T], _| {
@@ -516,32 +605,31 @@ where
                 return;
             }
             let frames = data.len() / src_ch;
-            let mut stereo = Vec::with_capacity(frames * MIX_CH);
+            stereo_buf.clear();
             for f in 0..frames {
                 let base = f * src_ch;
-                // Proper surround (7.1 / 5.1 / quad) downmix preserving Center dialogue and all rear/side channels.
-                // Do not hard-clamp here so downstream `soft_limit()` handles peaks smoothly.
+                // Normalized surround (7.1 / 5.1 / quad) downmix preserving Center dialogue without limiter pumping.
                 let (l, r) = if src_ch >= 8 {
-                    let fl = f32::from_sample(data[base]);
-                    let fr = f32::from_sample(data[base + 1]);
-                    let c = f32::from_sample(data[base + 2]) * 0.707;
-                    let rl = f32::from_sample(data[base + 4]) * 0.4;
-                    let rr = f32::from_sample(data[base + 5]) * 0.4;
-                    let sl = f32::from_sample(data[base + 6]) * 0.4;
-                    let sr = f32::from_sample(data[base + 7]) * 0.4;
+                    let fl = f32::from_sample(data[base]) * 0.70;
+                    let fr = f32::from_sample(data[base + 1]) * 0.70;
+                    let c = f32::from_sample(data[base + 2]) * 0.50;
+                    let rl = f32::from_sample(data[base + 4]) * 0.30;
+                    let rr = f32::from_sample(data[base + 5]) * 0.30;
+                    let sl = f32::from_sample(data[base + 6]) * 0.30;
+                    let sr = f32::from_sample(data[base + 7]) * 0.30;
                     (fl + c + rl + sl, fr + c + rr + sr)
                 } else if src_ch >= 6 {
-                    let fl = f32::from_sample(data[base]);
-                    let fr = f32::from_sample(data[base + 1]);
-                    let c = f32::from_sample(data[base + 2]) * 0.707;
-                    let sl = f32::from_sample(data[base + 4]) * 0.5;
-                    let sr = f32::from_sample(data[base + 5]) * 0.5;
+                    let fl = f32::from_sample(data[base]) * 0.75;
+                    let fr = f32::from_sample(data[base + 1]) * 0.75;
+                    let c = f32::from_sample(data[base + 2]) * 0.53;
+                    let sl = f32::from_sample(data[base + 4]) * 0.37;
+                    let sr = f32::from_sample(data[base + 5]) * 0.37;
                     (fl + c + sl, fr + c + sr)
                 } else if src_ch >= 4 {
-                    let fl = f32::from_sample(data[base]);
-                    let fr = f32::from_sample(data[base + 1]);
-                    let rl = f32::from_sample(data[base + 2]) * 0.5;
-                    let rr = f32::from_sample(data[base + 3]) * 0.5;
+                    let fl = f32::from_sample(data[base]) * 0.75;
+                    let fr = f32::from_sample(data[base + 1]) * 0.75;
+                    let rl = f32::from_sample(data[base + 2]) * 0.50;
+                    let rr = f32::from_sample(data[base + 3]) * 0.50;
                     (fl + rl, fr + rr)
                 } else {
                     let lv = f32::from_sample(data[base]);
@@ -552,13 +640,36 @@ where
                     };
                     (lv, rv)
                 };
-                stereo.push(l);
-                stereo.push(r);
+                stereo_buf.push(l);
+                stereo_buf.push(r);
             }
-            let out = if src_sr != MIX_SR && frames >= 2 {
-                resample_linear_stereo(&stereo, src_sr, MIX_SR)
+            let out: &[f32] = if src_sr != MIX_SR && frames >= 1 {
+                resamp_buf.clear();
+                if !rs_primed {
+                    rs_prev = [stereo_buf[0], stereo_buf[1]];
+                    rs_primed = true;
+                }
+                while rs_pos < frames as f64 {
+                    let idx_f = rs_pos.floor();
+                    let frac = (rs_pos - idx_f) as f32;
+                    let (a_l, a_r) = if idx_f < 1.0 {
+                        (rs_prev[0], rs_prev[1])
+                    } else {
+                        let i = (idx_f as usize - 1).min(frames - 1) * 2;
+                        (stereo_buf[i], stereo_buf[i + 1])
+                    };
+                    let b_idx = (idx_f as usize).min(frames - 1) * 2;
+                    let (b_l, b_r) = (stereo_buf[b_idx], stereo_buf[b_idx + 1]);
+                    resamp_buf.push(a_l + (b_l - a_l) * frac);
+                    resamp_buf.push(a_r + (b_r - a_r) * frac);
+                    rs_pos += ratio;
+                }
+                rs_pos -= frames as f64;
+                let last = (frames - 1) * 2;
+                rs_prev = [stereo_buf[last], stereo_buf[last + 1]];
+                &resamp_buf
             } else {
-                stereo
+                &stereo_buf
             };
             let mut p = prod.lock();
             let max_even = p.vacant_len() & !1;
@@ -572,31 +683,13 @@ where
     )
 }
 
-fn resample_linear_stereo(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    let src_frames = input.len() / 2;
-    if src_frames < 2 {
-        return input.to_vec();
-    }
-    let ratio = src_rate as f64 / dst_rate as f64;
-    let dst_frames = ((src_frames as f64) / ratio).round().max(1.0) as usize;
-    let mut out = Vec::with_capacity(dst_frames * 2);
-    for i in 0..dst_frames {
-        let pos = i as f64 * ratio;
-        let idx = (pos.floor() as usize).min(src_frames - 1);
-        let next = (idx + 1).min(src_frames - 1);
-        let frac = (pos - idx as f64) as f32;
-        out.push(input[idx * 2] * (1.0 - frac) + input[next * 2] * frac);
-        out.push(input[idx * 2 + 1] * (1.0 - frac) + input[next * 2 + 1] * frac);
-    }
-    out
-}
-
+/// C1-smooth soft limiter (slope is exactly 1.0 at |x| = 0.95, zero hard knee clicks).
 #[inline]
 fn soft_limit(x: f32) -> f32 {
     if x > 0.95 {
-        0.95 + (x - 0.95).tanh() * 0.05
+        0.95 + ((x - 0.95) / 0.05).tanh() * 0.05
     } else if x < -0.95 {
-        -0.95 + (x + 0.95).tanh() * 0.05
+        -0.95 + ((x + 0.95) / 0.05).tanh() * 0.05
     } else {
         x
     }

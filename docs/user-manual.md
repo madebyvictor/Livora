@@ -8,7 +8,7 @@ Free, ad-free, watermark-free **Android + Windows** USB/LAN capture card and str
 
 | Feature | Status | Notes |
 |---|---|---|
-| **Livora PC Studio (AAA / Multiplayer PC Streaming)** | **Implemented (Phase 5)** | Direct Windows PC capture & streaming with no OBS needed: **`Entire Screen`** or isolated **`Single Window`** preview (`PrintWindow` `PW_RENDERFULLCONTENT` + cloaked/overlay filter), unified **10-panel** hold-and-drag workspace (**siblings smoothly slide apart** for live drop slots, drag past window edge or onto top pill for **standalone OS windows**), **60–144 Hz micro-animations** (panel reflow glide, sliding tab underline, smooth pill hover & meter decay), sharp **1080p / Native 1:1 `BitBlt` preview** (up to 60 fps), probed **H.264 / HEVC / AV1**, **30–240 fps**, **1.5–150 Mbps**, **CBR / VBR / CQP**, **P1–P7**, **DXGI `ddagrab` `nv12`**, exact **BT.709/BT.601** matrix conversion, **MKV/MP4/MOV**, **128–320k AAC**, WASAPI Loopback + Mic mixer with Noise Gate, DPAPI-encrypted keys, **3s Quality Test**, and Low-RAM Game Mode (`F9`). Requires `ffmpeg`. |
+| **Livora PC Studio (AAA / Multiplayer PC Streaming)** | **Implemented (Sprint 3 + Stream Health)** | Direct Windows PC capture & streaming with no OBS needed: **`Entire Screen`** (zero-copy GPU **`DXGI ddagrab`**, 60–240 fps) or isolated **`Single Window`** (**`PrintWindow` live-switch pipe** — zero black title bars, OLED fallback slate when closed, 0 ms live source switching), unified **11-panel** hold-and-drag workspace including dedicated **`Stream Health`** telemetry and filtered timestamped **`Console Log`** (rotating `%APPDATA%\Livora\pc_studio.log`), sharp **1080p / Native 1:1** preview, probed **H.264 / HEVC / AV1**, **CBR / VBR / CQP**, **P1–P7**, WASAPI Loopback + Mic mixer with Noise Gate / 80 Hz HPF / 7.1 downmix, DPAPI-encrypted keys, optional **Text/PNG Overlays**, **Dual-Canvas 9:16**, **60s Replay** (`Ctrl+Shift+F10`), and Low-RAM Game Mode (`F9`). Requires `ffmpeg`. |
 | **USB Plug-and-Play Capture Card (`livora-desktop`)** | Ready (needs tools/compile) | Auto-detects phone, installs bundled APK if present, runs `adb reverse`, auto-launches app, clean full-bleed preview |
 | **Game + Mic Separate Audio (PC)** | Ready (Android 10+ for Game audio) | Independent WASAPI volume sliders, mute toggles, and real peak meters on PC |
 | **OBS Studio (Window / Game Capture)** | **Works today** | Use clean full-bleed Capture Card view (`Tab` hides panel, `H` hides HUD) |
@@ -182,7 +182,7 @@ Keep total control during BGMI, Free Fire, CODM, or any mobile game without leav
 6. Tap the button to open the 3×3 control panel (**tap anywhere outside to close it**):
    - **Mic / Mic off**: Zero-latency microphone silence.
    - **Game Audio / Audio off**: Mutes game audio sent to viewers/PC (**you still hear the game in your own headphones**).
-   - **Clip**: Saves up to the last **30 seconds / 80 MB** (video-only) highlight clip in the background.
+   - **Clip**: Saves up to the last **30 seconds / 48 MB** (video-only) highlight clip in the background.
    - **Pause / Resume**: Displays a clean **`STREAM PAUSED / BE RIGHT BACK`** OLED slate and mutes both audio tracks while you type passwords, read OTPs, or answer a call.
    - **Stats / Stats on**: Toggles a **touch-passthrough** telemetry strip (`time · Mbps · FPS · battery °C`).
    - **Chat / Chat on**: Opens your floating translucent YouTube, Kick, or Twitch live chat.
@@ -198,7 +198,7 @@ Keep total control during BGMI, Free Fire, CODM, or any mobile game without leav
   - **Record MP4 (0% CPU)**: Remuxes raw video stream (`-c:v copy`) + mixed Game/Mic 192 kbps AAC-LC audio directly to `%USERPROFILE%\Videos\Livora\`.
   - **Save 60s Clip (`Ctrl+Shift+F9`)**: Exports up to the last 60 seconds aligned to a clean keyframe with synchronized mixed Game/Mic audio (falls back to video-only if no audio arrived).
 - **Android Phone:**
-  - Toggle **Local Recording** on the config screen, or tap **`Clip`** while live to save clips to app-private recordings storage (**full recordings include mixed AAC audio**; instant clips are **up to 30s / 80 MB, video-only**).
+  - Toggle **Local Recording** on the config screen, or tap **`Clip`** while live to save clips to app-private recordings storage (**full recordings include mixed AAC audio**; instant clips are **up to 30s / 48 MB, video-only**).
 
 ---
 

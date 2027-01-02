@@ -140,7 +140,7 @@ pub fn locate_adb() -> Option<PathBuf> {
         }
     }
 
-    if probe_adb_on_path() {
+    if probe_adb_on_path().await {
         return Some(PathBuf::from("adb"));
     }
 
@@ -160,17 +160,20 @@ pub fn locate_bundled_apk() -> Option<PathBuf> {
     None
 }
 
-fn probe_adb_on_path() -> bool {
-    let mut cmd = std::process::Command::new("adb");
+async fn probe_adb_on_path() -> bool {
+    let mut cmd = Command::new("adb");
     cmd.arg("version")
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    tokio::time::timeout(Duration::from_secs(3), cmd.status())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 async fn run_adb(adb: &Path, args: &[&str]) -> Result<String, String> {
@@ -259,7 +262,9 @@ pub async fn run_usb_watcher(
     let mut prepared_serial: Option<String> = None;
     let mut reverse_check_tick: u32 = 0;
     let mut missing_tunnel_strikes: u32 = 0;
-    let mut cached_adb: Option<PathBuf> = locate_adb();
+    let mut install_attempts: u32 = 0;
+    let mut install_failed_serial: Option<String> = None;
+    let mut cached_adb: Option<PathBuf> = locate_adb().await;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -268,6 +273,8 @@ pub async fn run_usb_watcher(
 
         if !*enabled_rx.borrow() {
             prepared_serial = None;
+            reverse_check_tick = 0;
+            missing_tunnel_strikes = 0;
             let _ = status_tx.send_if_modified(|s| {
                 if *s != UsbDeviceState::Disabled {
                     *s = UsbDeviceState::Disabled;
@@ -277,13 +284,13 @@ pub async fn run_usb_watcher(
                 }
             });
             tokio::select! {
-                _ = shutdown_rx.changed() => continue,
-                _ = enabled_rx.changed() => continue,
+                r = shutdown_rx.changed() => { if r.is_err() { return; } continue; },
+                r = enabled_rx.changed() => { if r.is_err() { return; } continue; },
             }
         }
 
         if cached_adb.is_none() {
-            cached_adb = locate_adb();
+            cached_adb = locate_adb().await;
         }
         let Some(adb_path) = cached_adb.clone() else {
             let _ = status_tx.send_if_modified(|s| {
@@ -296,8 +303,8 @@ pub async fn run_usb_watcher(
             });
             tokio::select! {
                 _ = tokio::time::sleep(POLL_INTERVAL_NO_ADB) => {},
-                _ = shutdown_rx.changed() => {},
-                _ = enabled_rx.changed() => {},
+                r = shutdown_rx.changed() => { if r.is_err() { return; } },
+                r = enabled_rx.changed() => { if r.is_err() { return; } },
             }
             continue;
         };
@@ -307,13 +314,18 @@ pub async fn run_usb_watcher(
             Ok(text) => parse_adb_devices(&text),
             Err(e) => {
                 warn!("[WARN] adb devices failed: {e}");
-                cached_adb = None;
-                prepared_serial = None;
+                // Keep prepared_serial on transient timeout if we already have an active device tunnel.
+                if !e.contains("timed out") {
+                    cached_adb = None;
+                    prepared_serial = None;
+                    reverse_check_tick = 0;
+                    missing_tunnel_strikes = 0;
+                }
                 let _ = status_tx.send(UsbDeviceState::Error { message: e });
                 tokio::select! {
                     _ = tokio::time::sleep(POLL_INTERVAL_NO_ADB) => {},
-                    _ = shutdown_rx.changed() => {},
-                    _ = enabled_rx.changed() => {},
+                    r = shutdown_rx.changed() => { if r.is_err() { return; } },
+                    r = enabled_rx.changed() => { if r.is_err() { return; } },
                 }
                 continue;
             }
@@ -323,6 +335,8 @@ pub async fn run_usb_watcher(
             prepared_serial = None;
             reverse_check_tick = 0;
             missing_tunnel_strikes = 0;
+            install_attempts = 0;
+            install_failed_serial = None;
             let _ = status_tx.send_if_modified(|s| {
                 if *s != UsbDeviceState::WaitingForPhone {
                     *s = UsbDeviceState::WaitingForPhone;
@@ -333,8 +347,8 @@ pub async fn run_usb_watcher(
             });
             tokio::select! {
                 _ = tokio::time::sleep(POLL_INTERVAL_IDLE) => {},
-                _ = shutdown_rx.changed() => {},
-                _ = enabled_rx.changed() => {},
+                r = shutdown_rx.changed() => { if r.is_err() { return; } },
+                r = enabled_rx.changed() => { if r.is_err() { return; } },
             }
             continue;
         }
@@ -355,6 +369,8 @@ pub async fn run_usb_watcher(
         match first.status.as_str() {
             "unauthorized" => {
                 prepared_serial = None;
+                reverse_check_tick = 0;
+                missing_tunnel_strikes = 0;
                 let next = UsbDeviceState::Unauthorized {
                     serial: first.serial.clone(),
                 };
@@ -424,28 +440,37 @@ pub async fn run_usb_watcher(
                     let mut pkg = detect_installed_package(&adb_path, &serial).await;
                     if pkg.is_none() {
                         if let Some(apk_path) = locate_bundled_apk() {
-                            let _ = status_tx.send(UsbDeviceState::InstallingApk {
-                                serial: serial.clone(),
-                            });
-                            let apk_str = apk_path.to_string_lossy().to_string();
-                            match run_adb(&adb_path, &["-s", &serial, "install", "-r", &apk_str])
-                                .await
-                            {
-                                Ok(_) => {
-                                    info!("[INFO] Installed bundled APK on {serial}");
-                                    pkg = detect_installed_package(&adb_path, &serial).await;
-                                }
-                                Err(e) => {
-                                    warn!("[WARN] APK install failed on {serial}: {e}");
-                                    let _ = status_tx.send(UsbDeviceState::Error {
-                                        message: format!("APK install failed: {e}"),
-                                    });
-                                    tokio::select! {
-                                        _ = tokio::time::sleep(POLL_INTERVAL_CONNECTED) => {},
-                                        _ = shutdown_rx.changed() => {},
-                                        _ = enabled_rx.changed() => {},
+                            if install_failed_serial.as_deref() != Some(serial.as_str()) {
+                                install_attempts = 0;
+                                install_failed_serial = Some(serial.clone());
+                            }
+                            if install_attempts < 3 {
+                                install_attempts += 1;
+                                let _ = status_tx.send(UsbDeviceState::InstallingApk {
+                                    serial: serial.clone(),
+                                });
+                                let apk_str = apk_path.to_string_lossy().to_string();
+                                match run_adb(&adb_path, &["-s", &serial, "install", "-r", &apk_str])
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        info!("[INFO] Installed bundled APK on {serial}");
+                                        install_attempts = 0;
+                                        install_failed_serial = None;
+                                        pkg = detect_installed_package(&adb_path, &serial).await;
                                     }
-                                    continue;
+                                    Err(e) => {
+                                        warn!("[WARN] APK install failed on {serial} ({install_attempts}/3): {e}");
+                                        let _ = status_tx.send(UsbDeviceState::Error {
+                                            message: format!("APK install failed ({install_attempts}/3): {e}"),
+                                        });
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+                                            r = shutdown_rx.changed() => { if r.is_err() { return; } },
+                                            r = enabled_rx.changed() => { if r.is_err() { return; } },
+                                        }
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -460,8 +485,8 @@ pub async fn run_usb_watcher(
                         let _ = status_tx.send(UsbDeviceState::Error { message: e });
                         tokio::select! {
                             _ = tokio::time::sleep(POLL_INTERVAL_CONNECTED) => {},
-                            _ = shutdown_rx.changed() => {},
-                            _ = enabled_rx.changed() => {},
+                            r = shutdown_rx.changed() => { if r.is_err() { return; } },
+                            r = enabled_rx.changed() => { if r.is_err() { return; } },
                         }
                         continue;
                     }
@@ -488,8 +513,21 @@ pub async fn run_usb_watcher(
                     });
                 }
             }
-            _ => {
+            other => {
                 prepared_serial = None;
+                reverse_check_tick = 0;
+                missing_tunnel_strikes = 0;
+                let _ = status_tx.send_if_modified(|s| {
+                    let next = UsbDeviceState::Error {
+                        message: format!("USB device in unexpected state: {other}"),
+                    };
+                    if *s != next {
+                        *s = next;
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
         }
 
@@ -500,8 +538,8 @@ pub async fn run_usb_watcher(
         };
         tokio::select! {
             _ = tokio::time::sleep(delay) => {},
-            _ = shutdown_rx.changed() => {},
-            _ = enabled_rx.changed() => {},
+            r = shutdown_rx.changed() => { if r.is_err() { return; } },
+            r = enabled_rx.changed() => { if r.is_err() { return; } },
         }
     }
 }

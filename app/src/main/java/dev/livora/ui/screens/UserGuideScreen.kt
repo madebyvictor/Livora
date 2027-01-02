@@ -98,7 +98,7 @@ fun UserGuideScreen(onBack: () -> Unit) {
             )
             GuideSection(
                 title = "2. Single-App Privacy Mode",
-                body = "When Android asks what to share, choose 'A single app' and pick your game. Notifications, chats, and home screens stay hidden. Livora resizes cleanly between portrait and landscape automatically."
+                body = "When Android asks what to share, choose 'A single app' and pick your game. Notifications, chats, and home screens stay hidden. In USB/LAN PC capture mode, Livora resizes cleanly between portrait and landscape automatically; direct RTMP keeps a fixed 16:9 canvas for YouTube, Kick, and Twitch compatibility."
             )
             GuideSection(
                 title = "3. Crisp Stereo Audio (Bluetooth Headphones)",
@@ -106,7 +106,7 @@ fun UserGuideScreen(onBack: () -> Unit) {
             )
             GuideSection(
                 title = "4. Codec, FPS & Bitrate",
-                body = "H.264 gives maximum compatibility across all devices. HEVC (H.265) delivers sharper detail at lower bitrate and keeps the phone cooler on long sessions. Frame rate options (30, 60, 90, 120) follow your device hardware. For USB capture, 30 to 45 Mbps is ideal for most games; 60 to 100 Mbps is available for flagship hardware."
+                body = "In USB/LAN PC capture mode, H.264 gives maximum compatibility while HEVC (H.265) delivers sharper detail at lower bitrate and supports 30, 60, 90, or 120 fps depending on your phone hardware (30 to 45 Mbps ideal; up to 100 Mbps for flagship hardware). Direct RTMP locks H.264 and max 60 fps for platform compatibility."
             )
             GuideSection(
                 title = "5. Power Modes",
@@ -118,7 +118,7 @@ fun UserGuideScreen(onBack: () -> Unit) {
             )
             GuideSection(
                 title = "7. Floating Overlay, Live Chat & Quick Controls",
-                body = "Enable Floating Overlay in Setup and grant 'Display over other apps'. While streaming, a small round floating Livora button appears that you can drag and place anywhere (remembered separately for portrait and landscape). Tap it to open quick controls and tap anywhere outside the panel to close it.\n\nControls: Mic, Game Audio (mutes outgoing game sound without muting your headphones), Clip (saves up to the last 30s / 80 MB, video-only), Pause (shows a STREAM PAUSED / BE RIGHT BACK slate and mutes both audio tracks), Stats (touch-through strip with uptime, Mbps, FPS, and battery temperature), Chat, Chat Lock/Move, More (live Mic/Game gain, emergency bitrate step, chat opacity), and 2-tap Stop.\n\nLive Chat: Configure YouTube (paste live URL/Video ID or share any YouTube link straight to Livora), Kick username, or Twitch username in Setup. When Chat Lock is on, 100% of game touches pass right through the chat box. Switch to Chat Move to drag or resize it.\n\nInstant Setup: Save reusable Profiles at the top of Setup and add the Livora Quick Settings tile in Android's shade for one-tap access. Pick 'Share a single app' so the overlay stays completely invisible to viewers."
+                body = "Enable Floating Overlay in Setup and grant 'Display over other apps'. While streaming, a small round floating Livora button appears that you can drag and place anywhere (remembered separately for portrait and landscape). Tap it to open quick controls and tap anywhere outside the panel to close it.\n\nControls: Mic, Game Audio (mutes outgoing game sound without muting your headphones), Clip (saves up to the last 30s / 48 MB, video-only), Pause (shows a STREAM PAUSED / BE RIGHT BACK slate and mutes both audio tracks), Stats (touch-through strip with uptime, Mbps, FPS, and battery temperature), Chat, Chat Lock/Move, More (live Mic/Game gain, emergency bitrate step, chat opacity), and 2-tap Stop.\n\nLive Chat: Configure YouTube (paste live URL/Video ID or share any YouTube link straight to Livora), Kick username, or Twitch username in Setup. When Chat Lock is on, 100% of game touches pass right through the chat box. Switch to Chat Move to drag or resize it.\n\nInstant Setup: Save reusable Profiles at the top of Setup and add the Livora Quick Settings tile in Android's shade for one-tap access. Pick 'Share a single app' so the overlay stays completely invisible to viewers."
             )
             GuideSection(
                 title = "8. OBS Studio & PC Multistream",
@@ -126,7 +126,7 @@ fun UserGuideScreen(onBack: () -> Unit) {
             )
             GuideSection(
                 title = "9. Windows Keyboard Shortcuts",
-                body = "Tab: toggle Menu drawer\nH: toggle Stats overlay\nF11: toggle Fullscreen monitor mode\nR: rotate preview 90 degrees\nF1: toggle User Guide\nCtrl+Shift+F9: save 60-second Instant Replay clip"
+                body = "PC Studio:\nF9: toggle Low-RAM Game Mode\nF8: start/stop local recording\nCtrl+Shift+F10: save Instant Replay clip (while focused)\nF1: toggle User Guide\nF11: toggle Fullscreen\nEsc: close User Guide / exit Fullscreen\n\nPhone Capture:\nTab: toggle Menu drawer\nH: toggle Stats overlay\nR: rotate preview 90 degrees\nCtrl+Shift+F9: save 60-second Instant Replay clip\nF1: toggle User Guide\nF11: toggle Fullscreen"
             )
             GuideSection(
                 title = "10. Stopping Cleanly",

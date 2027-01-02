@@ -58,6 +58,7 @@ import dev.livora.core.session.StreamPlatform
 import dev.livora.core.session.StreamPreset
 import dev.livora.core.session.StreamTargetMode
 import dev.livora.core.session.ThermalMode
+import kotlin.math.roundToInt
 import dev.livora.core.session.VideoCodecChoice
 import dev.livora.ui.components.ObsidianHairlineDivider
 import dev.livora.ui.components.ObsidianPrimaryButton
@@ -692,7 +693,7 @@ fun StreamConfigScreen(
                     valueText = "${clampedBr.toInt()} Mbps",
                     value = clampedBr,
                     valueRange = minBr..maxBr,
-                    onValueChange = { onBitrateMbpsChanged(it.toInt()) }
+                    onValueChange = { onBitrateMbpsChanged(it.roundToInt()) }
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
@@ -708,7 +709,7 @@ fun StreamConfigScreen(
                     valueText = "$customBitrateMbps Mbps",
                     value = customBitrateMbps.toFloat().coerceIn(5f, 100f),
                     valueRange = 5f..100f,
-                    onValueChange = { onBitrateMbpsChanged(it.toInt()) }
+                    onValueChange = { onBitrateMbpsChanged(it.roundToInt()) }
                 )
             }
 

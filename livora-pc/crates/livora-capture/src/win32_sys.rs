@@ -123,6 +123,46 @@ mod ffi {
     pub const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
     pub const DWMWA_EXTENDED_FRAME_BOUNDS: DWORD = 9;
     pub const DWMWA_CLOAKED: DWORD = 14;
+    pub const CURSOR_SHOWING: DWORD = 0x0000_0001;
+    pub const DI_NORMAL: u32 = 0x0003;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct SYSTEMTIME {
+        pub w_year: u16,
+        pub w_month: u16,
+        pub w_day_of_week: u16,
+        pub w_day: u16,
+        pub w_hour: u16,
+        pub w_minute: u16,
+        pub w_second: u16,
+        pub w_milliseconds: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct POINT {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CURSORINFO {
+        pub cb_size: DWORD,
+        pub flags: DWORD,
+        pub h_cursor: HANDLE,
+        pub pt_screen_pos: POINT,
+    }
+
+    #[repr(C)]
+    pub struct ICONINFO {
+        pub f_icon: BOOL,
+        pub x_hotspot: DWORD,
+        pub y_hotspot: DWORD,
+        pub hbm_mask: HBITMAP,
+        pub hbm_color: HBITMAP,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -242,6 +282,19 @@ mod ffi {
             pv_param: *mut c_void,
             f_win_ini: u32,
         ) -> BOOL;
+        pub fn GetCursorInfo(pci: *mut CURSORINFO) -> BOOL;
+        pub fn GetIconInfo(h_icon: HANDLE, piconinfo: *mut ICONINFO) -> BOOL;
+        pub fn DrawIconEx(
+            hdc: HDC,
+            x_left: i32,
+            y_top: i32,
+            h_icon: HANDLE,
+            cx_width: i32,
+            cy_width: i32,
+            istep_if_ani_cur: u32,
+            hbr_flicker_free_draw: HANDLE,
+            di_flags: u32,
+        ) -> BOOL;
     }
 
     #[link(name = "dwmapi")]
@@ -305,6 +358,7 @@ mod ffi {
             lp_user: *mut FILETIME,
         ) -> BOOL;
         pub fn GlobalMemoryStatusEx(lp_buffer: *mut MEMORYSTATUSEX) -> BOOL;
+        pub fn GetLocalTime(lp_system_time: *mut SYSTEMTIME);
         pub fn GetCurrentProcess() -> HANDLE;
         pub fn GetCurrentProcessId() -> DWORD;
         pub fn K32GetProcessMemoryInfo(
@@ -988,7 +1042,9 @@ pub fn dpapi_protect(plaintext: &[u8]) -> Option<Vec<u8>> {
     }
     #[cfg(not(windows))]
     {
-        Some(plaintext.to_vec())
+        // Refuse to store unencrypted stream keys on platforms without DPAPI/OS keyring.
+        let _ = plaintext;
+        None
     }
 }
 
@@ -1026,7 +1082,8 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Option<Vec<u8>> {
     }
     #[cfg(not(windows))]
     {
-        Some(ciphertext.to_vec())
+        let _ = ciphertext;
+        None
     }
 }
 
@@ -1106,5 +1163,535 @@ pub fn pick_folder_dialog(title: &str) -> Option<String> {
     {
         let _ = title;
         None
+    }
+}
+
+/// Real local wall-clock time (`HH:MM:SS`) without external datetime crates.
+pub fn local_time_hms() -> String {
+    #[cfg(windows)]
+    unsafe {
+        let mut st = ffi::SYSTEMTIME::default();
+        ffi::GetLocalTime(&mut st);
+        format!("{:02}:{:02}:{:02}", st.w_hour, st.w_minute, st.w_second)
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
+    }
+}
+
+pub fn is_window_alive(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        hwnd != 0 && ffi::IsWindow(hwnd as ffi::HWND) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+pub fn is_window_minimized(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        hwnd != 0 && ffi::IsIconic(hwnd as ffi::HWND) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawCaptureOutcome {
+    Frame,
+    Minimized,
+    WindowClosed,
+    Failed,
+}
+
+/// High-performance reusable Win32 GDI/PrintWindow BGRA capturer for live-switchable streaming.
+/// Caches DCs, bitmaps, and output buffer across frames (zero per-frame heap/GDI churn).
+pub struct ReusableBgraCapturer {
+    #[cfg(windows)]
+    screen_dc: ffi::HDC,
+    #[cfg(windows)]
+    src_dc: ffi::HDC,
+    #[cfg(windows)]
+    src_bmp: ffi::HBITMAP,
+    #[cfg(windows)]
+    src_w: i32,
+    #[cfg(windows)]
+    src_h: i32,
+    #[cfg(windows)]
+    out_dc: ffi::HDC,
+    #[cfg(windows)]
+    out_bmp: ffi::HBITMAP,
+    #[cfg(windows)]
+    out_w: i32,
+    #[cfg(windows)]
+    out_h: i32,
+    #[cfg(windows)]
+    last_cursor: isize,
+    #[cfg(windows)]
+    last_hx: i32,
+    #[cfg(windows)]
+    last_hy: i32,
+    #[cfg(windows)]
+    dx12_fallback_until: Option<std::time::Instant>,
+    pub bgra: Vec<u8>,
+}
+
+// Note: `GetDC(NULL)` / `ReleaseDC` stay strictly on the constructing capture thread in `RawVideoSender`.
+impl ReusableBgraCapturer {
+    pub fn new(width: u32, height: u32) -> Self {
+        let w = (width.max(2) & !1) as usize;
+        let h = (height.max(2) & !1) as usize;
+        Self {
+            #[cfg(windows)]
+            screen_dc: unsafe { ffi::GetDC(core::ptr::null_mut()) },
+            #[cfg(windows)]
+            src_dc: core::ptr::null_mut(),
+            #[cfg(windows)]
+            src_bmp: core::ptr::null_mut(),
+            #[cfg(windows)]
+            src_w: 0,
+            #[cfg(windows)]
+            src_h: 0,
+            #[cfg(windows)]
+            out_dc: core::ptr::null_mut(),
+            #[cfg(windows)]
+            out_bmp: core::ptr::null_mut(),
+            #[cfg(windows)]
+            out_w: 0,
+            #[cfg(windows)]
+            out_h: 0,
+            #[cfg(windows)]
+            last_cursor: 0,
+            #[cfg(windows)]
+            last_hx: 0,
+            #[cfg(windows)]
+            last_hy: 0,
+            #[cfg(windows)]
+            dx12_fallback_until: None,
+            bgra: vec![0u8; w * h * 4],
+        }
+    }
+
+    #[cfg(windows)]
+    unsafe fn ensure_src_surface(&mut self, w: i32, h: i32) -> bool {
+        if self.screen_dc.is_null() {
+            self.screen_dc = ffi::GetDC(core::ptr::null_mut());
+            if self.screen_dc.is_null() {
+                return false;
+            }
+        }
+        if self.src_dc.is_null() {
+            self.src_dc = ffi::CreateCompatibleDC(self.screen_dc);
+            if self.src_dc.is_null() {
+                return false;
+            }
+        }
+        if self.src_bmp.is_null() || self.src_w != w || self.src_h != h {
+            if !self.src_bmp.is_null() {
+                ffi::DeleteObject(self.src_bmp);
+                self.src_bmp = core::ptr::null_mut();
+            }
+            self.src_bmp = ffi::CreateCompatibleBitmap(self.screen_dc, w, h);
+            if self.src_bmp.is_null() {
+                return false;
+            }
+            self.src_w = w;
+            self.src_h = h;
+        }
+        true
+    }
+
+    #[cfg(windows)]
+    unsafe fn ensure_out_surface(&mut self, w: i32, h: i32) -> bool {
+        if self.screen_dc.is_null() {
+            return false;
+        }
+        if self.out_dc.is_null() {
+            self.out_dc = ffi::CreateCompatibleDC(self.screen_dc);
+            if self.out_dc.is_null() {
+                return false;
+            }
+        }
+        if self.out_bmp.is_null() || self.out_w != w || self.out_h != h {
+            if !self.out_bmp.is_null() {
+                ffi::DeleteObject(self.out_bmp);
+                self.out_bmp = core::ptr::null_mut();
+            }
+            self.out_bmp = ffi::CreateCompatibleBitmap(self.screen_dc, w, h);
+            if self.out_bmp.is_null() {
+                return false;
+            }
+            self.out_w = w;
+            self.out_h = h;
+        }
+        true
+    }
+
+    #[cfg(windows)]
+    unsafe fn draw_cursor_at(&mut self, hdc: ffi::HDC, origin_x: i32, origin_y: i32) {
+        let mut ci = ffi::CURSORINFO {
+            cb_size: std::mem::size_of::<ffi::CURSORINFO>() as ffi::DWORD,
+            flags: 0,
+            h_cursor: core::ptr::null_mut(),
+            pt_screen_pos: ffi::POINT::default(),
+        };
+        if ffi::GetCursorInfo(&mut ci) == 0 || (ci.flags & ffi::CURSOR_SHOWING) == 0 || ci.h_cursor.is_null() {
+            return;
+        }
+        let hcur_id = ci.h_cursor as isize;
+        if hcur_id != self.last_cursor {
+            let mut ii = ffi::ICONINFO {
+                f_icon: 0,
+                x_hotspot: 0,
+                y_hotspot: 0,
+                hbm_mask: core::ptr::null_mut(),
+                hbm_color: core::ptr::null_mut(),
+            };
+            if ffi::GetIconInfo(ci.h_cursor, &mut ii) != 0 {
+                if !ii.hbm_mask.is_null() { ffi::DeleteObject(ii.hbm_mask); }
+                if !ii.hbm_color.is_null() { ffi::DeleteObject(ii.hbm_color); }
+                self.last_hx = ii.x_hotspot as i32;
+                self.last_hy = ii.y_hotspot as i32;
+            } else {
+                self.last_hx = 0;
+                self.last_hy = 0;
+            }
+            self.last_cursor = hcur_id;
+        }
+        let cx = ci.pt_screen_pos.x - origin_x - self.last_hx;
+        let cy = ci.pt_screen_pos.y - origin_y - self.last_hy;
+        let _ = ffi::DrawIconEx(hdc, cx, cy, ci.h_cursor, 0, 0, 0, core::ptr::null_mut(), ffi::DI_NORMAL);
+    }
+
+    #[cfg(windows)]
+    unsafe fn blit_fit_to_bgra(
+        &mut self,
+        src_w: i32,
+        src_h: i32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> bool {
+        let dw = dst_w.max(2) as i32;
+        let dh = dst_h.max(2) as i32;
+        let needed = (dw as usize) * (dh as usize) * 4;
+        if self.bgra.len() != needed {
+            self.bgra.resize(needed, 0);
+        }
+        let (read_dc, read_bmp) = if src_w == dw && src_h == dh {
+            (self.src_dc, self.src_bmp)
+        } else {
+            if !self.ensure_out_surface(dw, dh) {
+                return false;
+            }
+            let old_s = ffi::SelectObject(self.src_dc, self.src_bmp);
+            let old_o = ffi::SelectObject(self.out_dc, self.out_bmp);
+            let scale_w = (dw as f64) / (src_w as f64);
+            let scale_h = (dh as f64) / (src_h as f64);
+            let scale = scale_w.min(scale_h);
+            let fit_w = ((src_w as f64 * scale).round() as i32).clamp(2, dw);
+            let fit_h = ((src_h as f64 * scale).round() as i32).clamp(2, dh);
+            let ox = (dw - fit_w) / 2;
+            let oy = (dh - fit_h) / 2;
+            // Clear letterbox margins directly on out_bmp (avoids a wasted 8.3 MB Vec memset before GetDIBits).
+            if fit_w < dw || fit_h < dh {
+                let _ = ffi::BitBlt(self.out_dc, 0, 0, dw, dh, core::ptr::null_mut(), 0, 0, 0x0000_0042);
+            }
+            ffi::SetStretchBltMode(self.out_dc, ffi::HALFTONE);
+            let ok = ffi::StretchBlt(self.out_dc, ox, oy, fit_w, fit_h, self.src_dc, 0, 0, src_w, src_h, ffi::SRCCOPY);
+            ffi::SelectObject(self.out_dc, old_o);
+            ffi::SelectObject(self.src_dc, old_s);
+            if ok == 0 {
+                return false;
+            }
+            (self.out_dc, self.out_bmp)
+        };
+
+        let mut bmi = ffi::BITMAPINFO {
+            bmi_header: ffi::BITMAPINFOHEADER {
+                bi_size: std::mem::size_of::<ffi::BITMAPINFOHEADER>() as u32,
+                bi_width: dw,
+                bi_height: -dh,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: ffi::BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [ffi::RGBQUAD { blue: 0, green: 0, red: 0, reserved: 0 }],
+        };
+        let lines = ffi::GetDIBits(
+            read_dc,
+            read_bmp,
+            0,
+            dh as u32,
+            self.bgra.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut bmi,
+            ffi::DIB_RGB_COLORS,
+        );
+        lines > 0
+    }
+
+    pub fn capture_window_into(&mut self, hwnd: isize, dst_w: u32, dst_h: u32, draw_cursor: bool) -> RawCaptureOutcome {
+        #[cfg(windows)]
+        unsafe {
+            let h = hwnd as ffi::HWND;
+            if hwnd == 0 || ffi::IsWindow(h) == 0 {
+                return RawCaptureOutcome::WindowClosed;
+            }
+            if ffi::IsIconic(h) != 0 {
+                return RawCaptureOutcome::Minimized;
+            }
+            let mut rect = ffi::RECT::default();
+            if ffi::GetWindowRect(h, &mut rect) == 0 {
+                return RawCaptureOutcome::Failed;
+            }
+            let win_w = rect.right - rect.left;
+            let win_h = rect.bottom - rect.top;
+            if win_w < 16 || win_h < 16 {
+                return RawCaptureOutcome::Failed;
+            }
+            if !self.ensure_src_surface(win_w, win_h) {
+                return RawCaptureOutcome::Failed;
+            }
+            // During confirmed DX12/Vulkan PrintWindow black-surface backoff, skip double-capture cost for 1.5s.
+            let in_backoff = self
+                .dx12_fallback_until
+                .is_some_and(|t| std::time::Instant::now() < t);
+            let mut ok = false;
+            if !in_backoff {
+                let hdc = self.src_dc;
+                let old_s = ffi::SelectObject(hdc, self.src_bmp);
+                let _ = ffi::BitBlt(hdc, 0, 0, win_w, win_h, core::ptr::null_mut(), 0, 0, 0x0000_0042);
+                ok = ffi::PrintWindow(h, hdc, ffi::PW_RENDERFULLCONTENT) != 0;
+                ffi::SelectObject(self.src_dc, old_s);
+
+                if ok {
+                    // Check raw surface before cursor stamping or overwriting self.bgra so cursor/dark scenes
+                    // never defeat DX12 fallback and failed fallbacks never wipe the last good frame.
+                    let mut bmi = ffi::BITMAPINFO {
+                        bmi_header: ffi::BITMAPINFOHEADER {
+                            bi_size: std::mem::size_of::<ffi::BITMAPINFOHEADER>() as u32,
+                            bi_width: win_w,
+                            bi_height: -win_h,
+                            bi_planes: 1,
+                            bi_bit_count: 32,
+                            bi_compression: ffi::BI_RGB,
+                            bi_size_image: 0,
+                            bi_x_pels_per_meter: 0,
+                            bi_y_pels_per_meter: 0,
+                            bi_clr_used: 0,
+                            bi_clr_important: 0,
+                        },
+                        bmi_colors: [ffi::RGBQUAD { blue: 0, green: 0, red: 0, reserved: 0 }],
+                    };
+                    let mut row_buf = vec![0u8; (win_w as usize) * 4];
+                    let mut nonzero = false;
+                    for step in 0..8usize {
+                        let y = ((win_h as usize) * (step * 2 + 1)) / 16;
+                        if ffi::GetDIBits(
+                            self.src_dc,
+                            self.src_bmp,
+                            y as u32,
+                            1,
+                            row_buf.as_mut_ptr() as *mut core::ffi::c_void,
+                            &mut bmi,
+                            ffi::DIB_RGB_COLORS,
+                        ) > 0
+                        {
+                            let stride = ((win_w as usize) / 16).max(1) * 4;
+                            let mut x = 0usize;
+                            while x + 2 < row_buf.len() {
+                                if row_buf[x] != 0 || row_buf[x + 1] != 0 || row_buf[x + 2] != 0 {
+                                    nonzero = true;
+                                    break;
+                                }
+                                x += stride;
+                            }
+                            if nonzero {
+                                break;
+                            }
+                        }
+                    }
+                    if nonzero {
+                        self.dx12_fallback_until = None;
+                        if draw_cursor {
+                            let hdc2 = self.src_dc;
+                            let old2 = ffi::SelectObject(hdc2, self.src_bmp);
+                            self.draw_cursor_at(hdc2, rect.left, rect.top);
+                            ffi::SelectObject(self.src_dc, old2);
+                        }
+                        if self.blit_fit_to_bgra(win_w, win_h, dst_w, dst_h) {
+                            return RawCaptureOutcome::Frame;
+                        }
+                    } else {
+                        ok = false;
+                        self.dx12_fallback_until =
+                            Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
+                    }
+                }
+            }
+
+            if !ok {
+                let mut dwm_rect = rect;
+                let _ = ffi::DwmGetWindowAttribute(
+                    h,
+                    ffi::DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &mut dwm_rect as *mut ffi::RECT as *mut core::ffi::c_void,
+                    std::mem::size_of::<ffi::RECT>() as ffi::DWORD,
+                );
+                let dw = (dwm_rect.right - dwm_rect.left).max(0);
+                let dh = (dwm_rect.bottom - dwm_rect.top).max(0);
+                if dw >= 16 && dh >= 16 {
+                    return self.capture_region_into(dwm_rect.left, dwm_rect.top, dw, dh, dst_w, dst_h, draw_cursor);
+                }
+            }
+            RawCaptureOutcome::Failed
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hwnd, dst_w, dst_h, draw_cursor);
+            RawCaptureOutcome::Failed
+        }
+    }
+
+    pub fn capture_region_into(&mut self, src_x: i32, src_y: i32, src_w: i32, src_h: i32, dst_w: u32, dst_h: u32, draw_cursor: bool) -> RawCaptureOutcome {
+        #[cfg(windows)]
+        unsafe {
+            if src_w < 16 || src_h < 16 {
+                return RawCaptureOutcome::Failed;
+            }
+            if !self.ensure_src_surface(src_w, src_h) {
+                return RawCaptureOutcome::Failed;
+            }
+            let hdc = self.src_dc;
+            let old_s = ffi::SelectObject(hdc, self.src_bmp);
+            let ok = ffi::BitBlt(hdc, 0, 0, src_w, src_h, self.screen_dc, src_x, src_y, ffi::SRCCOPY) != 0;
+            if ok && draw_cursor {
+                self.draw_cursor_at(hdc, src_x, src_y);
+            }
+            ffi::SelectObject(self.src_dc, old_s);
+            if ok && self.blit_fit_to_bgra(src_w, src_h, dst_w, dst_h) {
+                RawCaptureOutcome::Frame
+            } else {
+                RawCaptureOutcome::Failed
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (src_x, src_y, src_w, src_h, dst_w, dst_h, draw_cursor);
+            RawCaptureOutcome::Failed
+        }
+    }
+}
+
+impl Drop for ReusableBgraCapturer {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            if !self.out_bmp.is_null() { ffi::DeleteObject(self.out_bmp); }
+            if !self.out_dc.is_null() { ffi::DeleteDC(self.out_dc); }
+            if !self.src_bmp.is_null() { ffi::DeleteObject(self.src_bmp); }
+            if !self.src_dc.is_null() { ffi::DeleteDC(self.src_dc); }
+            if !self.screen_dc.is_null() { ffi::ReleaseDC(core::ptr::null_mut(), self.screen_dc); }
+        }
+    }
+}
+
+/// Render a crisp pure-OLED `#000000` fallback frame with centered monochrome pixel text
+/// when a captured window closes or is minimized (keeps live RTMP broadcasts steady).
+pub fn fill_oled_slate_bgra(buf: &mut [u8], w: u32, h: u32, headline: &str) {
+    let expected = (w as usize) * (h as usize) * 4;
+    if buf.len() != expected {
+        return;
+    }
+    buf.fill(0);
+    // Subtle hairline border
+    let border = 24usize.min((w as usize) / 8).min((h as usize) / 8);
+    let draw_px = |b: &mut [u8], x: usize, y: usize, v: u8| {
+        if x < w as usize && y < h as usize {
+            let idx = (y * (w as usize) + x) * 4;
+            b[idx] = v;
+            b[idx + 1] = v;
+            b[idx + 2] = v;
+            b[idx + 3] = 255;
+        }
+    };
+    for x in border..(w as usize).saturating_sub(border) {
+        draw_px(buf, x, border, 54);
+        draw_px(buf, x, (h as usize).saturating_sub(border + 1), 54);
+    }
+    for y in border..(h as usize).saturating_sub(border) {
+        draw_px(buf, border, y, 54);
+        draw_px(buf, (w as usize).saturating_sub(border + 1), y, 54);
+    }
+    // 5x7 crisp pixel glyphs for uppercase A-Z, space, hyphen
+    let scale = ((w / 320).max(2).min(6)) as usize;
+    let glyph_w = 6 * scale;
+    let text_w = headline.chars().count() * glyph_w;
+    let start_x = ((w as usize).saturating_sub(text_w)) / 2;
+    let start_y = ((h as usize).saturating_sub(7 * scale)) / 2;
+    for (ci, ch) in headline.to_ascii_uppercase().chars().enumerate() {
+        let rows = glyph_5x7(ch);
+        let gx = start_x + ci * glyph_w;
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5usize {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            draw_px(buf, gx + rx * scale + sx, start_y + ry * scale + sy, 232);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn glyph_5x7(c: char) -> [u8; 7] {
+    match c {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        _ => [0; 7],
     }
 }

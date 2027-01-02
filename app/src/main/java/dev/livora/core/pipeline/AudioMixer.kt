@@ -34,6 +34,8 @@ class AudioMixer(
     private var writeIdx = 0
     private var availableSamples = 0
     private var primed = false
+    private var underrunSamples = 0
+    private val maxUnderrunBeforeReprime = (sampleRate * 25 / 1000) * channels // 25 ms sustained emptiness
     private var lastGameL = 0f
     private var lastGameR = 0f
 
@@ -99,16 +101,19 @@ class AudioMixer(
                     readIdx++
                     if (readIdx >= capacitySamples) readIdx = 0
                     availableSamples -= 2
+                    underrunSamples = 0
                     lastGameL = gL
                     lastGameR = gR
                 } else {
-                    // Decay smoothly on brief underrun without forcing a full 40 ms silence dip.
+                    // Decay smoothly on brief underrun; only re-arm 40 ms prebuffer after >25 ms empty.
                     lastGameL *= 0.94f
                     lastGameR *= 0.94f
                     gL = lastGameL
                     gR = lastGameR
-                    if (kotlin.math.abs(lastGameL) < 1f && kotlin.math.abs(lastGameR) < 1f) {
+                    underrunSamples += 2
+                    if (primed && underrunSamples >= maxUnderrunBeforeReprime) {
                         primed = false
+                        underrunSamples = 0
                     }
                 }
 
@@ -133,14 +138,16 @@ class AudioMixer(
             writeIdx = 0
             availableSamples = 0
             primed = false
+            underrunSamples = 0
             lastGameL = 0f
             lastGameR = 0f
         }
     }
 
     private fun softLimit(x: Double): Double = when {
-        x > 0.95 -> 0.95 + kotlin.math.tanh(x - 0.95) * 0.05
-        x < -0.95 -> -0.95 + kotlin.math.tanh(x + 0.95) * 0.05
+        // C1-smooth knee: f(0.95)=0.95 and f'(0.95+)=1.0 (matches linear region slope).
+        x > 0.95 -> 0.95 + kotlin.math.tanh((x - 0.95) / 0.05) * 0.05
+        x < -0.95 -> -0.95 + kotlin.math.tanh((x + 0.95) / 0.05) * 0.05
         else -> x
     }
 }

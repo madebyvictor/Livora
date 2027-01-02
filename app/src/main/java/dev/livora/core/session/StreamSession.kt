@@ -97,6 +97,9 @@ class StreamSession(
     @Volatile private var gameGainPercent: Int = 100
     @Volatile private var micCaptureActive: Boolean = false
     @Volatile private var lastMicPacketMs: Long = 0L
+    private val audioRouteLock = Any()
+    @Volatile private var micBypassed: Boolean = true
+    @Volatile private var consecutiveFreshMicFrames: Int = 0
     @Volatile private var tornDown: Boolean = false
     @Volatile private var resizing: Boolean = false
     @Volatile private var hasExplicitContentSize: Boolean = false
@@ -164,24 +167,42 @@ class StreamSession(
 
             // Also mix into AAC encoder for RTMP and/or local MP4 recording.
             if (!isLanMode || mp4Muxer != null) {
-                when (trackId) {
-                    AudioTrackId.GAME -> {
-                        // Only route Game through AudioMixer when Mic is actively delivering chunks;
-                        // if Discord/VoIP/BT stalls MicAudioCapture (>150 ms gap), encode Game directly
-                        // so stream/recording audio never freezes silent!
-                        val micFresh = micCaptureActive &&
-                            (android.os.SystemClock.elapsedRealtime() - lastMicPacketMs <= 150L)
-                        if (micFresh) {
-                            audioMixer.submitGameStereoPcm(payload)
-                        } else {
-                            audioEncoder.encodePcm(payload)
+                synchronized(audioRouteLock) {
+                    when (trackId) {
+                        AudioTrackId.GAME -> {
+                            // Only route Game through AudioMixer when Mic is actively delivering chunks;
+                            // if Discord/VoIP/BT stalls MicAudioCapture (>150 ms gap), clear stale samples
+                            // and encode Game directly so stream/recording audio never freezes or doubles up.
+                            val micFresh = micCaptureActive &&
+                                (android.os.SystemClock.elapsedRealtime() - lastMicPacketMs <= 150L)
+                            if (!micFresh) {
+                                if (!micBypassed) {
+                                    micBypassed = true
+                                    consecutiveFreshMicFrames = 0
+                                    audioMixer.clear()
+                                }
+                                audioEncoder.encodePcm(payload)
+                            } else if (!micBypassed) {
+                                audioMixer.submitGameStereoPcm(payload)
+                            } else {
+                                audioEncoder.encodePcm(payload)
+                            }
                         }
-                    }
-                    AudioTrackId.MIC -> {
-                        lastMicPacketMs = android.os.SystemClock.elapsedRealtime()
-                        val mixed = audioMixer.mixWithMic(payload, channels)
-                        if (mixed.isNotEmpty()) {
-                            audioEncoder.encodePcm(mixed)
+                        AudioTrackId.MIC -> {
+                            lastMicPacketMs = android.os.SystemClock.elapsedRealtime()
+                            if (micBypassed) {
+                                consecutiveFreshMicFrames++
+                                if (consecutiveFreshMicFrames >= 2) {
+                                    micBypassed = false
+                                    audioMixer.clear()
+                                }
+                            }
+                            if (!micBypassed) {
+                                val mixed = audioMixer.mixWithMic(payload, channels)
+                                if (mixed.isNotEmpty()) {
+                                    audioEncoder.encodePcm(mixed)
+                                }
+                            }
                         }
                     }
                 }
@@ -207,9 +228,13 @@ class StreamSession(
             }
         },
         onCaptureStopped = {
-            micCaptureActive = false
-        lastMicPacketMs = 0L
-            audioMixer.clear()
+            synchronized(audioRouteLock) {
+                micCaptureActive = false
+                lastMicPacketMs = 0L
+                micBypassed = true
+                consecutiveFreshMicFrames = 0
+                audioMixer.clear()
+            }
         }
     )
 
@@ -271,8 +296,10 @@ class StreamSession(
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
-    private val baseBitrateBps = config.bitrateBps
+    @Volatile private var baseBitrateBps = config.bitrateBps
     @Volatile private var currentBitrateBps = config.bitrateBps
+    @Volatile private var thermalDegraded: Boolean = false
+    @Volatile private var networkDegraded: Boolean = false
 
     fun start(projection: MediaProjection? = null) {
         activeProjection = projection
@@ -316,6 +343,7 @@ class StreamSession(
         val initCompleted = initLatch.await(3, TimeUnit.SECONDS)
         if (!initCompleted) {
             runCatching { thread.quitSafely() }
+            runCatching { encoder.release() }
             glHandler = null
             glThread = null
             throw IllegalStateException("EGL compositor initialization timed out")
@@ -323,6 +351,7 @@ class StreamSession(
         initError?.let {
             Log.e(TAG, "[FAIL] EGL compositor init failed: ${it.message}", it)
             runCatching { thread.quitSafely() }
+            runCatching { encoder.release() }
             glHandler = null
             glThread = null
             throw it
@@ -593,7 +622,7 @@ class StreamSession(
                         m.disconnect()
                         m.connect(destination)
                         encoder.requestKeyFrame()
-                        stateMachine.onResumed()
+                        // TcpLanMuxer.connect() already calls controlListener.onConnected().
                     }
                     is StreamDestination.RtmpEndpoint -> {
                         val m = rtmpMuxer ?: return@launch
@@ -616,9 +645,10 @@ class StreamSession(
         when (event) {
             is RtmpConnectionEvent.Connected -> {
                 _lastError.value = null
+                networkDegraded = false
                 if (pendingRtmpReconnectFlush) {
                     pendingRtmpReconnectFlush = false
-                    val buffered = replayBuffer.drainForFlush()
+                    val buffered = replayBuffer.drainForFlush(stalenessWindowMs = 10_000L)
                     muxScope.launch {
                         val m = rtmpMuxer ?: return@launch
                         for (frame in buffered) {
@@ -715,7 +745,9 @@ class StreamSession(
 
     fun setLiveBitrateMbps(mbps: Int) {
         val clamped = mbps.coerceIn(1, 100)
-        currentBitrateBps = clamped * 1_000_000
+        val bps = clamped * 1_000_000
+        baseBitrateBps = bps
+        currentBitrateBps = bps
         encoder.requestBitrateChange(currentBitrateBps)
         Log.i(TAG, "[INFO] Live bitrate changed -> ${clamped} Mbps")
     }
@@ -767,6 +799,7 @@ class StreamSession(
     override fun onDegradationStepChanged(step: DegradationStep, headroom: Float) {
         when (step) {
             DegradationStep.NONE, DegradationStep.OVERLAYS_REDUCED -> {
+                thermalDegraded = false
                 if (currentBitrateBps != baseBitrateBps) {
                     currentBitrateBps = baseBitrateBps
                     encoder.requestBitrateChange(baseBitrateBps)
@@ -774,9 +807,12 @@ class StreamSession(
                 } else {
                     Log.i(TAG, "[INFO] Thermal step: $step")
                 }
-                stateMachine.onRecovered()
+                if (!networkDegraded) {
+                    stateMachine.onRecovered()
+                }
             }
             DegradationStep.BITRATE_REDUCED -> {
+                thermalDegraded = true
                 val factor = ThermalGovernor.bitrateFactorFor(config.thermalMode)
                 if (factor < 1.0f) {
                     val target = (baseBitrateBps * factor).roundToInt()
@@ -789,12 +825,30 @@ class StreamSession(
                 }
             }
             DegradationStep.FPS_CAPPED_30 -> {
+                thermalDegraded = true
+                val factor = ThermalGovernor.bitrateFactorFor(config.thermalMode)
+                if (factor < 1.0f) {
+                    val target = (baseBitrateBps * factor).roundToInt()
+                    if (currentBitrateBps != target) {
+                        currentBitrateBps = target
+                        encoder.requestBitrateChange(target)
+                    }
+                }
                 Log.w(TAG, "[WARN] Thermal degradation applied: $step")
-                // Note: dynamic surface FPS throttling is not yet applied mid-session;
-                // warn the user honestly so they can lower FPS or thermal mode if needed.
+                // Dynamic surface FPS throttling is not yet applied mid-session;
+                // lower bitrate and warn user so they can drop FPS or mode if needed.
                 stateMachine.onDegraded("Thermal warning: consider switching to 30 fps or Cool mode")
             }
             DegradationStep.USER_ACTION_REQUIRED -> {
+                thermalDegraded = true
+                val factor = ThermalGovernor.bitrateFactorFor(config.thermalMode)
+                if (factor < 1.0f) {
+                    val target = (baseBitrateBps * factor).roundToInt()
+                    if (currentBitrateBps != target) {
+                        currentBitrateBps = target
+                        encoder.requestBitrateChange(target)
+                    }
+                }
                 Log.w(TAG, "[WARN] Thermal degradation applied: $step")
                 stateMachine.onDegraded("Device hot -- lower bitrate or pause stream to cool down")
             }
@@ -802,6 +856,7 @@ class StreamSession(
     }
 
     override fun onNetworkAvailable(type: NetworkType) {
+        networkDegraded = false
         Log.i(TAG, "[INFO] Network restored: $type")
         stateMachine.onNetworkAvailable()
     }
@@ -811,6 +866,7 @@ class StreamSession(
     }
 
     override fun onNetworkDegraded() {
+        networkDegraded = true
         stateMachine.onDegraded("network degraded")
     }
 
@@ -985,6 +1041,7 @@ class StreamSession(
             runCatching { oldCompositor.release() }
             runCatching { oldEncoder.release() }
 
+            if (tornDown) return
             val newEncoder = MediaCodecVideoEncoder()
             newEncoder.configure(
                 EncoderConfig(
@@ -1034,6 +1091,11 @@ class StreamSession(
             currentHeight = newH
             rtmpMuxer?.setVideoResolution(newW, newH, config.fps)
 
+            if (tornDown) {
+                runCatching { newCompositor.release() }
+                runCatching { newEncoder.release() }
+                return
+            }
             newEncoder.start()
             newEncoder.requestKeyFrame()
             Log.i(TAG, "[PASS] Live rotation complete: ${newW}x${newH}")

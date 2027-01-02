@@ -18,13 +18,17 @@ pub use config::{
 };
 pub use encoder::{
     build_ffmpeg_args, default_pc_recordings_dir, escape_tee_path, probe_encoders,
-    redact_stream_secrets, EncoderInfo, EncoderProbeResult, StreamJobSpec,
+    redact_line_secrets, redact_stream_secrets, EncoderInfo, EncoderProbeResult, StreamJobSpec,
 };
-pub use engine::{save_replay_from_segments, PcStreamEngine, PcStreamStats};
+pub use engine::{
+    save_replay_from_segments, ActiveSourceMeta, LiveVideoTarget, LogEntry, LogLevel, LogSource,
+    PcStreamEngine, PcStreamStats,
+};
 pub use win32_sys::{
     capture_region_thumbnail, capture_window_thumbnail, enumerate_monitors, enumerate_windows,
-    get_work_area, pick_folder_dialog, sample_system_metrics, MonitorInfo, PreviewFrame,
-    SystemMetrics, WindowInfo,
+    fill_oled_slate_bgra, get_work_area, is_window_alive, is_window_minimized, local_time_hms,
+    pick_folder_dialog, sample_system_metrics, MonitorInfo, PreviewFrame, RawCaptureOutcome,
+    ReusableBgraCapturer, SystemMetrics, WindowInfo,
 };
 
 #[cfg(test)]
@@ -63,6 +67,7 @@ mod tests {
             record_format: RecordFormat::Mkv,
             audio_bitrate_kbps: 192,
             process_priority: ProcessPriority::AboveNormal,
+            video_tcp_endpoint: None,
             audio_tcp_endpoint: Some("tcp://127.0.0.1:45123".into()),
             stream_endpoints: vec!["rtmps://a.rtmps.youtube.com:443/live2/SECRET_KEY".into()],
             record_path: None,
@@ -200,11 +205,38 @@ mod tests {
 
     #[test]
     fn dpapi_round_trip_protects_stream_key() {
-        let mut dest = SavedDestination::empty(PlatformId::YouTube);
-        dest.set_stream_key("abcd-1234-efgh-5678");
-        assert!(dest.has_key());
-        assert!(!dest.encrypted_key_hex.contains("abcd-1234"));
-        assert_eq!(dest.decrypt_stream_key().as_deref(), Some("abcd-1234-efgh-5678"));
+        #[cfg(windows)]
+        {
+            let mut dest = SavedDestination::empty(PlatformId::YouTube);
+            dest.set_stream_key("abcd-1234-efgh-5678");
+            assert!(dest.has_key());
+            assert!(!dest.encrypted_key_hex.contains("abcd-1234"));
+            assert_eq!(dest.decrypt_stream_key().as_deref(), Some("abcd-1234-efgh-5678"));
+        }
+    }
+
+    #[test]
+    fn hardens_secret_redaction_and_qsv_and_parsers() {
+        let evil = "Output #0, flv, to 'rtmp://host/app/user/sec\\'ret|tail':";
+        let safe = redact_line_secrets(evil);
+        assert!(!safe.contains("user/"));
+        assert!(!safe.contains("tail"));
+        let srt = "srt://h:9000?Passphrase=P1&token=T1&passphrase=P2";
+        let s_safe = redact_line_secrets(srt);
+        assert!(!s_safe.contains("P1") && !s_safe.contains("T1") && !s_safe.contains("P2"));
+
+        let mut spec = sample_spec();
+        spec.encoder_id = "av1_qsv".into();
+        spec.rate_control = RateControl::Cqp;
+        spec.cqp_qp = 20;
+        let args = build_ffmpeg_args(&spec);
+        let gq = args.iter().position(|a| a == "-global_quality").unwrap();
+        assert_eq!(args[gq + 1], "20");
+        assert!(args.contains(&"nv12".to_string()));
+
+        assert_eq!(engine::parse_kv_f32("frame=10 q=-1.0 fps=60", "q="), Some(-1.0));
+        assert!((engine::parse_size_mb("size=512B time=0").unwrap() - 512.0 / (1024.0 * 1024.0)).abs() < 0.0001);
+        assert!((engine::parse_bitrate_kbps("bitrate=500bits/s").unwrap() - 0.5).abs() < 0.001);
     }
 
     #[test]
@@ -234,5 +266,20 @@ mod tests {
         assert!(!d.contains('\u{3022}')); // dropped CJK tofu
         assert!(!d.contains('\u{FE31}')); // dropped CJK vertical tofu
         assert!(!d.contains('\u{1F4AC}')); // dropped emoji
+    }
+
+    #[test]
+    fn builds_rawvideo_pipe_args_without_gdigrab_or_tqs() {
+        let mut spec = sample_spec();
+        spec.source_kind = CaptureSourceKind::Window;
+        spec.video_tcp_endpoint = Some(("tcp://127.0.0.1:50001".into(), 1920, 1080));
+        let args = build_ffmpeg_args(&spec);
+        assert!(args.contains(&"rawvideo".to_string()));
+        assert!(args.contains(&"bgra".to_string()));
+        assert!(args.contains(&"nv12".to_string()));
+        assert!(args.iter().any(|a| a.contains("flags=fast_bilinear")));
+        assert!(!args.contains(&"gdigrab".to_string()));
+        assert!(!args.contains(&"-thread_queue_size".to_string()));
+        assert!(args.contains(&"tcp://127.0.0.1:50001".to_string()));
     }
 }

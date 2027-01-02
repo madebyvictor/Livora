@@ -154,11 +154,17 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
                 val presets = StreamSessionConfig.presetsForMode(profile, _uiState.value.targetMode)
                 val first = presets.firstOrNull()
                 _uiState.update {
+                    val rawMbps = first?.bitrateBps?.div(1_000_000) ?: it.customBitrateMbps
+                    val clampedMbps = if (it.targetMode == StreamTargetMode.RTMP_ONLY) {
+                        rawMbps.coerceIn(it.selectedPlatform.minBitrateMbps, it.selectedPlatform.maxBitrateMbps)
+                    } else {
+                        rawMbps.coerceIn(5, 100)
+                    }
                     it.copy(
                         availablePresets = presets,
                         selectedPreset = first,
                         selectedFps = first?.fps ?: it.selectedFps,
-                        customBitrateMbps = (first?.bitrateBps?.div(1_000_000) ?: it.customBitrateMbps).coerceIn(5, 100)
+                        customBitrateMbps = clampedMbps
                     )
                 }
             }
@@ -237,10 +243,16 @@ class StreamViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectPreset(preset: StreamPreset) {
         _uiState.update {
+            val rawMbps = preset.bitrateBps / 1_000_000
+            val clampedMbps = if (it.targetMode == StreamTargetMode.RTMP_ONLY) {
+                rawMbps.coerceIn(it.selectedPlatform.minBitrateMbps, it.selectedPlatform.maxBitrateMbps)
+            } else {
+                rawMbps.coerceIn(5, 100)
+            }
             it.copy(
                 selectedPreset = preset,
                 selectedFps = preset.fps,
-                customBitrateMbps = (preset.bitrateBps / 1_000_000).coerceIn(5, 100)
+                customBitrateMbps = clampedMbps
             )
         }
     }
