@@ -212,6 +212,7 @@ Keep total control during BGMI, Free Fire, CODM, or any mobile game without leav
 | **PC says `ffmpeg not found on PATH`** | Decoder binary missing | Run `winget install Gyan.FFmpeg` and restart Livora |
 | **No Game audio (Mic works)** | Phone below Android 10, or game blocks capture | `AudioPlaybackCapture` requires **Android 10+ (API 29+)**; some apps opt out via manifest |
 | **No Mic audio** | Permission denied or muted | Grant Microphone permission in Android app settings; check PC quick bar `Mic` isn't muted |
+| **Bluetooth headphones sound muffled / like a phone call (no stereo)** | Windows switched headset into Hands-Free (HFP/SCO) mic profile | Open **Windows Sound Settings**: set **Output** to `Headphones (Stereo)` and **Input** to your laptop `Microphone Array` (not the Bluetooth headset mic). Optionally disable the Bluetooth Headset Hands-Free mic in `mmsys.cpl -> Recording`. |
 | **Black preview on PC** | Capture stopped or IDR missed | Tap **Request IDR Keyframe** in Controls, or ensure `ffmpeg` is installed |
 | **Colors look washed out / crushed** | Old build mismatch | Confirm Android & PC are both updated to Livora 2.0 (Chapter 15 hardening + dynamic BT.709/601/2020 shader) |
 | **Frame drops / stutter** | Phone overheating or USB hub | Plug straight into rear USB port; drop preset from `1080p60 Max (45 Mbps)` to `1080p60 High (30 Mbps)` or `720p60` |

@@ -56,6 +56,9 @@ import dev.livora.core.session.ChatPlatform
 import dev.livora.core.session.SavedStreamProfile
 import dev.livora.core.session.StreamPlatform
 import dev.livora.core.session.StreamTargetMode
+import dev.livora.core.update.AndroidUpdateInfo
+import dev.livora.core.update.UPDATE_PAGE_URL
+import dev.livora.core.update.UpdateChecker
 import dev.livora.ui.components.LivoraEmblem
 import dev.livora.ui.components.ObsidianHairlineDivider
 import dev.livora.ui.components.ObsidianKeyValueRow
@@ -99,6 +102,7 @@ fun HomeScreen(
     }
     var clipCount by remember { mutableIntStateOf(0) }
     var showHardware by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<AndroidUpdateInfo?>(null) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -115,6 +119,7 @@ fun HomeScreen(
 
     LaunchedEffect(Unit) {
         clipCount = withContext(Dispatchers.IO) { querySavedClipCount(context) }
+        updateInfo = UpdateChecker.checkForUpdate()
     }
 
     val tierText = when (deviceProfile.tier) {
@@ -339,6 +344,30 @@ fun HomeScreen(
                 },
                 emphasize = false,
                 onClick = null
+            )
+            ObsidianHairlineDivider()
+            val pendingUpdate = updateInfo
+            StatusRow(
+                label = "App Version",
+                value = if (pendingUpdate != null) "Update ${pendingUpdate.versionName}" else dev.livora.BuildConfig.VERSION_NAME,
+                emphasize = pendingUpdate != null,
+                onClick = {
+                    val target = pendingUpdate?.downloadUrl ?: UPDATE_PAGE_URL
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
+                }
+            )
+            ObsidianHairlineDivider()
+            StatusRow(
+                label = "Support Livora",
+                value = "UPI / Ko-fi / Sponsors",
+                emphasize = false,
+                onClick = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse("https://livora.atlasresearchlabs.online/#support"))
+                        )
+                    }
+                }
             )
             ObsidianHairlineDivider()
 

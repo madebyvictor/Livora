@@ -18,14 +18,15 @@
 use eframe::egui;
 use livora_audio::{list_input_devices, list_output_devices, PcAudioCapture, PcAudioControls};
 use livora_capture::{
-    capture_region_thumbnail, capture_window_thumbnail, default_pc_recordings_dir,
-    enumerate_monitors, enumerate_windows, pick_folder_dialog, probe_encoders,
-    sample_system_metrics, save_replay_from_segments, ActiveSourceMeta, CaptureSourceKind,
-    ColorMatrix, ColorRange, EncoderPreset, EncoderProbeResult, LatencyTune, LayoutPreset,
-    LiveVideoTarget, LogLevel, LogSource, MonitorInfo, OutputResolution, PanelId, PanelPlacement,
-    PcStreamEngine, PcStreamStats, PlatformId, PreviewFrame, ProcessPriority, RateControl,
-    RecordFormat, ScaleFilter, StreamJobSpec, StudioConfig, StudioScene, SystemMetrics,
-    WindowInfo,
+    capture_region_thumbnail, capture_window_thumbnail, check_windows_update_blocking,
+    default_pc_recordings_dir, enumerate_monitors, enumerate_windows, pick_folder_dialog,
+    probe_encoders, sample_system_metrics, save_replay_from_segments, ActiveSourceMeta,
+    CaptureSourceKind, ColorMatrix, ColorRange, EncoderPreset, EncoderProbeResult, LatencyTune,
+    LayoutPreset, LiveVideoTarget, LogLevel, LogSource, MonitorInfo, OutputResolution, PanelId,
+    PanelPlacement, PcStreamEngine, PcStreamStats, PlatformId, PreviewFrame, ProcessPriority,
+    RateControl, RecordFormat, ScaleFilter, StreamJobSpec, StudioConfig, StudioScene,
+    SystemMetrics, UpdateCheckState, WindowInfo, CURRENT_WINDOWS_BUILD, CURRENT_WINDOWS_VERSION,
+    UPDATE_DOWNLOAD_PAGE_URL,
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
@@ -273,6 +274,8 @@ pub struct PcStudioState {
     pending_apply_live: bool,
     config_dirty: bool,
     config_dirty_since: Option<Instant>,
+    update_state: Arc<Mutex<UpdateCheckState>>,
+    update_check_started: bool,
     // Background sharp preview thread
     preview_target: Arc<Mutex<PreviewTarget>>,
     preview_frame: Arc<Mutex<Option<PreviewFrame>>>,
@@ -456,6 +459,8 @@ impl PcStudioState {
             pending_apply_live: false,
             config_dirty: false,
             config_dirty_since: None,
+            update_state: Arc::new(Mutex::new(UpdateCheckState::Idle)),
+            update_check_started: false,
             preview_target,
             preview_frame,
             preview_dims: (0, 0),
@@ -1186,7 +1191,26 @@ impl PcStudioState {
     }
 
     /// Computes frame-rate independent animation step and returns whether extra frames are needed.
+    pub fn trigger_update_check(&mut self) {
+        let already_checking = matches!(*self.update_state.lock(), UpdateCheckState::Checking);
+        if already_checking {
+            return;
+        }
+        *self.update_state.lock() = UpdateCheckState::Checking;
+        let slot = Arc::clone(&self.update_state);
+        let _ = std::thread::Builder::new()
+            .name("livora-update-check".to_string())
+            .spawn(move || {
+                let res = check_windows_update_blocking();
+                *slot.lock() = res;
+            });
+    }
+
     pub fn render(&mut self, ctx: &egui::Context) -> bool {
+        if !self.update_check_started {
+            self.update_check_started = true;
+            self.trigger_update_check();
+        }
         self.maybe_flush_config();
         let mut stats = self.engine.stats();
         self.tick_metrics(&stats);
@@ -1376,6 +1400,18 @@ impl PcStudioState {
                     }
                     if pill_button(ui, "Presets", self.config.is_panel_visible(PanelId::Presets)).clicked() {
                         self.toggle_panel(PanelId::Presets);
+                    }
+                    let available_ver = match &*self.update_state.lock() {
+                        UpdateCheckState::Available { version, .. } => Some(version.clone()),
+                        _ => None,
+                    };
+                    if let Some(ver) = available_ver {
+                        if pill_button(ui, &format!("Update {ver}"), true).clicked() {
+                            #[cfg(windows)]
+                            let _ = std::process::Command::new("explorer")
+                                .arg(UPDATE_DOWNLOAD_PAGE_URL)
+                                .spawn();
+                        }
                     }
                     if pill_button(
                         ui,
@@ -3631,13 +3667,83 @@ impl PcStudioState {
     }
 
     fn render_about_body(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("LIVORA 2.0").size(16.0).strong().color(MARBLE));
+        ui.label(egui::RichText::new("LIVORA").size(16.0).strong().color(MARBLE));
         ui.label(egui::RichText::new("Free, ad-free, watermark-free PC Game Studio & USB Capture Card.").color(STONE));
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(format!("Version: {CURRENT_WINDOWS_VERSION} (build {CURRENT_WINDOWS_BUILD})"))
+                .small()
+                .color(MARBLE),
+        );
+        let upd_snap = self.update_state.lock().clone();
+        ui.horizontal_wrapped(|ui| {
+            match upd_snap {
+                UpdateCheckState::Idle => {
+                    if subtle_btn(ui, "Check for Updates").clicked() {
+                        self.trigger_update_check();
+                    }
+                }
+                UpdateCheckState::Checking => {
+                    ui.label(egui::RichText::new("Checking updates...").small().color(STONE));
+                }
+                UpdateCheckState::UpToDate { checked_version } => {
+                    ui.label(egui::RichText::new(format!("Up to date ({checked_version})")).small().color(STONE));
+                    if subtle_btn(ui, "Recheck").clicked() {
+                        self.trigger_update_check();
+                    }
+                }
+                UpdateCheckState::Available { version, commit, url, .. } => {
+                    ui.label(egui::RichText::new(format!("Update available: {version} ({commit})")).small().color(MARBLE));
+                    if pill_button(ui, "Download Update", true).clicked() {
+                        #[cfg(windows)]
+                        let _ = std::process::Command::new("explorer").arg(url).spawn();
+                    }
+                }
+                UpdateCheckState::Failed(err) => {
+                    ui.label(egui::RichText::new(err).small().color(STONE));
+                    if subtle_btn(ui, "Retry").clicked() {
+                        self.trigger_update_check();
+                    }
+                }
+            }
+        });
         ui.add_space(8.0);
         ui.label(egui::RichText::new(format!("Config : {}", StudioConfig::config_path().display())).small().color(STONE));
         ui.label(egui::RichText::new(format!("Videos : {}", self.active_recordings_dir().display())).small().color(STONE));
         ui.label(egui::RichText::new(format!("FFmpeg : {}", if self.probe.ffmpeg_ready { "Detected" } else { "Missing" })).small().color(STONE));
         ui.label(egui::RichText::new(format!("DXGI   : {}", if self.probe.has_ddagrab { "ddagrab ready" } else { "GDI fallback" })).small().color(STONE));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if subtle_btn(ui, "Open livora.atlasresearchlabs.online").clicked() {
+                #[cfg(windows)]
+                let _ = std::process::Command::new("explorer")
+                    .arg("https://livora.atlasresearchlabs.online/")
+                    .spawn();
+            }
+            if subtle_btn(ui, "Support Livora").clicked() {
+                #[cfg(windows)]
+                let _ = std::process::Command::new("explorer")
+                    .arg("https://livora.atlasresearchlabs.online/#support")
+                    .spawn();
+            }
+            if subtle_btn(ui, "Ko-fi").clicked() {
+                #[cfg(windows)]
+                let _ = std::process::Command::new("explorer")
+                    .arg("https://ko-fi.com/sirendev")
+                    .spawn();
+            }
+            if subtle_btn(ui, "GitHub Sponsors").clicked() {
+                #[cfg(windows)]
+                let _ = std::process::Command::new("explorer")
+                    .arg("https://github.com/sponsors/madebyvictor")
+                    .spawn();
+            }
+        });
+        ui.label(
+            egui::RichText::new("Optional support (UPI: atlasresearchlabs@slc) helps fund hosting & testing.")
+                .small()
+                .color(STONE),
+        );
     }
 }
 

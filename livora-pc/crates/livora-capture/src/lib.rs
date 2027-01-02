@@ -8,6 +8,7 @@
 pub mod config;
 pub mod encoder;
 pub mod engine;
+pub mod updater;
 pub mod win32_sys;
 
 pub use config::{
@@ -23,6 +24,10 @@ pub use encoder::{
 pub use engine::{
     save_replay_from_segments, ActiveSourceMeta, LiveVideoTarget, LogEntry, LogLevel, LogSource,
     PcStreamEngine, PcStreamStats,
+};
+pub use updater::{
+    check_windows_update_blocking, parse_manifest_for_update, UpdateCheckState,
+    CURRENT_WINDOWS_BUILD, CURRENT_WINDOWS_VERSION, UPDATE_DOWNLOAD_PAGE_URL, UPDATE_MANIFEST_URL,
 };
 pub use win32_sys::{
     capture_region_thumbnail, capture_window_thumbnail, enumerate_monitors, enumerate_windows,
@@ -258,6 +263,30 @@ mod tests {
             assert!(!enumerate_monitors().is_empty());
         }
         let _ = m;
+    }
+
+    #[test]
+    fn parses_windows_update_manifest_honestly() {
+        let sample = r#"{
+            "schema": 1,
+            "commit": "abc1234",
+            "releaseNotes": "Test build",
+            "windows": {
+                "version": "0.1.1",
+                "build": 2,
+                "url": "https://livora.atlasresearchlabs.online/downloads/livora-desktop.exe",
+                "bundleUrl": "https://livora.atlasresearchlabs.online/downloads/Livora-2.0-Windows-Bundle.zip",
+                "sha256": "deadbeef"
+            }
+        }"#;
+        assert!(matches!(
+            parse_manifest_for_update(sample, 1),
+            UpdateCheckState::Available { build: 2, .. }
+        ));
+        assert!(matches!(
+            parse_manifest_for_update(sample, 2),
+            UpdateCheckState::UpToDate { .. }
+        ));
     }
 
     #[test]
