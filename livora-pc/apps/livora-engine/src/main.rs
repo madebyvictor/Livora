@@ -366,6 +366,7 @@ impl EngineRuntime {
             monitor: mon,
             window_title: self.config.selected_window_title.clone(),
             use_dxgi,
+            use_vsrc_amf: use_dxgi && self.probe.has_vsrc_amf && encoder_id.contains("amf"),
             capture_cursor: self.config.capture_cursor,
             encoder_id: encoder_id.clone(),
             output_width: self.config.output_width,

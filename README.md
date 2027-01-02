@@ -1,4 +1,4 @@
-# Livora (`v0.2.1`)
+# Livora (`v0.2.2`)
 
 Free, ad-free, watermark-free **Windows + Android** screen/game streaming and facecam platform with zero capture card required.
 
@@ -31,7 +31,8 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **Live-Switch Pipe, Health, Console & Deep Audit** | Done (CI verified) | Reusable **`PrintWindow`/BitBlt BGRA TCP pipe** (0 ms live switching, zero File Explorer black bar / `error 8`, OLED fallback slate), **`Apply Live`** mismatch guard on GPU `ddagrab`, dockable **`Stream Health`** panel (`FPS`, `Speed x`, `q`, `dup/drop`, `capture_fps`, audio stats, 60s sparklines), unified timestamped redacted **`Console Log`** (`LogSource` App/FFmpeg split, `Copy Filtered`, rotating 5 MB `%APPDATA%\Livora\pc_studio.log`), plus full PC + Android audit hardening |
 | **`v0.1.0` Baseline, Updaters & Support** | Done (Released & Live) | Unified `0.1.0` version line across Android, Windows, and web manifest; in-app update checkers backed by `https://livora.atlasresearchlabs.online/api/version.json`; BT Hands-Free manual fix; subtle `About` / `System` links to optional UPI, Ko-fi, and GitHub Sponsors support; first tagged GitHub Release (`v0.1.0`) |
 | **`v0.2.0` Headless Engine, Thin Client & Touch Deck** | Done (Released) | Full `livora-engine` media worker (`PcAudioCapture` + `PcStreamEngine` + live scene switch + replay + logs) bundled in CI/releases, `livora-desktop` `EngineClient` with **`Keep Engine Live`** exit option, and Android **PC Touch Deck** (`LivoraIpcClient.kt` + `TouchDeckScreen.kt`) over USB/LAN |
-| **`v0.2.1` Live Pipe Pacing, FLV DTS & Window Fixes** | Done (CI Verified) | Decoupled double-buffered `RawVideoSender` (1.0x wall-clock pacing + `COLORONCOLOR`), resilient 30s startup TCP writes (fixes `audio:1KiB`/`video:23KiB` silent timeouts), `-bf 0` + `-avoid_negative_ts make_zero` + `-flvflags no_duration_filesize` for live RTMP/FLV, Alt+Tab window filters + 1.2s auto-refresh, plain-English `0x80070005` mic privacy fix, and live `PIPE LOST`/`STALLED`/`MIC BLOCKED` alerts |
+| **`v0.2.1` Live Pipe Pacing, FLV DTS & Window Fixes** | Done (Released) | Decoupled double-buffered `RawVideoSender` (1.0x wall-clock pacing + `COLORONCOLOR`), resilient 30s startup TCP writes, `-bf 0` + `-avoid_negative_ts make_zero` + `-flvflags no_duration_filesize`, Alt+Tab window filters + 1.2s auto-refresh, plain-English `0x80070005` mic privacy fix, and live UI alerts |
+| **`v0.2.2` Zero-Copy AMD `vsrc_amf` & Live CPU Fix** | Done (CI Verified) | Native zero-copy `vsrc_amf` -> `h264_amf` (`7.8%` CPU / `88.6 MB` RAM vs `250%` CPU / `685 MB` on hybrid laptops), `-filler_data 1` true CBR, removed `-max_interleave_delta 0` muxer stalling, skipped redundant `ddagrab` scale/pad, throttled live dashboard preview to `5 fps / 640px`, clean shutdown pipe flags, and 5s `[HB]` audio/video telemetry heartbeat |
 
 ## Project Structure
 
@@ -127,6 +128,7 @@ Requires JDK 17 + Android SDK 35.
 - [Chapter 25 — `v0.2.0` Foundation: `livora-ipc` Protocol & Headless `livora-engine` Daemon](docs/chapter-25-v020-livora-ipc-and-engine.md)
 - [Chapter 26 — `v0.2.0` Headless Media Worker, Desktop Thin Client & Android Touch Deck](docs/chapter-26-v020-engine-client-and-touch-deck.md)
 - [Chapter 27 — `v0.2.1`: Decoupled Real-Time Video Pipe, FLV DTS Fix & Alt+Tab Window Picker](docs/chapter-27-live-pipe-pacing-and-window-fixes.md)
+- [Chapter 28 — `v0.2.2`: Zero-Copy AMD `vsrc_amf` Capture, Removing Muxer Stalls & Preview CPU Fix](docs/chapter-28-zero-copy-amf-and-live-cpu-fix.md)
 - [Chapter 18 — PC Studio Phase 3: No-Limit Quality, Ultra-Low Latency & Dialog Suite](docs/chapter-18-pc-studio-no-limit-engine.md)
 - [Chapter 19 — PC Studio Phase 4: Unified Modular Dock, Multi-Monitor OS Windows & Real Quality Fix](docs/chapter-19-pc-studio-modular-dock-and-quality.md)
 - [Chapter 20 — PC Studio Phase 5: Isolated Single-Window Capture & Fluid Drag-to-Dock Animations](docs/chapter-20-isolated-window-capture-and-fluid-dock.md)

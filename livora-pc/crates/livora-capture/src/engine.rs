@@ -1285,6 +1285,14 @@ impl PcStreamEngine {
 
     pub fn stop(&mut self) {
         let had_child = self.child.is_some();
+        // Signal sender threads BEFORE sending `q\n` to ffmpeg so normal shutdown
+        // never logs false `[FAIL] Audio/Video pipe closed: os error 10054`.
+        if let Some(ref vs) = self.video_sender {
+            vs.stop_flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(ref aus) = self.audio_sender {
+            aus.stop_flag.store(true, Ordering::Relaxed);
+        }
         // Allow longer grace finalize timeout when MP4/MOV (+faststart moov relocation) is active.
         let grace_secs = match self.active_record_format {
             Some(RecordFormat::Mp4 | RecordFormat::Mov) => 20,

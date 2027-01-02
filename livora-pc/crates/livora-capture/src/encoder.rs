@@ -26,6 +26,7 @@ pub struct EncoderInfo {
 pub struct EncoderProbeResult {
     pub ffmpeg_ready: bool,
     pub has_ddagrab: bool,
+    pub has_vsrc_amf: bool,
     pub encoders: Vec<EncoderInfo>,
     pub recommended_id: String,
 }
@@ -35,6 +36,7 @@ impl Default for EncoderProbeResult {
         Self {
             ffmpeg_ready: false,
             has_ddagrab: false,
+            has_vsrc_amf: false,
             encoders: Vec::new(),
             recommended_id: "libx264".to_string(),
         }
@@ -99,14 +101,17 @@ pub fn probe_encoders() -> EncoderProbeResult {
         .stderr(Stdio::null());
     #[cfg(windows)]
     flt_cmd.creation_flags(CREATE_NO_WINDOW);
-    let has_ddagrab = flt_cmd
+    let flt_text = flt_cmd
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("ddagrab"))
-        .unwrap_or(false);
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let has_ddagrab = flt_text.contains("ddagrab");
+    let has_vsrc_amf = flt_text.contains("vsrc_amf");
 
     EncoderProbeResult {
         ffmpeg_ready: true,
         has_ddagrab,
+        has_vsrc_amf,
         encoders: found,
         recommended_id,
     }
@@ -118,6 +123,8 @@ pub struct StreamJobSpec {
     pub monitor: Option<MonitorInfo>,
     pub window_title: String,
     pub use_dxgi: bool,
+    /// Native zero-copy AMD AMF screen capture (`vsrc_amf` -> `*_amf`) for dual-GPU laptops.
+    pub use_vsrc_amf: bool,
     pub capture_cursor: bool,
     pub encoder_id: String,
     pub output_width: u32,
@@ -184,9 +191,24 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         ColorRange::Full => "pc",
     };
 
-    // Video capture input (3 paths: GPU ddagrab, Live-Switch PrintWindow rawvideo TCP pipe, or GDI gdigrab)
+    // Video capture input (4 paths: AMD zero-copy vsrc_amf, GPU ddagrab, Live-Switch PrintWindow rawvideo TCP pipe, or GDI gdigrab)
     let using_raw_pipe = spec.video_tcp_endpoint.is_some();
-    let using_ddagrab = !using_raw_pipe && spec.source_kind == CaptureSourceKind::Display && spec.use_dxgi;
+    let has_img_overlay_early = !spec.overlay_image_path.trim().is_empty()
+        && Path::new(spec.overlay_image_path.trim()).is_file();
+    let mon_matches_output = (spec.output_width == 0 && spec.output_height == 0)
+        || spec.monitor.as_ref().is_some_and(|m| {
+            spec.output_width == (m.width & !1) && spec.output_height == (m.height & !1)
+        });
+    let using_vsrc_amf = !using_raw_pipe
+        && spec.use_vsrc_amf
+        && spec.source_kind == CaptureSourceKind::Display
+        && spec.encoder_id.contains("amf")
+        && mon_matches_output
+        && spec.overlay_text.trim().is_empty()
+        && !has_img_overlay_early
+        && spec.vertical_output.is_none();
+    let using_ddagrab = !using_raw_pipe && !using_vsrc_amf && spec.source_kind == CaptureSourceKind::Display && spec.use_dxgi;
+    let using_gpu_src = using_vsrc_amf || using_ddagrab;
     if let Some((ref v_url, vw, vh)) = spec.video_tcp_endpoint {
         let cw = vw.max(2) & !1;
         let ch = vh.max(2) & !1;
@@ -202,7 +224,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             "-i".into(),
             v_url.clone(),
         ]);
-    } else if !using_ddagrab {
+    } else if !using_gpu_src {
         args.extend([
             "-f".into(),
             "gdigrab".into(),
@@ -250,7 +272,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
     // Audio input (48 kHz stereo PCM-16LE from WASAPI Loopback + Mic mixer)
     // Do NOT pass `-thread_queue_size`: FFmpeg 9.1 rejects it on `tcp://` s16le inputs (Invalid argument).
     let audio_idx = if let Some(ref tcp_url) = spec.audio_tcp_endpoint {
-        let idx = if using_ddagrab { 0 } else { 1 };
+        let idx = if using_gpu_src { 0 } else { 1 };
         args.extend([
             "-f".into(),
             "s16le".into(),
@@ -267,13 +289,12 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
     };
 
     // Optional PNG image overlay input
-    let has_img_overlay = !spec.overlay_image_path.trim().is_empty()
-        && Path::new(spec.overlay_image_path.trim()).is_file();
+    let has_img_overlay = has_img_overlay_early;
     if has_img_overlay {
         args.extend(["-i".into(), spec.overlay_image_path.trim().to_string()]);
     }
     let img_idx = if has_img_overlay {
-        Some(if using_ddagrab {
+        Some(if using_gpu_src {
             usize::from(audio_idx.is_some())
         } else {
             1 + usize::from(audio_idx.is_some())
@@ -318,14 +339,26 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             "crop=w='min(iw\\,trunc(ih*9/16/2)*2)':h='min(ih\\,trunc(iw*16/9/2)*2)':x='(iw-ow)/2':y='(ih-oh)/2',scale={w}:{h}:flags={sws}:out_color_matrix={out_cs}:out_range={out_cr},format={enc_pix_fmt}"
         )
     });
-    let need_fc = using_ddagrab || img_idx.is_some() || vert_chain.is_some();
+    let need_fc = using_gpu_src || img_idx.is_some() || vert_chain.is_some();
 
     if need_fc {
-        let base_src = if using_ddagrab {
+        let base_src = if using_vsrc_amf {
             let idx = spec.monitor.as_ref().map(|m| m.index).unwrap_or(0);
             format!(
-                "ddagrab=output_idx={idx}:framerate={fps}:draw_mouse={cursor_flag},hwdownload,format=bgra,fps={fps},{scale_part},format={enc_pix_fmt}"
+                "vsrc_amf=monitor_index={idx}:framerate={fps}:capture_mode=keep_framerate"
             )
+        } else if using_ddagrab {
+            let idx = spec.monitor.as_ref().map(|m| m.index).unwrap_or(0);
+            // Skip redundant CPU bicubic scale+pad when output resolution already matches monitor size.
+            if mon_matches_output && !has_img_overlay && drawtext_clause.is_empty() {
+                format!(
+                    "ddagrab=output_idx={idx}:framerate={fps}:draw_mouse={cursor_flag},hwdownload,format=bgra,fps={fps},format={enc_pix_fmt}"
+                )
+            } else {
+                format!(
+                    "ddagrab=output_idx={idx}:framerate={fps}:draw_mouse={cursor_flag},hwdownload,format=bgra,fps={fps},{scale_part},format={enc_pix_fmt}"
+                )
+            }
         } else {
             format!("[0:v:0]{scale_part},format={enc_pix_fmt}")
         };
@@ -385,6 +418,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         spec,
         enc,
         enc_pix_fmt,
+        using_vsrc_amf,
         bitrate_k,
         bufsize_k,
         qp,
@@ -452,7 +486,6 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             if !is_srt {
                 args.extend([
                     "-avoid_negative_ts".into(), "make_zero".into(),
-                    "-max_interleave_delta".into(), "0".into(),
                     "-flvflags".into(), "no_duration_filesize".into(),
                 ]);
             }
@@ -477,10 +510,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             args.extend(["-flags".into(), "+global_header".into()]);
         }
         if has_rtmp_flv {
-            args.extend([
-                "-avoid_negative_ts".into(), "make_zero".into(),
-                "-max_interleave_delta".into(), "0".into(),
-            ]);
+            args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
         }
         args.extend(["-f".into(), "tee".into(), tee_parts.join("|")]);
     }
@@ -499,6 +529,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
             spec,
             enc,
             enc_pix_fmt,
+            false,
             vert_br,
             vert_buf,
             qp,
@@ -534,6 +565,7 @@ fn push_video_encoder_args(
     spec: &StreamJobSpec,
     enc: &str,
     enc_pix_fmt: &str,
+    zero_copy_amf: bool,
     bitrate_k: u32,
     bufsize_k: u32,
     qp: u32,
@@ -598,11 +630,17 @@ fn push_video_encoder_args(
             EncoderPreset::Balanced => "balanced",
             EncoderPreset::Quality | EncoderPreset::MaxQuality => "quality",
         };
-        let usage = if spec.latency_tune == LatencyTune::UltraLow { "lowlatency" } else { "transcoding" };
+        let usage = if spec.latency_tune == LatencyTune::UltraLow { "ultralowlatency" } else { "transcoding" };
         args.extend(["-usage".into(), usage.into(), "-quality".into(), quality.into()]);
         match spec.rate_control {
             RateControl::Cbr => {
-                args.extend(["-rc".into(), "cbr".into(), "-b:v".into(), format!("{bitrate_k}k"), "-maxrate".into(), format!("{bitrate_k}k"), "-bufsize".into(), format!("{bufsize_k}k")]);
+                args.extend([
+                    "-rc".into(), "cbr".into(),
+                    "-filler_data".into(), "1".into(),
+                    "-b:v".into(), format!("{bitrate_k}k"),
+                    "-maxrate".into(), format!("{bitrate_k}k"),
+                    "-bufsize".into(), format!("{bufsize_k}k"),
+                ]);
             }
             RateControl::Vbr => {
                 let amf_rc = if spec.latency_tune == LatencyTune::MaxQuality { "vbr_peak" } else { "vbr_latency" };
@@ -612,7 +650,11 @@ fn push_video_encoder_args(
                 args.extend(["-rc".into(), "cqp".into(), "-qp_i".into(), effective_qp.to_string(), "-qp_p".into(), effective_qp.to_string(), "-qp_b".into(), effective_qp.to_string()]);
             }
         }
-        args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), enc_pix_fmt.into()]);
+        if zero_copy_amf {
+            args.extend(["-bf".into(), bf.to_string(), "-fps_mode".into(), "cfr".into()]);
+        } else {
+            args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), enc_pix_fmt.into()]);
+        }
     } else if is_qsv {
         let preset = match spec.encoder_preset {
             EncoderPreset::Fastest => "veryfast",

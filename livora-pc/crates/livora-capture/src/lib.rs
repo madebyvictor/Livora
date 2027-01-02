@@ -54,6 +54,7 @@ mod tests {
             }),
             window_title: String::new(),
             use_dxgi: false,
+            use_vsrc_amf: false,
             capture_cursor: true,
             encoder_id: "h264_nvenc".into(),
             output_width: 1920,
@@ -325,7 +326,28 @@ mod tests {
         let bf_idx = args.iter().position(|a| a == "-bf").unwrap();
         assert_eq!(args[bf_idx + 1], "0");
         assert!(args.contains(&"-avoid_negative_ts".to_string()));
-        assert!(args.contains(&"-max_interleave_delta".to_string()));
+        assert!(!args.contains(&"-max_interleave_delta".to_string()));
         assert!(args.contains(&"no_duration_filesize".to_string()));
+    }
+
+    #[test]
+    fn builds_zero_copy_vsrc_amf_cbr_args() {
+        let mut spec = sample_spec();
+        spec.use_dxgi = true;
+        spec.use_vsrc_amf = true;
+        spec.encoder_id = "h264_amf".into();
+        spec.output_width = 0;
+        spec.output_height = 0;
+        spec.fps = 60;
+        spec.bitrate_kbps = 9000;
+        spec.rate_control = RateControl::Cbr;
+        spec.latency_tune = LatencyTune::UltraLow;
+        let args = build_ffmpeg_args(&spec);
+        let fc = args.iter().find(|a| a.contains("vsrc_amf=")).unwrap();
+        assert!(fc.contains("capture_mode=keep_framerate"));
+        assert!(!fc.contains("hwdownload"));
+        assert!(args.contains(&"-filler_data".to_string()));
+        assert!(args.contains(&"cfr".to_string()));
+        assert!(!args.contains(&"-pix_fmt".to_string()));
     }
 }
