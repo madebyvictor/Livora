@@ -38,8 +38,15 @@ Network checks on the device confirmed why:
 ### 3. Embedded Windows Icon (Included from `252dbc8`)
 - `livora-pc/apps/livora-desktop/assets/livora.ico` (7-frame PNG-in-ICO, `16..256` px), `livora.rc`, and zero-dependency `build.rs` invoking MSVC `rc.exe` permanently embed "The Bridge" icon inside `livora-desktop.exe` for Windows Start Menu, taskbar, and Alt+Tab.
 
+## `v0.2.5` Hotfix: Explicit IPv4 Loopback Bind
+
+On the first live device test of `v0.2.4-debug`, the Happy-Eyeballs relay connected upstream to YouTube over IPv4 (`192.178.173.134:443`) in **295 ms** (down from 40.05 s), but `RtmpClient` immediately got `ECONNREFUSED` on `127.0.0.1:<port>`.
+
+- **Root cause:** On Android `libcore`, `InetAddress.getLoopbackAddress()` returns IPv6 `::1`, so `ServerSocket(0, 1, InetAddress.getLoopbackAddress())` listened on `[::1]:<port>` while `RtmpClient` dialed IPv4 `127.0.0.1:<port>`.
+- **Fix:** Bind explicitly to `InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))` with backlog `4`, and log local accept and `tcUrl` origin rewrite for traceability.
+
 ## Verification Plan
 
-- Confirm GitHub Actions `build-android` and `build-windows` (tests + release EXEs) pass on tag `v0.2.4`.
+- Confirm GitHub Actions `build-android` and `build-windows` (tests + release EXEs) pass on tag `v0.2.5`.
 - Sync `livora-desktop.exe`, `livora-engine.exe`, `Livora.apk`, `Livora-2.0-Windows-Bundle.zip`, and updated `version.json` to `livora.atlasresearchlabs.online` and local `Livora-2.0/`.
-- Upgrade the connected Android device and confirm `RTMP upstream connected via IPv4 ... in ~200ms` and live `NetStream.Publish.Start` on YouTube.
+- Upgrade the connected Android device and confirm `RTMP upstream connected via IPv4`, `Local RTMP relay accepted client`, `Rewrote RTMP connect tcUrl origin`, and live `NetStream.Publish.Start` on YouTube.

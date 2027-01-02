@@ -1,4 +1,4 @@
-# Livora (`v0.2.4`)
+# Livora (`v0.2.5`)
 
 Free, ad-free, watermark-free **Windows + Android** screen/game streaming and facecam platform with zero capture card required.
 
@@ -34,7 +34,8 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **`v0.2.1` Live Pipe Pacing, FLV DTS & Window Fixes** | Done (Released) | Decoupled double-buffered `RawVideoSender` (1.0x wall-clock pacing + `COLORONCOLOR`), resilient 30s startup TCP writes, `-bf 0` + `-avoid_negative_ts make_zero` + `-flvflags no_duration_filesize`, Alt+Tab window filters + 1.2s auto-refresh, plain-English `0x80070005` mic privacy fix, and live UI alerts |
 | **`v0.2.2` Zero-Copy AMD `vsrc_amf` & Live CPU Fix** | Done (Released) | Native zero-copy `vsrc_amf` -> `h264_amf` (`7.8%` CPU / `88.6 MB` RAM vs `250%` CPU / `685 MB` on hybrid laptops), `-filler_data 1` true CBR, removed `-max_interleave_delta 0` muxer stalling, skipped redundant `ddagrab` scale/pad, throttled live dashboard preview to `5 fps / 640px`, clean shutdown pipe flags, and 5s `[HB]` audio/video telemetry heartbeat |
 | **`v0.2.3` Studio Audio DSP & RDNA3 Zero-Copy AV1** | Done (Released) | 40 ms WASAPI jitter pre-buffer + smooth underrun decay, 180 ms BT ceiling, 4-point Catmull-Rom cubic Hermite resampler, live WASAPI error forwarding + auto-recovery on default output switch, `-aac_coder twoloop` (256–320k), and zero-copy `AV1` / `HEVC` / `H.264 120 fps` AMD presets |
-| **`v0.2.4` Android Happy-Eyeballs RTMP & Windows Icon** | Done (CI Pending) | Loopback Happy-Eyeballs TCP/TLS relay (`RtmpTlsRelay`) with proper SNI, HTTPS cert verification, `tcUrl` rewrite, and instant cancel on broken-IPv6 Wi-Fi; real failure reasons on `Session Ended`; embedded 7-frame "The Bridge" `livora.ico` in `livora-desktop.exe` |
+| **`v0.2.4` Android Happy-Eyeballs RTMP & Windows Icon** | Done (Released) | Loopback Happy-Eyeballs TCP/TLS relay (`RtmpTlsRelay`) with proper SNI, HTTPS cert verification, `tcUrl` rewrite, and instant cancel on broken-IPv6 Wi-Fi; real failure reasons on `Session Ended`; embedded 7-frame "The Bridge" `livora.ico` in `livora-desktop.exe` |
+| **`v0.2.5` IPv4 Loopback Bind Hotfix** | Done (CI Pending) | Fixed Android `InetAddress.getLoopbackAddress()` returning `::1` vs `127.0.0.1` (`ECONNREFUSED`) by binding the local relay explicitly to IPv4 `127.0.0.1` (backlog `4`) |
 
 ## Project Structure
 

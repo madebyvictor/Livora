@@ -131,6 +131,7 @@ class RtmpTlsRelay private constructor(
             }
 
             localSocket = local
+            Log.i(TAG, "[INFO] Local RTMP relay accepted client on 127.0.0.1:$localPort")
             runCatching {
                 local.tcpNoDelay = true
                 local.receiveBufferSize = 256 * 1024
@@ -255,7 +256,10 @@ class RtmpTlsRelay private constructor(
             Log.i(TAG, "[PASS] RTMP upstream connected via $fam ($addrStr:${endpoint.port}, tls=${endpoint.useTls}) in ${elapsedMs}ms")
 
             val server = try {
-                ServerSocket(0, 1, InetAddress.getLoopbackAddress()).apply {
+                // Always bind explicit IPv4 127.0.0.1: Android's InetAddress.getLoopbackAddress()
+                // returns IPv6 ::1, which causes ECONNREFUSED when RtmpClient connects to 127.0.0.1.
+                val ipv4Loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+                ServerSocket(0, 4, ipv4Loopback).apply {
                     soTimeout = 5_000
                 }
             } catch (e: IOException) {
@@ -515,6 +519,7 @@ class RtmpTlsRelay private constructor(
                 output.write(rawWire.toByteArray())
                 return
             }
+            Log.i(TAG, "[INFO] Rewrote RTMP connect tcUrl origin -> $remoteOrigin")
 
             val newHeader = rest.copyOf()
             newHeader[3] = ((rewrittenBody.size ushr 16) and 0xFF).toByte()
