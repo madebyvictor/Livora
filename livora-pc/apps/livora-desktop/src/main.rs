@@ -7,6 +7,7 @@
 //!       and zero-reencode RTMP/RTMPS/SRT multistream fan-out
 //! - M4: Windows 11 Virtual Camera shared-memory bridge + real OS/COM status probe
 
+mod engine_client;
 mod nv12_renderer;
 mod studio_ui;
 
@@ -316,6 +317,7 @@ impl eframe::App for LivoraDesktopApp {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close_now {
             let active = self.studio.engine.is_running()
                 || self.studio.has_pending_reconnect()
+                || self.studio.is_engine_streaming()
                 || self.engine.as_ref().is_some_and(|e| {
                     let s = e.telemetry();
                     s.is_recording || s.state == ConnectionState::Streaming
@@ -326,6 +328,7 @@ impl eframe::App for LivoraDesktopApp {
             }
         }
         if self.show_close_confirm {
+            let engine_live = self.studio.is_engine_streaming();
             egui::Window::new("Confirm Exit")
                 .collapsible(false)
                 .resizable(false)
@@ -339,14 +342,33 @@ impl eframe::App for LivoraDesktopApp {
                 )
                 .show(ctx, |ui| {
                     ui.label(egui::RichText::new("A stream or recording is currently active.").color(MARBLE).strong());
-                    ui.label(egui::RichText::new("Closing now stops all outputs cleanly.").small().color(STONE));
+                    let sub = if engine_live {
+                        "Keep Engine Live closes only this UI while livora-engine keeps broadcasting."
+                    } else {
+                        "Closing now stops all outputs cleanly."
+                    };
+                    ui.label(egui::RichText::new(sub).small().color(STONE));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if pill_button(ui, "Cancel", false).clicked() {
                             self.show_close_confirm = false;
                         }
+                        if engine_live && pill_button(ui, "Keep Engine Live", false).clicked() {
+                            self.studio.stop_stream();
+                            if let Some(ref mut eng) = self.engine {
+                                eng.stop();
+                            }
+                            self.allow_close_now = true;
+                            self.show_close_confirm = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                         if pill_button(ui, "Stop & Exit", true).clicked() {
                             self.studio.stop_stream();
+                            if engine_live {
+                                let _ = engine_client::send_engine_command(
+                                    livora_ipc::EngineCommand::StopStream,
+                                );
+                            }
                             if let Some(ref mut eng) = self.engine {
                                 eng.stop();
                             }

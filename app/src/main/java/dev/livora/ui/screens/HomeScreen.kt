@@ -89,7 +89,8 @@ fun HomeScreen(
     onQuickSelectUsb: () -> Unit = {},
     onApplyProfile: (SavedStreamProfile) -> Unit = {},
     onRequestMicPermission: () -> Unit = {},
-    onOpenGuide: () -> Unit = {}
+    onOpenGuide: () -> Unit = {},
+    onOpenTouchDeck: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -355,6 +356,13 @@ fun HomeScreen(
                     val target = pendingUpdate?.downloadUrl ?: UPDATE_PAGE_URL
                     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
                 }
+            )
+            ObsidianHairlineDivider()
+            StatusRow(
+                label = "PC Touch Deck",
+                value = "Remote control",
+                emphasize = false,
+                onClick = onOpenTouchDeck
             )
             ObsidianHairlineDivider()
             StatusRow(

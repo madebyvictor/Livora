@@ -1377,7 +1377,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "livora-audio"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "cpal",
  "parking_lot",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "livora-capture"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "parking_lot",
  "serde",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "livora-core"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "livora-audio",
  "livora-net",
@@ -1415,13 +1415,14 @@ dependencies = [
 
 [[package]]
 name = "livora-desktop"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "eframe",
  "livora-audio",
  "livora-capture",
  "livora-core",
+ "livora-ipc",
  "livora-protocol",
  "livora-record",
  "parking_lot",
@@ -1430,8 +1431,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "livora-engine"
+version = "0.1.0"
+dependencies = [
+ "livora-audio",
+ "livora-capture",
+ "livora-ipc",
+ "parking_lot",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "livora-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "livora-net"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "livora-protocol",
  "local-ip-address",
@@ -1444,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "livora-protocol"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1454,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "livora-record"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "livora-video",
  "parking_lot",
@@ -1465,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "livora-spout"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "thiserror 1.0.69",
  "tracing",
@@ -1473,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "livora-vcam"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "thiserror 1.0.69",
  "tracing",
@@ -1481,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "livora-video"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "parking_lot",
  "thiserror 1.0.69",

@@ -35,6 +35,7 @@ import dev.livora.ui.screens.HomeScreen
 import dev.livora.ui.screens.ProbeScreen
 import dev.livora.ui.screens.StreamConfigScreen
 import dev.livora.ui.screens.StreamingScreen
+import dev.livora.ui.screens.TouchDeckScreen
 import dev.livora.ui.screens.UserGuideScreen
 import dev.livora.ui.theme.BackgroundDeep
 import dev.livora.ui.theme.LivoraTheme
@@ -109,6 +110,7 @@ class MainActivity : ComponentActivity() {
                 var showConfig by rememberSaveable { mutableStateOf(false) }
                 var showStreaming by rememberSaveable { mutableStateOf(false) }
                 var showGuide by rememberSaveable { mutableStateOf(false) }
+                var showTouchDeck by rememberSaveable { mutableStateOf(false) }
 
                 val permissionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
@@ -225,6 +227,11 @@ class MainActivity : ComponentActivity() {
                             // Built-in offline User Guide
                             showGuide -> {
                                 UserGuideScreen(onBack = { showGuide = false })
+                            }
+
+                            // PC Touch Deck (v0.2.0 livora-ipc client)
+                            showTouchDeck -> {
+                                TouchDeckScreen(onBack = { showTouchDeck = false })
                             }
 
                             // Session is active — show streaming screen
@@ -374,7 +381,8 @@ class MainActivity : ComponentActivity() {
                                     onRequestMicPermission = {
                                         permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                                     },
-                                    onOpenGuide = { showGuide = true }
+                                    onOpenGuide = { showGuide = true },
+                                    onOpenTouchDeck = { showTouchDeck = true }
                                 )
                             }
                         }

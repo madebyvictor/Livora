@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+livora-audio = { path = "../../crates/livora-audio" }
 livora-capture = { path = "../../crates/livora-capture" }
 livora-ipc = { path = "../../crates/livora-ipc" }
 parking_lot.workspace = true

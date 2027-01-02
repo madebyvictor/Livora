@@ -23,7 +23,7 @@ pub use encoder::{
 };
 pub use engine::{
     save_replay_from_segments, ActiveSourceMeta, LiveVideoTarget, LogEntry, LogLevel, LogSource,
-    PcStreamEngine, PcStreamStats,
+    PcStreamEngine, PcStreamStats, SharedPcmSender,
 };
 pub use updater::{
     check_windows_update_blocking, parse_manifest_for_update, UpdateCheckState,

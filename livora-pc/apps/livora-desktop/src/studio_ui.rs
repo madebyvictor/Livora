@@ -15,6 +15,9 @@
 //!     * Fast-attack, smooth-decay audio peak meters
 //! - Zero emojis, zero pulsing dots, zero mock/fake numbers.
 
+use crate::engine_client::{
+    poll_engine_snapshot, send_engine_command, spawn_engine_exe, EngineSnapshot,
+};
 use eframe::egui;
 use livora_audio::{list_input_devices, list_output_devices, PcAudioCapture, PcAudioControls};
 use livora_capture::{
@@ -276,6 +279,10 @@ pub struct PcStudioState {
     config_dirty_since: Option<Instant>,
     update_state: Arc<Mutex<UpdateCheckState>>,
     update_check_started: bool,
+    engine_snap: Arc<Mutex<EngineSnapshot>>,
+    engine_poll_in_flight: Arc<AtomicBool>,
+    last_engine_poll: Instant,
+    engine_lan_mode: bool,
     // Background sharp preview thread
     preview_target: Arc<Mutex<PreviewTarget>>,
     preview_frame: Arc<Mutex<Option<PreviewFrame>>>,
@@ -461,6 +468,10 @@ impl PcStudioState {
             config_dirty_since: None,
             update_state: Arc::new(Mutex::new(UpdateCheckState::Idle)),
             update_check_started: false,
+            engine_snap: Arc::new(Mutex::new(EngineSnapshot::default())),
+            engine_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            last_engine_poll: Instant::now() - Duration::from_secs(10),
+            engine_lan_mode: false,
             preview_target,
             preview_frame,
             preview_dims: (0, 0),
@@ -1206,11 +1217,51 @@ impl PcStudioState {
             });
     }
 
+    pub fn is_engine_streaming(&self) -> bool {
+        let s = self.engine_snap.lock();
+        s.connected && s.state.as_ref().is_some_and(|st| st.streaming || st.recording)
+    }
+
+    pub fn poll_engine_async(&mut self) {
+        if self.last_engine_poll.elapsed() < Duration::from_millis(1800) {
+            return;
+        }
+        if self.engine_poll_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.last_engine_poll = Instant::now();
+        let slot = Arc::clone(&self.engine_snap);
+        let flag = Arc::clone(&self.engine_poll_in_flight);
+        let _ = std::thread::Builder::new()
+            .name("livora-engine-poll".to_string())
+            .spawn(move || {
+                let snap = poll_engine_snapshot();
+                *slot.lock() = snap;
+                flag.store(false, Ordering::Release);
+            });
+    }
+
+    pub fn send_engine_cmd_async(&mut self, cmd: livora_ipc::EngineCommand) {
+        let slot = Arc::clone(&self.engine_snap);
+        let _ = std::thread::Builder::new()
+            .name("livora-engine-cmd".to_string())
+            .spawn(move || {
+                let msg = match send_engine_command(cmd) {
+                    Ok(m) => m,
+                    Err(e) => e,
+                };
+                let mut snap = poll_engine_snapshot();
+                snap.last_message = msg;
+                *slot.lock() = snap;
+            });
+    }
+
     pub fn render(&mut self, ctx: &egui::Context) -> bool {
         if !self.update_check_started {
             self.update_check_started = true;
             self.trigger_update_check();
         }
+        self.poll_engine_async();
         self.maybe_flush_config();
         let mut stats = self.engine.stats();
         self.tick_metrics(&stats);
@@ -3712,6 +3763,62 @@ impl PcStudioState {
         ui.label(egui::RichText::new(format!("Videos : {}", self.active_recordings_dir().display())).small().color(STONE));
         ui.label(egui::RichText::new(format!("FFmpeg : {}", if self.probe.ffmpeg_ready { "Detected" } else { "Missing" })).small().color(STONE));
         ui.label(egui::RichText::new(format!("DXGI   : {}", if self.probe.has_ddagrab { "ddagrab ready" } else { "GDI fallback" })).small().color(STONE));
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Headless Engine (v0.2.0)").size(13.5).strong().color(MARBLE));
+        let eng = self.engine_snap.lock().clone();
+        if eng.connected {
+            let st_txt = match &eng.state {
+                Some(s) if s.streaming => format!("Live (PID {})", s.ffmpeg_pid.unwrap_or(0)),
+                Some(s) if s.recording => format!("Recording (PID {})", s.ffmpeg_pid.unwrap_or(0)),
+                _ => "Idle / Connected".to_string(),
+            };
+            let hp_txt = match &eng.health {
+                Some(h) => format!("RAM {:.1} MB | FPS {:.1} | Drop {}", h.process_ram_mb, h.output_fps, h.drop_frames),
+                None => "Sampling telemetry...".to_string(),
+            };
+            ui.label(egui::RichText::new(format!("{st_txt} | {hp_txt}")).small().color(MARBLE));
+            ui.label(egui::RichText::new(format!("Deck token: {} ({})", eng.token_hint, eng.last_message)).small().color(STONE));
+            ui.horizontal_wrapped(|ui| {
+                if pill_button(ui, "Go Live via Engine", true).clicked() {
+                    self.send_engine_cmd_async(livora_ipc::EngineCommand::StartStream);
+                }
+                if subtle_btn(ui, "Record").clicked() {
+                    self.send_engine_cmd_async(livora_ipc::EngineCommand::StartRecord);
+                }
+                if subtle_btn(ui, "Save Replay").clicked() {
+                    self.send_engine_cmd_async(livora_ipc::EngineCommand::SaveReplay);
+                }
+                if subtle_btn(ui, "Stop").clicked() {
+                    self.send_engine_cmd_async(livora_ipc::EngineCommand::StopStream);
+                }
+                if subtle_btn(ui, "Shutdown Engine").clicked() {
+                    self.send_engine_cmd_async(livora_ipc::EngineCommand::Shutdown);
+                }
+            });
+        } else {
+            ui.label(egui::RichText::new(format!("Status: offline ({})", eng.last_message)).small().color(STONE));
+            ui.checkbox(&mut self.engine_lan_mode, "Allow LAN Touch Deck (0.0.0.0:19874, token-protected)");
+            ui.horizontal_wrapped(|ui| {
+                if pill_button(ui, "Launch Headless Engine", true).clicked() {
+                    match spawn_engine_exe(self.engine_lan_mode) {
+                        Ok(()) => {
+                            self.status_message = "Launched livora-engine".to_string();
+                            self.last_engine_poll = Instant::now() - Duration::from_secs(10);
+                        }
+                        Err(e) => self.status_message = e,
+                    }
+                }
+                if subtle_btn(ui, "Check Token Path").clicked() {
+                    let mut p = StudioConfig::config_path();
+                    p.set_file_name("engine.token");
+                    self.status_message = format!("Token file: {}", p.display());
+                }
+            });
+        }
+        ui.add_space(10.0);
+        ui.separator();
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if subtle_btn(ui, "Open livora.atlasresearchlabs.online").clicked() {

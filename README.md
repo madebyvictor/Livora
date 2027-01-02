@@ -30,7 +30,7 @@ Connect your Android device to Windows over **USB (`adb reverse`)** or **Wi-Fi 5
 | **Sprint 2 & 3 (DSP, Overlays, Dual Canvas, Replay)** | Implemented | PC audio device pickers, 80 Hz high-pass, 7.1/5.1/quad downmix, word-boundary BT call-mode warning, wired `StudioScene` audio flags, VBR/CQP-aware platform warnings, single auto-reconnect supervisor, close-while-live confirmation modal, Win32 folder picker, 6s USB fast-replug check, rolling **Stats sparklines**, **60s PC Instant Replay** (in-app `Ctrl+Shift+F10`, background export), optional **Text/PNG Overlays** (explicit Windows `fontfile=`, unified `gdigrab` + `ddagrab`), **Dual-Canvas 9:16 vertical MKV**, `*.rtmps.youtube.com` TLS fix, FFmpeg 9.1 `tcp://` fix, full stderr secret redaction |
 | **Live-Switch Pipe, Health, Console & Deep Audit** | Done (CI verified) | Reusable **`PrintWindow`/BitBlt BGRA TCP pipe** (0 ms live switching, zero File Explorer black bar / `error 8`, OLED fallback slate), **`Apply Live`** mismatch guard on GPU `ddagrab`, dockable **`Stream Health`** panel (`FPS`, `Speed x`, `q`, `dup/drop`, `capture_fps`, audio stats, 60s sparklines), unified timestamped redacted **`Console Log`** (`LogSource` App/FFmpeg split, `Copy Filtered`, rotating 5 MB `%APPDATA%\Livora\pc_studio.log`), plus full PC + Android audit hardening |
 | **`v0.1.0` Baseline, Updaters & Support** | Done (Released & Live) | Unified `0.1.0` version line across Android, Windows, and web manifest; in-app update checkers backed by `https://livora.atlasresearchlabs.online/api/version.json`; BT Hands-Free manual fix; subtle `About` / `System` links to optional UPI, Ko-fi, and GitHub Sponsors support; first tagged GitHub Release (`v0.1.0`) |
-| **`v0.2.0` Foundation (`livora-ipc` + `livora-engine`)** | In Progress | Zero-bloat length-prefixed IPC crate with constant-time token auth + headless Rust `livora-engine` micro-service daemon (`127.0.0.1:19874`) wired to real `StudioConfig`, `PcStreamEngine`, health metrics, and redacted logs; media worker & desktop thin-client handoff next |
+| **`v0.2.0` Headless Engine, Thin Client & Touch Deck** | In Progress | Full `livora-engine` media worker (`PcAudioCapture` + `PcStreamEngine` + live scene switch + replay + logs) bundled in CI/releases, `livora-desktop` `EngineClient` with **`Keep Engine Live`** exit option, and Android **PC Touch Deck** (`LivoraIpcClient.kt` + `TouchDeckScreen.kt`) over USB/LAN |
 
 ## Project Structure
 
@@ -62,7 +62,8 @@ livora-pc/        -- Rust workspace (Windows receiver)
     livora-vcam/     -- Win11 VirtualCam SHM publisher + RtlGetVersion/COM registry probe
     livora-core/     -- ReceiverEngine orchestrator + live TelemetrySnapshot + E2E test
   apps/
-    livora-desktop/  -- Native eframe/wgpu preview, WGSL NV12->RGB shader, HUD, hotkeys & controls
+    livora-desktop/  -- Native eframe/wgpu preview, WGSL NV12->RGB shader, HUD, EngineClient & controls
+    livora-engine/   -- Headless micro-service daemon owning capture, WASAPI audio, FFmpeg & IPC
   native/
     vcam-source/     -- Companion C++17 CMake skeleton for Windows 11 MF Virtual Camera DLL
 ```
@@ -74,8 +75,8 @@ livora-pc/        -- Rust workspace (Windows receiver)
 Push to `main` (or trigger **Actions -> Build Livora 2.0 -> Run workflow**) to build both binaries automatically via [`.github/workflows/build.yml`](.github/workflows/build.yml):
 
 - **`livora-android-apk`**: `app-debug.apk` (built on `ubuntu-latest` with JDK 17 + Android SDK 35)
-- **`livora-windows-exe`**: `livora-desktop.exe` (built on `windows-latest` with MSVC)
-- **`Livora-2.0-Windows-Bundle.zip`**: Ready-to-use plug-and-play folder containing `livora-desktop.exe`, `Livora.apk`, official `adb.exe` + DLLs, and `USER-MANUAL.md`
+- **`livora-windows-exe`**: `livora-desktop.exe` and `livora-engine.exe` (built on `windows-latest` with MSVC)
+- **`Livora-2.0-Windows-Bundle.zip`**: Ready-to-use plug-and-play folder containing `livora-desktop.exe`, `livora-engine.exe`, `Livora.apk`, official `adb.exe` + DLLs, and `USER-MANUAL.md`
 
 Pushing a tag like `v2.0.0-alpha.1` automatically publishes a GitHub Release with all three artifacts attached.
 
@@ -123,12 +124,12 @@ Requires JDK 17 + Android SDK 35.
 - [Chapter 23 — Live-Switch Video Pipe, Stream Health, Unified Console & Deep Audit](docs/chapter-23-live-pipe-health-and-console.md)
 - [Chapter 24 — `v0.1.0` Release Line, In-App Updaters & Optional Support](docs/chapter-24-v010-release-and-updater.md)
 - [Chapter 25 — `v0.2.0` Foundation: `livora-ipc` Protocol & Headless `livora-engine` Daemon](docs/chapter-25-v020-livora-ipc-and-engine.md)
+- [Chapter 26 — `v0.2.0` Headless Media Worker, Desktop Thin Client & Android Touch Deck](docs/chapter-26-v020-engine-client-and-touch-deck.md)
 - [Chapter 18 — PC Studio Phase 3: No-Limit Quality, Ultra-Low Latency & Dialog Suite](docs/chapter-18-pc-studio-no-limit-engine.md)
 - [Chapter 19 — PC Studio Phase 4: Unified Modular Dock, Multi-Monitor OS Windows & Real Quality Fix](docs/chapter-19-pc-studio-modular-dock-and-quality.md)
 - [Chapter 20 — PC Studio Phase 5: Isolated Single-Window Capture & Fluid Drag-to-Dock Animations](docs/chapter-20-isolated-window-capture-and-fluid-dock.md)
 - [Chapter 21 — Sprint 1 Hardening: Security, Deadlocks & Audio/Video Correctness](docs/chapter-21-sprint1-hardening.md)
 - [Chapter 22 — Sprint 2 & Sprint 3: Production Reliability, Audio DSP, Overlays, Dual Canvas & Instant Replay](docs/chapter-22-sprint2-and-sprint3.md)
-- [Chapter 23 — Live-Switch Video Pipe, Stream Health Telemetry, Unified Console & Deep Audit](docs/chapter-23-live-pipe-health-and-console.md)
 
 ## License
 

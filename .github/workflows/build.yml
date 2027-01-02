@@ -65,14 +65,16 @@ jobs:
       - name: Run Rust workspace unit tests
         run: cargo test --manifest-path livora-pc/Cargo.toml --workspace --exclude livora-desktop
 
-      - name: Build livora-desktop.exe (release)
-        run: cargo build --release --manifest-path livora-pc/Cargo.toml -p livora-desktop
+      - name: Build livora-desktop.exe and livora-engine.exe (release)
+        run: cargo build --release --manifest-path livora-pc/Cargo.toml -p livora-desktop -p livora-engine
 
-      - name: Upload Windows EXE artifact
+      - name: Upload Windows EXE artifacts
         uses: actions/upload-artifact@v4
         with:
           name: livora-windows-exe
-          path: livora-pc/target/release/livora-desktop.exe
+          path: |
+            livora-pc/target/release/livora-desktop.exe
+            livora-pc/target/release/livora-engine.exe
           if-no-files-found: error
 
   package-bundle:
@@ -103,6 +105,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $out | Out-Null
 
           Copy-Item "bundle_in/windows/livora-desktop.exe" "$out/livora-desktop.exe"
+          Copy-Item "bundle_in/windows/livora-engine.exe" "$out/livora-engine.exe"
           Copy-Item "bundle_in/android/app-debug.apk" "$out/Livora.apk"
           Copy-Item "docs/user-manual.md" "$out/USER-MANUAL.md"
 
@@ -130,4 +133,5 @@ jobs:
             Livora-2.0-Windows-Bundle.zip
             bundle_in/android/app-debug.apk
             bundle_in/windows/livora-desktop.exe
+            bundle_in/windows/livora-engine.exe
           generate_release_notes: true
