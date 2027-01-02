@@ -376,7 +376,7 @@ impl eframe::App for LivoraDesktopApp {
                             let dir = if self.mode == AppMode::PhoneCapture {
                                 self.engine
                                     .as_ref()
-                                    .map(|e| e.recordings_dir())
+                                    .map(|e| e.recordings_dir().clone())
                                     .unwrap_or_else(|| self.studio.active_recordings_dir())
                             } else {
                                 self.studio.active_recordings_dir()
