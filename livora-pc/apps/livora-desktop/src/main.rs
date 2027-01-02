@@ -111,8 +111,39 @@ struct LivoraDesktopApp {
 }
 
 impl LivoraDesktopApp {
+    fn install_system_fonts(ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            let mut fonts = egui::FontDefinitions::default();
+            let mut loaded_any = false;
+            for (name, path) in [
+                ("segoe_ui", r"C:\Windows\Fonts\segoeui.ttf"),
+                ("segoe_sym", r"C:\Windows\Fonts\seguisym.ttf"),
+            ] {
+                if let Ok(bytes) = std::fs::read(path) {
+                    fonts
+                        .font_data
+                        .insert(name.to_owned(), egui::FontData::from_owned(bytes));
+                    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                        fam.push(name.to_owned());
+                    }
+                    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                        fam.push(name.to_owned());
+                    }
+                    loaded_any = true;
+                }
+            }
+            if loaded_any {
+                ctx.set_fonts(fonts);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = ctx;
+    }
+
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         nv12_renderer::init_gpu_state(cc);
+        Self::install_system_fonts(&cc.egui_ctx);
 
         let mut visuals = egui::Visuals::dark();
         // NOTE: Do NOT set override_text_color here -- it overrides selected button black text

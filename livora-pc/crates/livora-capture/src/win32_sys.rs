@@ -28,24 +28,34 @@ pub struct WindowInfo {
     pub title: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub is_minimized: bool,
 }
 
 impl WindowInfo {
-    /// Clean label for UI display without unrenderable emoji/tofu boxes.
+    /// Clean label for UI display: keeps real small-caps/box-drawing glyphs
+    /// (rendered by Segoe UI / Segoe UI Symbol fallbacks) while dropping
+    /// unrenderable CJK vertical/compatibility dividers and emoji glyphs.
     /// Keeps the original `title` intact for FFmpeg `gdigrab title=...`.
     pub fn display_title(&self) -> String {
         let mut out = String::with_capacity(self.title.len());
         let mut prev_space = false;
         for c in self.title.chars() {
             let code = c as u32;
-            let is_emoji_or_tofu = (0x1F000..=0x1FFFF).contains(&code)
+            let drop_glyph = (0x1F000..=0x1FFFF).contains(&code)
                 || (0x2600..=0x27BF).contains(&code)
                 || (0x2B00..=0x2BFF).contains(&code)
                 || (0x2300..=0x23FF).contains(&code)
+                || (0x3000..=0x303F).contains(&code)
+                || (0xFE30..=0xFE4F).contains(&code)
                 || code == 0xFE0F
                 || code == 0x200D
                 || code == 0x20E3;
-            if is_emoji_or_tofu {
+            if drop_glyph {
+                if !prev_space && !out.is_empty() {
+                    out.push(' ');
+                    prev_space = true;
+                }
                 continue;
             }
             if c.is_whitespace() {
@@ -428,9 +438,10 @@ pub fn enumerate_windows() -> Vec<WindowInfo> {
             out: Vec<WindowInfo>,
         }
         unsafe extern "system" fn cb(hwnd: ffi::HWND, data: ffi::LPARAM) -> ffi::BOOL {
-            if ffi::IsWindowVisible(hwnd) == 0 || ffi::IsIconic(hwnd) != 0 {
+            if ffi::IsWindowVisible(hwnd) == 0 {
                 return 1;
             }
+            let is_minimized = ffi::IsIconic(hwnd) != 0;
             let ctx = &mut *(data as *mut EnumCtx);
 
             // Skip Livora's own windows (prevents recursive hall-of-mirrors)
@@ -459,21 +470,26 @@ pub fn enumerate_windows() -> Vec<WindowInfo> {
             }
 
             // Prefer DWM extended frame bounds for accurate visual size (no invisible shadow border)
-            let mut rect = ffi::RECT::default();
-            let got_dwm = ffi::DwmGetWindowAttribute(
-                hwnd,
-                ffi::DWMWA_EXTENDED_FRAME_BOUNDS,
-                &mut rect as *mut ffi::RECT as *mut core::ffi::c_void,
-                std::mem::size_of::<ffi::RECT>() as ffi::DWORD,
-            ) == 0;
-            if !got_dwm && ffi::GetWindowRect(hwnd, &mut rect) == 0 {
-                return 1;
-            }
-            let w = (rect.right - rect.left).max(0) as u32;
-            let h = (rect.bottom - rect.top).max(0) as u32;
-            if w < 120 || h < 80 {
-                return 1;
-            }
+            let (w, h) = if is_minimized {
+                (0u32, 0u32)
+            } else {
+                let mut rect = ffi::RECT::default();
+                let got_dwm = ffi::DwmGetWindowAttribute(
+                    hwnd,
+                    ffi::DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &mut rect as *mut ffi::RECT as *mut core::ffi::c_void,
+                    std::mem::size_of::<ffi::RECT>() as ffi::DWORD,
+                ) == 0;
+                if !got_dwm && ffi::GetWindowRect(hwnd, &mut rect) == 0 {
+                    return 1;
+                }
+                let rw = (rect.right - rect.left).max(0) as u32;
+                let rh = (rect.bottom - rect.top).max(0) as u32;
+                if rw < 120 || rh < 80 {
+                    return 1;
+                }
+                (rw, rh)
+            };
 
             let mut cls_buf = [0u16; 64];
             let cls_len = ffi::GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
@@ -499,15 +515,15 @@ pub fn enumerate_windows() -> Vec<WindowInfo> {
                 .trim()
                 .to_string();
             let lower = title.to_lowercase();
+            // Do NOT filter by title substring "livora-desktop.exe" -- that accidentally hid
+            // Antigravity IDE, Windows Terminal, and Explorer windows referencing the exe!
+            // `pid == ctx.self_pid` already excludes all Livora windows accurately.
             if title.is_empty()
                 || title == "Program Manager"
                 || title == "Windows Input Experience"
                 || title == "Microsoft Text Input Application"
                 || title == "Settings"
-                || title == "Livora"
-                || title.starts_with("Livora — ")
                 || lower.contains("nvidia geforce overlay")
-                || lower.ends_with("livora-desktop.exe")
             {
                 return 1;
             }
@@ -516,6 +532,7 @@ pub fn enumerate_windows() -> Vec<WindowInfo> {
                 title,
                 width: w,
                 height: h,
+                is_minimized,
             });
             1
         }
@@ -524,8 +541,11 @@ pub fn enumerate_windows() -> Vec<WindowInfo> {
             out: Vec::new(),
         };
         ffi::EnumWindows(cb, &mut ctx as *mut EnumCtx as ffi::LPARAM);
-        ctx.out
-            .sort_by(|a, b| a.display_title().to_lowercase().cmp(&b.display_title().to_lowercase()));
+        ctx.out.sort_by(|a, b| {
+            a.is_minimized
+                .cmp(&b.is_minimized)
+                .then_with(|| a.display_title().to_lowercase().cmp(&b.display_title().to_lowercase()))
+        });
         ctx.out
     }
     #[cfg(not(windows))]

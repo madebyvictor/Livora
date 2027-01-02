@@ -136,4 +136,21 @@ mod tests {
         }
         let _ = m;
     }
+
+    #[test]
+    fn cleans_discord_unrenderable_dividers_keeps_small_caps() {
+        let w = WindowInfo {
+            hwnd: 1,
+            title: "#\u{256D}\u{3022}\u{1F4AC}\u{FE31}\u{0262}\u{1D07}\u{0274}\u{1D07}\u{0280}\u{1D00}\u{029F}-\u{1D04}\u{029C}\u{1D00}\u{1D1B} | JACK \u{2022} PIRATES - Discord".into(),
+            width: 1920,
+            height: 1020,
+            is_minimized: false,
+        };
+        let d = w.display_title();
+        assert!(d.contains("\u{256D}")); // box drawing rendered by seguisym
+        assert!(d.contains("\u{0262}\u{1D07}\u{0274}")); // small caps rendered by segoeui
+        assert!(!d.contains('\u{3022}')); // dropped CJK tofu
+        assert!(!d.contains('\u{FE31}')); // dropped CJK vertical tofu
+        assert!(!d.contains('\u{1F4AC}')); // dropped emoji
+    }
 }

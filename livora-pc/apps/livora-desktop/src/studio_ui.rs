@@ -1748,7 +1748,11 @@ impl PcStudioState {
                             ui.label(egui::RichText::new("No open windows found -- click Refresh").small().color(STONE));
                         }
                         for w in &self.windows {
-                            let label = format!("{} ({}x{})", w.display_title(), w.width, w.height);
+                            let label = if w.is_minimized {
+                                format!("{} [Minimized]", w.display_title())
+                            } else {
+                                format!("{} ({}x{})", w.display_title(), w.width, w.height)
+                            };
                             if ui
                                 .selectable_label(self.selected_window_hwnd == w.hwnd, label)
                                 .clicked()
@@ -1761,11 +1765,17 @@ impl PcStudioState {
                         }
                     });
                 ui.add_space(3.0);
-                ui.label(
-                    egui::RichText::new("Isolated preview via PrintWindow (works even behind Livora).")
-                        .small()
-                        .color(STONE),
-                );
+                let sel_min = self
+                    .windows
+                    .iter()
+                    .find(|w| w.hwnd == self.selected_window_hwnd)
+                    .is_some_and(|w| w.is_minimized);
+                let note = if sel_min {
+                    "Selected window is minimized -- restore it to preview."
+                } else {
+                    "Isolated preview via PrintWindow (works even behind Livora)."
+                };
+                ui.label(egui::RichText::new(note).small().color(STONE));
             }
         }
         ui.add_space(4.0);
