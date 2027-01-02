@@ -823,6 +823,8 @@ pub fn redact_line_secrets(line: &str) -> String {
         let url_start = pos + off;
         let url_slice = &line[url_start..];
         // Ignore backslash-escaped `\'` or `\|` so tee-escaped secrets cannot truncate redaction early.
+        // When FFmpeg quotes a URL (`to '...'`), unescaped `|` is part of the key, not a tee separator.
+        let in_single_quote = url_start > 0 && line.as_bytes()[url_start - 1] == b'\'';
         let bytes = url_slice.as_bytes();
         let mut end = bytes.len();
         let mut i = 0usize;
@@ -832,7 +834,7 @@ pub fn redact_line_secrets(line: &str) -> String {
                 end = i;
                 break;
             }
-            if b == b'\'' || b == b'|' {
+            if b == b'\'' || (b == b'|' && !in_single_quote) {
                 let mut bs = 0usize;
                 let mut j = i;
                 while j > 0 && bytes[j - 1] == b'\\' {

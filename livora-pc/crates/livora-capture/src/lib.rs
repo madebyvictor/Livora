@@ -107,7 +107,8 @@ mod tests {
         spec.record_path = Some(std::path::PathBuf::from(r"C:\Videos\Livora\master.mkv"));
         let args = build_ffmpeg_args(&spec);
         assert!(args.contains(&"p7".to_string()));
-        assert!(args.contains(&"fullres".to_string()));
+        // NVENC multipass fullres is intentionally disabled under RateControl::Cqp.
+        assert!(!args.contains(&"fullres".to_string()));
         assert!(args.contains(&"constqp".to_string()));
         assert!(args.contains(&"16".to_string()));
         assert!(args.contains(&"tee".to_string()));
@@ -237,6 +238,14 @@ mod tests {
         assert_eq!(engine::parse_kv_f32("frame=10 q=-1.0 fps=60", "q="), Some(-1.0));
         assert!((engine::parse_size_mb("size=512B time=0").unwrap() - 512.0 / (1024.0 * 1024.0)).abs() < 0.0001);
         assert!((engine::parse_bitrate_kbps("bitrate=500bits/s").unwrap() - 0.5).abs() < 0.001);
+
+        // Verify NVENC MaxQuality still enables multipass fullres under VBR.
+        let mut vbr_spec = sample_spec();
+        vbr_spec.encoder_id = "hevc_nvenc".into();
+        vbr_spec.encoder_preset = EncoderPreset::MaxQuality;
+        vbr_spec.latency_tune = LatencyTune::MaxQuality;
+        vbr_spec.rate_control = RateControl::Vbr;
+        assert!(build_ffmpeg_args(&vbr_spec).contains(&"fullres".to_string()));
     }
 
     #[test]
