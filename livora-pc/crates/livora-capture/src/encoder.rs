@@ -727,6 +727,42 @@ pub fn redact_stream_secrets(args: &[String]) -> String {
     out.join(" ")
 }
 
+/// Redact any RTMP/RTMPS/SRT stream keys or passphrases appearing inside arbitrary FFmpeg stderr lines
+/// (such as `Output #0, flv, to 'rtmps://a.rtmps.youtube.com:443/live2/<KEY>':`).
+pub fn redact_line_secrets(line: &str) -> String {
+    let schemes = [
+        "rtmps\\://",
+        "rtmp\\://",
+        "srt\\://",
+        "rtmps://",
+        "rtmp://",
+        "srt://",
+    ];
+    let mut result = String::with_capacity(line.len());
+    let mut pos = 0;
+    while pos < line.len() {
+        let slice = &line[pos..];
+        let next_match = schemes
+            .iter()
+            .filter_map(|sch| slice.find(sch).map(|off| (off, *sch)))
+            .min_by_key(|(off, _)| *off);
+        let Some((off, _)) = next_match else {
+            result.push_str(slice);
+            break;
+        };
+        result.push_str(&slice[..off]);
+        let url_start = pos + off;
+        let url_slice = &line[url_start..];
+        let url_end_rel = url_slice
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '|'))
+            .unwrap_or(url_slice.len());
+        let raw_url = &url_slice[..url_end_rel];
+        result.push_str(&redact_single_endpoint(raw_url));
+        pos = url_start + url_end_rel;
+    }
+    result
+}
+
 pub fn default_pc_recordings_dir() -> std::path::PathBuf {
     if let Ok(profile) = std::env::var("USERPROFILE") {
         Path::new(&profile).join("Videos").join("Livora")

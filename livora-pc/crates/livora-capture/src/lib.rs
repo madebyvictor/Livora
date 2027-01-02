@@ -141,6 +141,11 @@ mod tests {
         assert!(!redacted.contains("SRT_ID"));
         assert!(redacted.contains("[REDACTED]"));
         assert!(redacted.contains("onfail=abort"));
+
+        let stderr_line = "Output #0, flv, to 'rtmps://a.rtmps.youtube.com:443/live2/ULTRA_SECRET_YT':";
+        let safe_stderr = crate::encoder::redact_line_secrets(stderr_line);
+        assert!(!safe_stderr.contains("ULTRA_SECRET_YT"));
+        assert!(safe_stderr.contains("rtmps://a.rtmps.youtube.com:443/live2/[REDACTED]':"));
     }
 
     #[test]

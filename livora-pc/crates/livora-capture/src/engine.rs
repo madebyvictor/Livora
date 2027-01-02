@@ -3,7 +3,7 @@
 //! directly from Livora's real WASAPI Loopback + Mic mixer (`cpal`).
 
 use crate::config::ProcessPriority;
-use crate::encoder::{build_ffmpeg_args, redact_stream_secrets, StreamJobSpec};
+use crate::encoder::{build_ffmpeg_args, redact_line_secrets, redact_stream_secrets, StreamJobSpec};
 use parking_lot::RwLock;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -362,16 +362,21 @@ impl PcStreamEngine {
                                             st.dropped_frames = drop;
                                         }
                                     } else {
-                                        Self::push_log(&logs_arc, trimmed.chars().take(240).collect());
-                                        if trimmed.contains("Error")
-                                            || trimmed.contains("Connection refused")
-                                            || trimmed.contains("No NVENC")
-                                            || trimmed.contains("Conversion failed")
-                                            || trimmed.contains("Could not open")
-                                            || trimmed.contains("Failed to")
+                                        let safe_line = redact_line_secrets(trimmed);
+                                        Self::push_log(&logs_arc, safe_line.chars().take(240).collect());
+                                        if safe_line.contains("Failed to capture image (error 8)") {
+                                            warn!("[WARN] ffmpeg-pc: {safe_line}");
+                                            stats_arc.write().last_status =
+                                                "GDI capture error 8 -- switch to Entire Screen (DXGI)".to_string();
+                                        } else if safe_line.contains("Error")
+                                            || safe_line.contains("Connection refused")
+                                            || safe_line.contains("No NVENC")
+                                            || safe_line.contains("Conversion failed")
+                                            || safe_line.contains("Could not open")
+                                            || safe_line.contains("Failed to")
                                         {
-                                            warn!("[WARN] ffmpeg-pc: {trimmed}");
-                                            stats_arc.write().last_status = trimmed.chars().take(120).collect();
+                                            warn!("[WARN] ffmpeg-pc: {safe_line}");
+                                            stats_arc.write().last_status = safe_line.chars().take(120).collect();
                                         }
                                     }
                                 }
