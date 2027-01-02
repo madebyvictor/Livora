@@ -146,7 +146,7 @@ You can stream directly from your Android phone to **YouTube**, **Kick**, **Twit
 
 | Platform | Server URL | Where to Copy Stream Key | Codec & Bitrate Limit |
 |---|---|---|---|
-| **YouTube Live** | Pre-filled: `rtmps://a.rtmp.youtube.com:443/live2` (backup: `rtmps://b.rtmp.youtube.com:443/live2?backup=1`) | **YouTube Studio -> Go Live -> Stream** | H.264 CBR, **4–9 Mbps** recommended for 1080p60 (max 51 Mbps) |
+| **YouTube Live** | Pre-filled: `rtmps://a.rtmps.youtube.com:443/live2` (backup: `rtmps://b.rtmps.youtube.com:443/live2?backup=1`) | **YouTube Studio -> Go Live -> Stream** | H.264 CBR, **4–9 Mbps** recommended for 1080p60 (max 51 Mbps) |
 | **Kick** | **Account-specific** — copy your own `rtmps://...` URL | **Kick.com -> Creator Dashboard -> Settings -> Stream** (copy both **Stream URL** and **Stream Key**) | H.264 CBR, **up to 8 Mbps** max, 1080p60 max, 2s keyframes |
 | **Twitch** | Pre-filled: `rtmps://ingest.global-contribute.live-video.net/app` (legacy: `rtmp://live.twitch.tv/app`) | **Twitch Creator Dashboard -> Settings -> Stream -> Primary Stream Key** | H.264 CBR, **up to 8 Mbps** max, 1080p60 max, 2s keyframes |
 | **Custom RTMP** | Any `rtmp://` or `rtmps://` ingest URL | Your streaming host / server dashboard | H.264 CBR, 1–50 Mbps, 2s keyframes |

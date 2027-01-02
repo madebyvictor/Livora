@@ -164,12 +164,33 @@ impl PcStreamEngine {
         self.logs.write().clear();
     }
 
+    fn log_file_path() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            PathBuf::from(appdata).join("Livora").join("pc_studio.log")
+        } else {
+            PathBuf::from("pc_studio.log")
+        }
+    }
+
+    fn reset_log_file() {
+        let p = Self::log_file_path();
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&p, "");
+    }
+
     fn push_log(logs: &Arc<RwLock<VecDeque<String>>>, line: String) {
         let mut guard = logs.write();
         if guard.len() >= MAX_LOG_LINES {
             guard.pop_front();
         }
-        guard.push_back(line);
+        guard.push_back(line.clone());
+        drop(guard);
+        let p = Self::log_file_path();
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "{line}");
+        }
     }
 
     /// Thread-safe handle allowing `PcAudioCapture` to push PCM directly to the active encode.
@@ -246,6 +267,7 @@ impl PcStreamEngine {
 
         let args = build_ffmpeg_args(&spec);
         let safe_cmd = redact_stream_secrets(&args);
+        Self::reset_log_file();
         info!("[INFO] Starting PC Studio encode: encoder={}", spec.encoder_id);
         Self::push_log(&self.logs, format!("[INFO] ffmpeg {safe_cmd}"));
 

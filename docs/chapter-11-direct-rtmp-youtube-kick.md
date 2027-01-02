@@ -13,7 +13,7 @@ An audit of `RtmpStreamMuxer.kt`, `StreamSession.kt`, and `StreamKeyStore.kt` un
 
 ### What changed
 
-- **[StreamPlatform.kt](../app/src/main/java/dev/livora/core/session/StreamPlatform.kt):** Defines official defaults, URL placeholders, setup instructions, and bitrate limits for **YouTube** (`rtmps://a.rtmp.youtube.com:443/live2`, backup available), **Kick** (account-specific `rtmps://...` URL, 8 Mbps CBR max), **Twitch** (`rtmps://ingest.global-contribute.live-video.net/app`, 8 Mbps CBR max), and **Custom**.
+- **[StreamPlatform.kt](../app/src/main/java/dev/livora/core/session/StreamPlatform.kt):** Defines official defaults, URL placeholders, setup instructions, and bitrate limits for **YouTube** (`rtmps://a.rtmps.youtube.com:443/live2`, backup available), **Kick** (account-specific `rtmps://...` URL, 8 Mbps CBR max), **Twitch** (`rtmps://ingest.global-contribute.live-video.net/app`, 8 Mbps CBR max), and **Custom**.
 - **[StreamKeyStore.kt](../app/src/main/java/dev/livora/data/prefs/StreamKeyStore.kt):** Encrypted per-platform storage backed by Android Keystore (`EncryptedSharedPreferences`) with transparent migration from legacy single-key entries.
 - **[RtmpStreamMuxer.kt](../app/src/main/java/dev/livora/core/pipeline/impl/RtmpStreamMuxer.kt):**
   - URL normalization and scheme validation (`rtmp://` or `rtmps://`).

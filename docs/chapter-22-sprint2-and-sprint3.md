@@ -31,6 +31,10 @@ This chapter documents the combined Sprint 2 (core usability & reliability) and 
   - Added lock-synchronized generation-counter stale callback protection in `RtmpStreamMuxer` (`connect()`, `disconnect()`, and `onAuthSuccess()`).
   - Hardened Kick/Twitch chat `WebView` (`allowFileAccess = false`, `allowContentAccess = false`).
   - Fixed integer truncation in `StreamConfigScreen` (`0.8 Mbps` instead of `0 Mbps`).
+- **YouTube RTMPS TLS Hostname Fix & Persistent PC Log (`config.rs`, `engine.rs`, `studio_ui.rs`, `StreamPlatform.kt`, `StreamConfigScreen.kt`):**
+  - Fixed default/backup YouTube RTMPS endpoints from `rtmps://a.rtmp.youtube.com` / `b.rtmp.youtube.com` to **`rtmps://a.rtmps.youtube.com:443/live2`** / **`b.rtmps.youtube.com:443/live2?backup=1`** to match YouTube's TLS certificate SAN (`*.rtmps.youtube.com`, which caused FFmpeg 9.1 `gnutls` hostname verification failure). Added automatic URL migration in `StudioConfig::load()`.
+  - Persisted redacted FFmpeg console output to `%APPDATA%\Livora\pc_studio.log` (reset on each session start) so live stream errors can always be inspected.
+  - Added CQP-while-streaming warning in `ingest_warning()` (`YouTube/Kick/Twitch prefer CBR`).
 
 ## 2. Sprint 3 — Flagship Differentiators (Free Forever)
 - **Rolling Live Stats Graphs (`studio_ui.rs`):** Crisp monochrome sparklines for **FPS**, **Mbps**, **CPU %**, and **RAM MB** (60-second history) inside `Stats & Hardware`.

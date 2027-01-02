@@ -64,7 +64,7 @@ mod tests {
             audio_bitrate_kbps: 192,
             process_priority: ProcessPriority::AboveNormal,
             audio_tcp_endpoint: Some("tcp://127.0.0.1:45123".into()),
-            stream_endpoints: vec!["rtmps://a.rtmp.youtube.com:443/live2/SECRET_KEY".into()],
+            stream_endpoints: vec!["rtmps://a.rtmps.youtube.com:443/live2/SECRET_KEY".into()],
             record_path: None,
             overlay_text: String::new(),
             overlay_text_x: 24,
@@ -130,7 +130,7 @@ mod tests {
     fn redacts_secrets_in_tee_and_srt_urls() {
         let mut spec = sample_spec();
         spec.stream_endpoints = vec![
-            "rtmps://a.rtmp.youtube.com:443/live2/ULTRA_SECRET_YT".into(),
+            "rtmps://a.rtmps.youtube.com:443/live2/ULTRA_SECRET_YT".into(),
             "srt://ingest.example.com:9000?passphrase=SRT_PASS&streamid=SRT_ID".into(),
         ];
         spec.record_path = Some(std::path::PathBuf::from(r"C:\Videos\Livora\out.mkv"));

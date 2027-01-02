@@ -507,9 +507,9 @@ fun StreamConfigScreen(
                                             ),
                                             modifier = Modifier.clickable {
                                                 rtmpUrl = if (isBackup) {
-                                                    "rtmps://a.rtmp.youtube.com:443/live2"
+                                                    "rtmps://a.rtmps.youtube.com:443/live2"
                                                 } else {
-                                                    "rtmps://b.rtmp.youtube.com:443/live2?backup=1"
+                                                    "rtmps://b.rtmps.youtube.com:443/live2?backup=1"
                                                 }
                                             }
                                         )

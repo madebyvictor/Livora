@@ -4,7 +4,7 @@ package dev.livora.core.session
  * Supported direct RTMP / RTMPS streaming destinations from Android.
  *
  * Official ingest specifications:
- * - YouTube Live: rtmps://a.rtmp.youtube.com:443/live2 (backup: rtmps://b.rtmp.youtube.com:443/live2?backup=1)
+ * - YouTube Live: rtmps://a.rtmps.youtube.com:443/live2 (backup: rtmps://b.rtmps.youtube.com:443/live2?backup=1)
  * - Kick: account-specific personalized rtmps:// URL from Creator Dashboard > Settings > Stream
  * - Twitch: rtmps://ingest.global-contribute.live-video.net/app (legacy: rtmp://live.twitch.tv/app)
  * - Custom: any user-supplied rtmp:// or rtmps:// ingest server
@@ -23,8 +23,8 @@ enum class StreamPlatform(
     YOUTUBE(
         id = "youtube",
         label = "YouTube",
-        defaultUrl = "rtmps://a.rtmp.youtube.com:443/live2",
-        urlPlaceholder = "rtmps://a.rtmp.youtube.com:443/live2",
+        defaultUrl = "rtmps://a.rtmps.youtube.com:443/live2",
+        urlPlaceholder = "rtmps://a.rtmps.youtube.com:443/live2",
         keyHelp = "YouTube Studio > Go Live > Stream > copy Stream Key.",
         bitrateHint = "Recommended: 4 to 9 Mbps (1080p60) or 3 to 6 Mbps (720p60). Max 51 Mbps.",
         defaultBitrateMbps = 8,

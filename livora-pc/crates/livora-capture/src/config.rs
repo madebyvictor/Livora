@@ -33,7 +33,7 @@ impl PlatformId {
 
     pub fn default_url(self) -> &'static str {
         match self {
-            Self::YouTube => "rtmps://a.rtmp.youtube.com:443/live2",
+            Self::YouTube => "rtmps://a.rtmps.youtube.com:443/live2",
             Self::Kick => "",
             Self::Twitch => "rtmps://ingest.global-contribute.live-video.net/app",
             Self::Custom => "",
@@ -42,7 +42,7 @@ impl PlatformId {
 
     pub fn backup_url(self) -> Option<&'static str> {
         match self {
-            Self::YouTube => Some("rtmps://b.rtmp.youtube.com:443/live2?backup=1"),
+            Self::YouTube => Some("rtmps://b.rtmps.youtube.com:443/live2?backup=1"),
             Self::Twitch => Some("rtmp://live.twitch.tv/app"),
             _ => None,
         }
@@ -761,6 +761,14 @@ impl StudioConfig {
             cfg.destinations
                 .entry(p)
                 .or_insert_with(|| SavedDestination::empty(p));
+        }
+        // Auto-migrate legacy YouTube RTMPS hostnames missing the 's' (fails strict TLS SAN checks in FFmpeg gnutls).
+        if let Some(yt) = cfg.destinations.get_mut(&PlatformId::YouTube) {
+            if yt.url.contains("rtmps://a.rtmp.youtube.com") {
+                yt.url = yt.url.replace("rtmps://a.rtmp.youtube.com", "rtmps://a.rtmps.youtube.com");
+            } else if yt.url.contains("rtmps://b.rtmp.youtube.com") {
+                yt.url = yt.url.replace("rtmps://b.rtmp.youtube.com", "rtmps://b.rtmps.youtube.com");
+            }
         }
         if cfg.panel_order.len() != PanelId::ALL.len() {
             let mut order = Vec::with_capacity(PanelId::ALL.len());

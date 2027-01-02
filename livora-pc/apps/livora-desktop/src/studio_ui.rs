@@ -514,7 +514,9 @@ impl PcStudioState {
         for p in PlatformId::ALL {
             if self.config.destinations.get(&p).is_some_and(|d| d.enabled && d.has_key()) {
                 let cap = p.max_bitrate_kbps();
-                if self.config.rate_control != RateControl::Cqp && peak_kbps > cap {
+                if self.config.rate_control == RateControl::Cqp {
+                    warnings.push(format!("{} prefers CBR (CQP can spike past ingest limits)", p.label()));
+                } else if peak_kbps > cap {
                     let mode_note = if self.config.rate_control == RateControl::Vbr { " VBR peak" } else { "" };
                     warnings.push(format!(
                         "{} max {}k (your{mode_note}: {}k)",
