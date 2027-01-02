@@ -1349,7 +1349,7 @@ impl eframe::App for LivoraDesktopApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(phone_delay_ms));
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.studio.flush_config();
     }
 }
