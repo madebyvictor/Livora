@@ -436,6 +436,7 @@ pub fn build_ffmpeg_args(spec: &StreamJobSpec) -> Vec<String> {
         let ab = spec.audio_bitrate_kbps.clamp(96, 320);
         args.extend([
             "-c:a".into(), "aac".into(),
+            "-aac_coder".into(), "twoloop".into(),
             "-b:a".into(), format!("{ab}k"),
             "-ar".into(), "48000".into(),
             "-ac".into(), "2".into(),
@@ -651,7 +652,10 @@ fn push_video_encoder_args(
             }
         }
         if zero_copy_amf {
-            args.extend(["-bf".into(), bf.to_string(), "-fps_mode".into(), "cfr".into()]);
+            if enc.starts_with("h264_") {
+                args.extend(["-bf".into(), bf.to_string()]);
+            }
+            args.extend(["-fps_mode".into(), "cfr".into()]);
         } else {
             args.extend(["-bf".into(), bf.to_string(), "-pix_fmt".into(), enc_pix_fmt.into()]);
         }

@@ -154,6 +154,13 @@ pub fn list_input_devices() -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub fn default_output_device_name() -> String {
+    let host = cpal::default_host();
+    host.default_output_device()
+        .and_then(|d| d.name().ok())
+        .unwrap_or_default()
+}
+
 pub fn is_call_mode_label(label: &str) -> bool {
     let l = label.to_lowercase();
     l.contains("hands-free")
@@ -176,11 +183,25 @@ pub struct PcAudioCapture {
     pub mic_format_label: String,
     pub desktop_error: Option<String>,
     pub mic_error: Option<String>,
+    desktop_runtime_error: Arc<Mutex<Option<String>>>,
+    mic_runtime_error: Arc<Mutex<Option<String>>>,
+    needs_restart: Arc<AtomicBool>,
 }
 
 impl PcAudioCapture {
     pub fn is_call_mode_output(&self) -> bool {
         is_call_mode_label(&self.desktop_device_label)
+    }
+
+    pub fn needs_restart(&self) -> bool {
+        self.needs_restart.load(Ordering::Acquire)
+    }
+
+    pub fn take_runtime_errors(&self) -> (Option<String>, Option<String>) {
+        (
+            self.desktop_runtime_error.lock().take(),
+            self.mic_runtime_error.lock().take(),
+        )
     }
 
     pub fn start(
@@ -212,6 +233,9 @@ impl PcAudioCapture {
         let mut mic_format_label = String::new();
         let mut desktop_error = None;
         let mut mic_error = None;
+        let desktop_runtime_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let mic_runtime_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let needs_restart = Arc::new(AtomicBool::new(false));
 
         // On Windows WASAPI, calling build_input_stream on an output device captures loopback audio.
         // Only resolve/validate output devices when desktop audio is enabled (prevents false errors).
@@ -243,7 +267,17 @@ impl PcAudioCapture {
                                 sample_rate: supported.sample_rate(),
                                 buffer_size: cpal::BufferSize::Default,
                             };
-                            match build_capture_stream(&dev, &cfg, fmt, sr, ch, Arc::clone(&desk_prod), "desktop") {
+                            match build_capture_stream(
+                                &dev,
+                                &cfg,
+                                fmt,
+                                sr,
+                                ch,
+                                Arc::clone(&desk_prod),
+                                "desktop",
+                                Arc::clone(&desktop_runtime_error),
+                                Arc::clone(&needs_restart),
+                            ) {
                                 Ok(s) => {
                                     if let Err(e) = s.play() {
                                         let msg = format!("WASAPI loopback play failed: {e}");
@@ -309,7 +343,17 @@ impl PcAudioCapture {
                                 sample_rate: supported.sample_rate(),
                                 buffer_size: cpal::BufferSize::Default,
                             };
-                            match build_capture_stream(&dev, &cfg, fmt, sr, ch, Arc::clone(&mic_prod), "mic") {
+                            match build_capture_stream(
+                                &dev,
+                                &cfg,
+                                fmt,
+                                sr,
+                                ch,
+                                Arc::clone(&mic_prod),
+                                "mic",
+                                Arc::clone(&mic_runtime_error),
+                                Arc::clone(&needs_restart),
+                            ) {
                                 Ok(s) => {
                                     if let Err(e) = s.play() {
                                         let msg = format!("PC mic play failed: {e}");
@@ -374,7 +418,10 @@ impl PcAudioCapture {
                 let mut smooth_d_gain = ctrl_thread.desktop_gain();
                 let mut smooth_m_gain = ctrl_thread.mic_gain();
                 let mut desk_seen_audio = false;
+                let mut desk_prebuffering = true;
+                let mut desk_last = [0.0f32; 2];
                 let mut mic_seen_audio = false;
+                let prebuf_samples = (MIX_SR as usize * MIX_CH * 40) / 1000; // 40 ms jitter buffer
                 // 1-pole 80 Hz high-pass filter state per mic channel (cuts fan/desk rumble)
                 let hp_alpha = 1.0_f32 / (1.0 + (2.0 * std::f32::consts::PI * 80.0 / MIX_SR as f32));
                 let mut hp_prev_in = [0.0f32; 2];
@@ -396,9 +443,9 @@ impl PcAudioCapture {
                         next_tick = tick_now + interval;
                     }
 
-                    // Keep latency tight by discarding excess backlog beyond ~120 ms
-                    let max_occ = (MIX_SR as usize * MIX_CH * 120) / 1000;
-                    let trim_to = (MIX_SR as usize * MIX_CH * 40) / 1000;
+                    // Relax ceiling to 180 ms (trim to 60 ms) so Bluetooth A2DP bursts never trigger choppy skips.
+                    let max_occ = (MIX_SR as usize * MIX_CH * 180) / 1000;
+                    let trim_to = (MIX_SR as usize * MIX_CH * 60) / 1000;
                     let d_occ = desk_cons.occupied_len();
                     if d_occ > 0 {
                         desk_seen_audio = true;
@@ -406,10 +453,14 @@ impl PcAudioCapture {
                     if d_occ > max_occ {
                         desk_cons.skip((d_occ - trim_to) & !1);
                         ctrl_thread.desktop_overruns.fetch_add(1, Ordering::Relaxed);
+                        desk_prebuffering = false;
                     } else if d_occ == 0 {
-                        // Windows WASAPI loopback sends ZERO callbacks during silence; do not count silence as underrun.
+                        // Windows WASAPI loopback sends ZERO callbacks during silence; enter pre-buffer smoothly.
                         desk_seen_audio = false;
-                    } else if desktop_active && desk_seen_audio && d_occ < CHUNK_FRAMES * MIX_CH {
+                        desk_prebuffering = true;
+                    } else if desk_prebuffering && d_occ >= prebuf_samples {
+                        desk_prebuffering = false;
+                    } else if desktop_active && desk_seen_audio && !desk_prebuffering && d_occ < CHUNK_FRAMES * MIX_CH {
                         ctrl_thread.desktop_underruns.fetch_add(1, Ordering::Relaxed);
                     }
                     let m_occ = mic_cons.occupied_len();
@@ -445,8 +496,24 @@ impl PcAudioCapture {
                     for f in 0..CHUNK_FRAMES {
                         let l_idx = f * 2;
                         let r_idx = l_idx + 1;
-                        desk_chunk[l_idx] = desk_cons.try_pop().unwrap_or(0.0);
-                        desk_chunk[r_idx] = desk_cons.try_pop().unwrap_or(0.0);
+                        if desk_prebuffering {
+                            // Smooth fade-out tail instead of hard chop to 0.0 during BT jitter.
+                            desk_last[0] *= 0.94;
+                            desk_last[1] *= 0.94;
+                            desk_chunk[l_idx] = desk_last[0];
+                            desk_chunk[r_idx] = desk_last[1];
+                        } else if let (Some(dl), Some(dr)) = (desk_cons.try_pop(), desk_cons.try_pop()) {
+                            desk_last = [dl, dr];
+                            desk_chunk[l_idx] = dl;
+                            desk_chunk[r_idx] = dr;
+                        } else {
+                            // Underrun mid-chunk: decay smoothly and re-arm 40 ms pre-buffer.
+                            desk_last[0] *= 0.94;
+                            desk_last[1] *= 0.94;
+                            desk_chunk[l_idx] = desk_last[0];
+                            desk_chunk[r_idx] = desk_last[1];
+                            desk_prebuffering = true;
+                        }
                         let raw_ml = mic_cons.try_pop().unwrap_or(0.0);
                         let raw_mr = mic_cons.try_pop().unwrap_or(0.0);
                         // Apply 80 Hz HPF BEFORE noise gate peak measurement so fan/desk rumble won't open the gate.
@@ -542,6 +609,9 @@ impl PcAudioCapture {
             mic_format_label,
             desktop_error,
             mic_error,
+            desktop_runtime_error,
+            mic_runtime_error,
+            needs_restart,
         }
     }
 
@@ -572,12 +642,14 @@ fn build_capture_stream(
     src_ch: usize,
     prod: Arc<Mutex<ringbuf::HeapProd<f32>>>,
     label: &'static str,
+    err_slot: Arc<Mutex<Option<String>>>,
+    needs_restart: Arc<AtomicBool>,
 ) -> Result<Stream, cpal::BuildStreamError> {
     match fmt {
-        SampleFormat::F32 => build_typed_input::<f32>(dev, cfg, src_sr, src_ch, prod, label),
-        SampleFormat::I16 => build_typed_input::<i16>(dev, cfg, src_sr, src_ch, prod, label),
-        SampleFormat::I32 => build_typed_input::<i32>(dev, cfg, src_sr, src_ch, prod, label),
-        SampleFormat::U16 => build_typed_input::<u16>(dev, cfg, src_sr, src_ch, prod, label),
+        SampleFormat::F32 => build_typed_input::<f32>(dev, cfg, src_sr, src_ch, prod, label, err_slot, needs_restart),
+        SampleFormat::I16 => build_typed_input::<i16>(dev, cfg, src_sr, src_ch, prod, label, err_slot, needs_restart),
+        SampleFormat::I32 => build_typed_input::<i32>(dev, cfg, src_sr, src_ch, prod, label, err_slot, needs_restart),
+        SampleFormat::U16 => build_typed_input::<u16>(dev, cfg, src_sr, src_ch, prod, label, err_slot, needs_restart),
         other => {
             warn!("[WARN] Unsupported PC audio ({label}) sample format: {other:?}");
             Err(cpal::BuildStreamError::StreamConfigNotSupported)
@@ -592,6 +664,8 @@ fn build_typed_input<T>(
     src_ch: usize,
     prod: Arc<Mutex<ringbuf::HeapProd<f32>>>,
     label: &'static str,
+    err_slot: Arc<Mutex<Option<String>>>,
+    needs_restart: Arc<AtomicBool>,
 ) -> Result<Stream, cpal::BuildStreamError>
 where
     T: Sample + cpal::SizedSample,
@@ -599,9 +673,9 @@ where
 {
     let mut stereo_buf: Vec<f32> = Vec::with_capacity(4096);
     let mut resamp_buf: Vec<f32> = Vec::with_capacity(4096);
-    // Stateful linear resampler phase & previous stereo frame eliminate 100 Hz callback boundary clicks.
+    // Stateful 4-point Catmull-Rom cubic Hermite resampler history (transparent 44.1/16 -> 48 kHz).
     let mut rs_pos: f64 = 0.0;
-    let mut rs_prev: [f32; 2] = [0.0, 0.0];
+    let mut rs_hist: [[f32; 2]; 3] = [[0.0; 2]; 3];
     let mut rs_primed = false;
     let ratio = src_sr as f64 / MIX_SR as f64;
 
@@ -653,27 +727,39 @@ where
             let out: &[f32] = if src_sr != MIX_SR && frames >= 1 {
                 resamp_buf.clear();
                 if !rs_primed {
-                    rs_prev = [stereo_buf[0], stereo_buf[1]];
+                    let s0 = [stereo_buf[0], stereo_buf[1]];
+                    rs_hist = [s0, s0, s0];
                     rs_primed = true;
                 }
-                while rs_pos < frames as f64 {
-                    let idx_f = rs_pos.floor();
-                    let frac = (rs_pos - idx_f) as f32;
-                    let (a_l, a_r) = if idx_f < 1.0 {
-                        (rs_prev[0], rs_prev[1])
+                let sample_at = |idx: isize, hist: &[[f32; 2]; 3], buf: &[f32], n: usize| -> [f32; 2] {
+                    if idx < -2 {
+                        hist[0]
+                    } else if idx == -2 {
+                        hist[1]
+                    } else if idx == -1 {
+                        hist[2]
                     } else {
-                        let i = (idx_f as usize - 1).min(frames - 1) * 2;
-                        (stereo_buf[i], stereo_buf[i + 1])
-                    };
-                    let b_idx = (idx_f as usize).min(frames - 1) * 2;
-                    let (b_l, b_r) = (stereo_buf[b_idx], stereo_buf[b_idx + 1]);
-                    resamp_buf.push(a_l + (b_l - a_l) * frac);
-                    resamp_buf.push(a_r + (b_r - a_r) * frac);
+                        let clamped = (idx as usize).min(n - 1) * 2;
+                        [buf[clamped], buf[clamped + 1]]
+                    }
+                };
+                while rs_pos < frames as f64 {
+                    let i1 = rs_pos.floor() as isize;
+                    let t = (rs_pos - i1 as f64) as f32;
+                    let p0 = sample_at(i1 - 1, &rs_hist, &stereo_buf, frames);
+                    let p1 = sample_at(i1, &rs_hist, &stereo_buf, frames);
+                    let p2 = sample_at(i1 + 1, &rs_hist, &stereo_buf, frames);
+                    let p3 = sample_at(i1 + 2, &rs_hist, &stereo_buf, frames);
+                    resamp_buf.push(cubic_hermite(p0[0], p1[0], p2[0], p3[0], t));
+                    resamp_buf.push(cubic_hermite(p0[1], p1[1], p2[1], p3[1], t));
                     rs_pos += ratio;
                 }
                 rs_pos -= frames as f64;
-                let last = (frames - 1) * 2;
-                rs_prev = [stereo_buf[last], stereo_buf[last + 1]];
+                rs_hist = [
+                    sample_at(frames as isize - 3, &rs_hist, &stereo_buf, frames),
+                    sample_at(frames as isize - 2, &rs_hist, &stereo_buf, frames),
+                    sample_at(frames as isize - 1, &rs_hist, &stereo_buf, frames),
+                ];
                 &resamp_buf
             } else {
                 &stereo_buf
@@ -685,9 +771,26 @@ where
                 let _ = p.push_slice(&out[..n]);
             }
         },
-        move |err| warn!("[WARN] PC audio ({label}) error: {err}"),
+        move |err| {
+            let msg = format!("PC audio ({label}) stream error: {err}");
+            warn!("[WARN] {msg}");
+            *err_slot.lock() = Some(msg);
+            if label == "desktop" {
+                needs_restart.store(true, Ordering::Release);
+            }
+        },
         None,
     )
+}
+
+/// 4-point Catmull-Rom cubic Hermite interpolation (studio-transparent resampling).
+#[inline]
+fn cubic_hermite(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+    let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+    let c = -0.5 * p0 + 0.5 * p2;
+    let d = p1;
+    ((a * t + b) * t + c) * t + d
 }
 
 /// C1-smooth soft limiter (slope is exactly 1.0 at |x| = 0.95, zero hard knee clicks).
@@ -699,5 +802,24 @@ fn soft_limit(x: f32) -> f32 {
         -0.95 + ((x + 0.95) / 0.05).tanh() * 0.05
     } else {
         x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cubic_hermite_preserves_linear_ramp_and_endpoints() {
+        assert!((cubic_hermite(0.0, 1.0, 2.0, 3.0, 0.0) - 1.0).abs() < 1e-6);
+        assert!((cubic_hermite(0.0, 1.0, 2.0, 3.0, 0.5) - 1.5).abs() < 1e-6);
+        assert!((cubic_hermite(0.0, 1.0, 2.0, 3.0, 1.0) - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn soft_limit_is_transparent_below_knee_and_clamped_above() {
+        assert!((soft_limit(0.5) - 0.5).abs() < 1e-6);
+        assert!(soft_limit(2.0) <= 1.0);
+        assert!(soft_limit(-2.0) >= -1.0);
     }
 }

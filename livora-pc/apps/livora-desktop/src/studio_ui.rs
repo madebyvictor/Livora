@@ -19,7 +19,7 @@ use crate::engine_client::{
     poll_engine_snapshot, send_engine_command, spawn_engine_exe, EngineSnapshot,
 };
 use eframe::egui;
-use livora_audio::{list_input_devices, list_output_devices, PcAudioCapture, PcAudioControls};
+use livora_audio::{default_output_device_name, list_input_devices, list_output_devices, PcAudioCapture, PcAudioControls};
 use livora_capture::{
     capture_region_thumbnail, capture_window_thumbnail, check_windows_update_blocking,
     default_pc_recordings_dir, enumerate_monitors, enumerate_windows, pick_folder_dialog,
@@ -284,6 +284,8 @@ pub struct PcStudioState {
     last_engine_poll: Instant,
     last_window_refresh: Instant,
     last_hb_log: Instant,
+    last_audio_watch: Instant,
+    last_default_out_dev: String,
     last_stats_running: bool,
     engine_lan_mode: bool,
     // Background sharp preview thread
@@ -483,6 +485,8 @@ impl PcStudioState {
             last_engine_poll: Instant::now() - Duration::from_secs(10),
             last_window_refresh: Instant::now(),
             last_hb_log: Instant::now(),
+            last_audio_watch: Instant::now(),
+            last_default_out_dev: default_output_device_name(),
             last_stats_running: false,
             engine_lan_mode: false,
             preview_target,
@@ -1319,6 +1323,44 @@ impl PcStudioState {
             self.trigger_update_check();
         }
         self.poll_engine_async();
+        // Watch Windows default playback device & WASAPI loopback errors every 2s
+        // so game/system audio auto-recovers seamlessly after BT/USB glitches or device switches.
+        if self.last_audio_watch.elapsed() >= Duration::from_secs(2) {
+            self.last_audio_watch = Instant::now();
+            let mut need_audio_restart = false;
+            let mut reason = String::new();
+            if let Some(ref cap) = self.audio_capture {
+                let (d_err, m_err) = cap.take_runtime_errors();
+                if let Some(e) = d_err {
+                    self.engine.log_event(LogLevel::Warn, e.clone());
+                    need_audio_restart = true;
+                    reason = "WASAPI loopback glitch".to_string();
+                }
+                if let Some(e) = m_err {
+                    self.engine.log_event(LogLevel::Warn, e);
+                }
+                if cap.needs_restart() {
+                    need_audio_restart = true;
+                    if reason.is_empty() {
+                        reason = "WASAPI stream interrupted".to_string();
+                    }
+                }
+            }
+            if self.config.desktop_audio_enabled && self.config.selected_output_device.trim().is_empty() {
+                let now_def = default_output_device_name();
+                if !now_def.is_empty() && !self.last_default_out_dev.is_empty() && now_def != self.last_default_out_dev {
+                    need_audio_restart = true;
+                    reason = format!("Default output switched -> {now_def}");
+                }
+                if !now_def.is_empty() {
+                    self.last_default_out_dev = now_def;
+                }
+            }
+            if need_audio_restart {
+                self.engine.log_event(LogLevel::Info, format!("Audio auto-recovering ({reason})"));
+                self.restart_audio();
+            }
+        }
         if !self.game_mode
             && self.config.source_kind == CaptureSourceKind::Window
             && self.last_window_refresh.elapsed() >= Duration::from_millis(1200)
@@ -3428,14 +3470,15 @@ impl PcStudioState {
     fn render_presets_body(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("One-click tuning profiles for streaming or master recording.").small().color(STONE));
         ui.add_space(6.0);
-        let presets: [(&str, &str, u32, u32, u32, u32, RateControl, u32, LatencyTune, EncoderPreset, u32, ScaleFilter, RecordFormat, u32, bool, Option<&str>); 7] = [
-            ("YouTube 1080p60 Zero-Copy (AMD)", "1080p60 · CBR 9M · vsrc_amf -> h264_amf · ~8% CPU · leaves RTX free for game", 0, 0, 60, 9000, RateControl::Cbr, 20, LatencyTune::UltraLow, EncoderPreset::Fast, 0, ScaleFilter::Bilinear, RecordFormat::Mkv, 192, true, Some("h264_amf")),
-            ("Competitive Low-Latency", "1080p60 · CBR 8M · P3 · Ultra-Low · 0 B-frames · DXGI", 1920, 1080, 60, 8000, RateControl::Cbr, 20, LatencyTune::UltraLow, EncoderPreset::Fast, 0, ScaleFilter::Bilinear, RecordFormat::Mkv, 192, true, None),
-            ("1080p120 High-FPS", "1080p120 · VBR 18M · P4 · Ultra-Low · 0 B-frames · DXGI", 1920, 1080, 120, 18000, RateControl::Vbr, 19, LatencyTune::UltraLow, EncoderPreset::Balanced, 0, ScaleFilter::Bicubic, RecordFormat::Mkv, 256, true, None),
-            ("1440p60 Crisp Stream", "1440p60 · VBR 24M · P6 · Balanced · Lanczos · DXGI", 2560, 1440, 60, 24000, RateControl::Vbr, 18, LatencyTune::Balanced, EncoderPreset::Quality, 2, ScaleFilter::Lanczos, RecordFormat::Mkv, 256, true, None),
+        let presets: [(&str, &str, u32, u32, u32, u32, RateControl, u32, LatencyTune, EncoderPreset, u32, ScaleFilter, RecordFormat, u32, bool, Option<&str>); 8] = [
+            ("YouTube 1080p60 Zero-Copy (H.264)", "1080p60 · CBR 9M · vsrc_amf -> h264_amf · ~8% CPU · 256k AAC · leaves RTX free", 0, 0, 60, 9000, RateControl::Cbr, 20, LatencyTune::UltraLow, EncoderPreset::Fast, 0, ScaleFilter::Bilinear, RecordFormat::Mkv, 256, true, Some("h264_amf")),
+            ("YouTube 1080p60 Zero-Copy (AV1 RDNA3)", "1080p60 · CBR 9M · vsrc_amf -> av1_amf · ~40% sharper · Enhanced RTMP · 256k AAC", 0, 0, 60, 9000, RateControl::Cbr, 20, LatencyTune::UltraLow, EncoderPreset::Balanced, 0, ScaleFilter::Bilinear, RecordFormat::Mkv, 256, true, Some("av1_amf")),
+            ("1080p120 High-FPS Zero-Copy (AMD)", "1080p120 · CBR 18M · vsrc_amf -> h264_amf · max FPS · 320k AAC", 0, 0, 120, 18000, RateControl::Cbr, 20, LatencyTune::UltraLow, EncoderPreset::Fast, 0, ScaleFilter::Bilinear, RecordFormat::Mkv, 320, true, Some("h264_amf")),
+            ("Competitive Low-Latency", "1080p60 · CBR 8M · P3 · Ultra-Low · 0 B-frames · DXGI · 256k AAC", 1920, 1080, 60, 8000, RateControl::Cbr, 20, LatencyTune::UltraLow, EncoderPreset::Fast, 0, ScaleFilter::Bilinear, RecordFormat::Mkv, 256, true, None),
+            ("1440p60 Crisp Stream", "1440p60 · VBR 24M · P6 · Balanced · Lanczos · DXGI · 256k AAC", 2560, 1440, 60, 24000, RateControl::Vbr, 18, LatencyTune::Balanced, EncoderPreset::Quality, 2, ScaleFilter::Lanczos, RecordFormat::Mkv, 256, true, None),
             ("Max Quality Master (No Limit)", "Native · 60f · CQP 16 · P7 Max · MKV · 320k · DXGI", 0, 0, 60, 80000, RateControl::Cqp, 16, LatencyTune::MaxQuality, EncoderPreset::MaxQuality, 2, ScaleFilter::Lanczos, RecordFormat::Mkv, 320, true, None),
-            ("YouTube 1080p60 Standard", "1080p60 · CBR 9M · P4 · Ultra-Low · 0 B-frames · 2s GOP · DXGI", 1920, 1080, 60, 9000, RateControl::Cbr, 20, LatencyTune::UltraLow, EncoderPreset::Balanced, 0, ScaleFilter::Bilinear, RecordFormat::Mp4, 192, true, None),
-            ("Kick / Twitch 1080p60", "1080p60 · CBR 7.5M · P4 · Ultra-Low · 0 B-frames · 2s GOP · DXGI", 1920, 1080, 60, 7500, RateControl::Cbr, 20, LatencyTune::UltraLow, EncoderPreset::Balanced, 0, ScaleFilter::Bilinear, RecordFormat::Mp4, 160, true, None),
+            ("YouTube 1080p60 Standard (NVENC)", "1080p60 · CBR 9M · P4 · Ultra-Low · 0 B-frames · 2s GOP · 256k AAC", 1920, 1080, 60, 9000, RateControl::Cbr, 20, LatencyTune::UltraLow, EncoderPreset::Balanced, 0, ScaleFilter::Bilinear, RecordFormat::Mp4, 256, true, Some("h264_nvenc")),
+            ("Kick / Twitch 1080p60", "1080p60 · CBR 7.5M · P4 · Ultra-Low · 0 B-frames · 2s GOP · 192k AAC", 1920, 1080, 60, 7500, RateControl::Cbr, 20, LatencyTune::UltraLow, EncoderPreset::Balanced, 0, ScaleFilter::Bilinear, RecordFormat::Mp4, 192, true, None),
         ];
         for (name, desc, w, h, fps, br, rc, qp, tune, preset, bf, sf, rf, ab, dxgi, enc_opt) in presets {
             egui::Frame::none()

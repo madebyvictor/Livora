@@ -5,7 +5,8 @@
 
 pub mod pc_capture;
 pub use pc_capture::{
-    is_call_mode_label, list_input_devices, list_output_devices, PcAudioCapture, PcAudioControls,
+    default_output_device_name, is_call_mode_label, list_input_devices, list_output_devices,
+    PcAudioCapture, PcAudioControls,
 };
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
