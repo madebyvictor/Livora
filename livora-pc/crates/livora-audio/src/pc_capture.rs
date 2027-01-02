@@ -402,7 +402,7 @@ impl PcAudioCapture {
                     } else if d_occ == 0 {
                         // Windows WASAPI loopback sends ZERO callbacks during silence; do not count silence as underrun.
                         desk_seen_audio = false;
-                    } else if desk_active && desk_seen_audio && d_occ < CHUNK_FRAMES * MIX_CH {
+                    } else if desktop_active && desk_seen_audio && d_occ < CHUNK_FRAMES * MIX_CH {
                         ctrl_thread.desktop_underruns.fetch_add(1, Ordering::Relaxed);
                     }
                     let m_occ = mic_cons.occupied_len();
