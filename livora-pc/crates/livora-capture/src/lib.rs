@@ -133,9 +133,15 @@ mod tests {
         let args = build_ffmpeg_args(&spec);
         let fc = args.iter().find(|a| a.contains("ddagrab=")).unwrap();
         assert!(fc.contains("fps=120"));
-        assert!(fc.contains("out_color_matrix=bt709"));
+        assert!(!fc.contains("pad="));
         assert!(fc.contains("format=nv12"));
         assert!(args.contains(&"nv12".to_string()));
+        // When scaling IS needed (1280x720 output from 1920x1080 monitor), apply explicit color matrix.
+        spec.output_width = 1280;
+        spec.output_height = 720;
+        let scaled_args = build_ffmpeg_args(&spec);
+        let scaled_fc = scaled_args.iter().find(|a| a.contains("ddagrab=")).unwrap();
+        assert!(scaled_fc.contains("out_color_matrix=bt709"));
     }
 
     #[test]
