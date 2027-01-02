@@ -796,6 +796,7 @@ impl PcStudioState {
             None
         };
 
+        let has_endpoints = !endpoints.is_empty();
         let spec = StreamJobSpec {
             source_kind: self.config.source_kind,
             monitor: mon,
@@ -834,7 +835,6 @@ impl PcStudioState {
         };
 
         let has_audio = self.config.desktop_audio_enabled || self.config.mic_audio_enabled;
-        let has_endpoints = !endpoints.is_empty();
         match self.engine.start(spec, has_audio) {
             Ok(()) => {
                 self.user_stopped = false;

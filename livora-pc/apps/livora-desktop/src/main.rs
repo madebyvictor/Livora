@@ -347,7 +347,7 @@ impl eframe::App for LivoraDesktopApp {
                         }
                         if pill_button(ui, "Stop & Exit", true).clicked() {
                             self.studio.stop_stream();
-                            if let Some(ref eng) = self.engine {
+                            if let Some(ref mut eng) = self.engine {
                                 eng.stop();
                             }
                             self.allow_close_now = true;
